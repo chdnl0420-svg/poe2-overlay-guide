@@ -105,6 +105,96 @@ class CombatRLDecision:
     blocked_reason: Optional[str] = None
 
 
+def extract_visual_combat_signal(
+    prev_bgr: Any,
+    curr_bgr: Any,
+    *,
+    hp_ratio: float,
+    mp_ratio: float,
+    prev_hp_ratio: Optional[float] = None,
+    since_attack_sec: float = 0.0,
+) -> Dict[str, Any]:
+    """구 몬스터 탐지기 없이 두 프레임 간 카메라 보상 잔차 시각 움직임 + HP/MP 변화로 순수 전투 시각 신호를 추출한다."""
+    import cv2
+    import numpy as np
+
+    hp_val = max(0.0, min(1.0, float(hp_ratio)))
+    mp_val = max(0.0, min(1.0, float(mp_ratio)))
+    hp_drop = max(0.0, float(prev_hp_ratio) - hp_val) if prev_hp_ratio is not None else 0.0
+    aim_x, aim_y = 0.56, 0.44
+    active_cells = 0
+    peak_diff = 0.0
+    dist_norm = 0.55
+
+    if (
+        prev_bgr is not None
+        and curr_bgr is not None
+        and getattr(prev_bgr, "shape", None) == getattr(curr_bgr, "shape", None)
+        and getattr(curr_bgr, "ndim", 0) == 3
+    ):
+        h, w = curr_bgr.shape[:2]
+        y0, y1 = int(h * 0.14), int(h * 0.74)
+        x0, x1 = int(w * 0.14), int(w * 0.86)
+        a = cv2.resize(cv2.cvtColor(prev_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (120, 72), interpolation=cv2.INTER_AREA)
+        b = cv2.resize(cv2.cvtColor(curr_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (120, 72), interpolation=cv2.INTER_AREA)
+        try:
+            (dx, dy), resp = cv2.phaseCorrelate(a.astype(np.float32), b.astype(np.float32))
+            if not (math.isfinite(dx) and math.isfinite(dy) and resp > 0.08):
+                dx, dy = 0.0, 0.0
+        except Exception:
+            dx, dy = 0.0, 0.0
+        dx = max(-24.0, min(24.0, float(dx)))
+        dy = max(-18.0, min(18.0, float(dy)))
+        mat = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+        warped_a = cv2.warpAffine(a, mat, (120, 72), borderMode=cv2.BORDER_REPLICATE)
+        diff = cv2.absdiff(warped_a, b)
+        # Ignore warped border margin
+        diff[:6, :] = 0
+        diff[-6:, :] = 0
+        diff[:, :8] = 0
+        diff[:, -8:] = 0
+
+        rows, cols = 3, 4
+        ch, cw = 72 // rows, 120 // cols
+        best_score = 0.0
+        best_rc = (1, 2)
+        for r in range(rows):
+            for c in range(cols):
+                cell = diff[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
+                score = float(np.percentile(cell, 90))
+                if score >= 18.0:
+                    active_cells += 1
+                if score > best_score:
+                    best_score = score
+                    best_rc = (r, c)
+        peak_diff = best_score
+        if best_score >= 18.0:
+            br, bc = best_rc
+            aim_x = max(0.18, min(0.82, 0.14 + ((bc + 0.5) / cols) * 0.72))
+            aim_y = max(0.18, min(0.70, 0.14 + ((br + 0.5) / rows) * 0.60))
+            dist_norm = max(0.08, min(1.0, math.hypot(aim_x - 0.50, aim_y - 0.47) / 0.45))
+
+    engaged = bool(active_cells >= 1 or hp_drop >= 0.015 or hp_val < 0.72)
+    eff_count = active_cells if active_cells > 0 else (1 if (hp_drop >= 0.015 or hp_val < 0.68) else 0)
+    features = CombatStateFeatures(
+        enemy_count=min(5, eff_count),
+        enemy_dist_norm=round(float(dist_norm), 4),
+        hp_ratio=round(hp_val, 4),
+        hp_drop=round(hp_drop, 4),
+        mp_ratio=round(mp_val, 4),
+        since_attack_sec=round(max(0.0, float(since_attack_sec)), 3),
+    )
+    return {
+        "engaged": engaged,
+        "features": features,
+        "aim_x": round(float(aim_x), 4),
+        "aim_y": round(float(aim_y), 4),
+        "peak_diff": round(float(peak_diff), 3),
+        "active_cells": int(active_cells),
+        "hp_drop": round(hp_drop, 4),
+    }
+
+
 def compute_combat_reward(
     *,
     action: str,

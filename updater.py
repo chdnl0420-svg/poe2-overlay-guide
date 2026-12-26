@@ -135,6 +135,8 @@ def _check_via_web_redirect(
         if asset
         else ""
     )
+    fast_download_url = f"https://github.com/{repo}/releases/download/{tag}/payload.zip"
+    fast_sha256_url = f"https://github.com/{repo}/releases/download/{tag}/payload.zip.sha256"
     return UpdateInfo(
         has_update=has_update,
         current_version=cur_clean,
@@ -142,6 +144,9 @@ def _check_via_web_redirect(
         download_url=download_url,
         release_notes="",
         html_url=final_url,
+        fast_download_url=fast_download_url,
+        fast_sha256_url=fast_sha256_url,
+        fast_asset_name="payload.zip",
     )
 
 

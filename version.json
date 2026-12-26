@@ -1,5 +1,5 @@
 {
-  "version": "1.1.335",
-  "release_notes": "잔존 구 모듈 참조와 규칙 대리 이동(route 덮어쓰기·_should_hub_explore_walk)을 완전 제거하고, 순수 시각 특징 기반 온라인 강화학습 이동 정책(VisionMovePolicyRL)으로 빈 키 정체와 난간 막힘을 스스로 탈출하도록 전환했습니다.",
-  "notes": "v1.1.335: Remove residual legacy refs/route-override and add pure vision online RL movement policy (VisionMovePolicyRL)"
+  "version": "1.1.336",
+  "release_notes": "구 몬스터 탐지기 없이 순수 화면 잔차 시각 움직임과 HP/MP 변화로 전투 강화학습(combat_rl)을 온라인 연결하고, updater.py 웹 리다이렉트 폴백에서도 payload.zip 고속 업데이트를 우선 지원하도록 개선했습니다.",
+  "notes": "v1.1.336: Connect pure-visual combat_rl online learning without legacy monster detector and add payload.zip fast fallback in updater"
 }

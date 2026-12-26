@@ -105,10 +105,12 @@ try:
     from .vision_combat_rl import (
         CombatRLRuntime as _CombatRLRuntime,
         CombatStateFeatures as _CombatStateFeatures,
+        extract_visual_combat_signal as _extract_visual_combat_signal,
     )
 except ImportError:
     _CombatRLRuntime = None
     _CombatStateFeatures = None
+    _extract_visual_combat_signal = None
 try:
     from .vision_move_rl import (
         VisionMovePolicyRL as _VisionMovePolicyRL,
@@ -5534,6 +5536,7 @@ def _play(
         vision_move_rl = None
         move_rl_prev_frame = None
         move_rl_last_flow = (0.0, 0.0, 0.0)
+        combat_rl_prev_frame = None
         if practice is True and not preview and _VisionMovePolicyRL is not None:
             try:
                 vision_move_rl = _VisionMovePolicyRL(root_path, model_hash=_rl_model_hash)
@@ -7588,6 +7591,94 @@ def _play(
                                 )
                             except Exception:
                                 pass
+                    elif (
+                        pure_vision_ai
+                        and combat_rl is not None
+                        and _extract_visual_combat_signal is not None
+                        and zone_kind in ("field", "combat")
+                        and screen_check_exc is None
+                        and (panel_veto is None or not panel_veto(frame))
+                    ):
+                        _now_cbt = time.monotonic()
+                        try:
+                            _hp_now, _mp_now = bot.estimate_hp_mp_ratio_bgr(frame)
+                        except Exception:
+                            _hp_now, _mp_now = 1.0, 1.0
+                        _sig = _extract_visual_combat_signal(
+                            combat_rl_prev_frame,
+                            frame,
+                            hp_ratio=_hp_now,
+                            mp_ratio=_mp_now,
+                            prev_hp_ratio=combat_prev_hp_ratio,
+                            since_attack_sec=(_now_cbt - combat_last_attack_mono) if combat_last_attack_mono > 0 else 5.0,
+                        )
+                        combat_rl_prev_frame = frame.copy()
+                        combat_prev_hp_ratio = _hp_now
+                        _feat = _sig["features"]
+                        _hp_drop = float(_sig["hp_drop"])
+                        if _hp_drop >= 0.015:
+                            combat_last_hit_mono = _now_cbt
+                        # 1. Learn from previous pure-visual combat decision outcome
+                        if combat_rl.observe_outcome(_feat, deaths_delta=_deaths_delta) is not None:
+                            diag.record_combat_rl(combat_rl.snapshot())
+                        if balance_tracker is not None and (_deaths_delta > 0 or _hp_drop >= 0.015):
+                            try:
+                                diag.record_build_metrics(
+                                    balance_tracker.record_combat_sample(
+                                        died=(_deaths_delta > 0),
+                                        hp_drop=max(0.0, _hp_drop),
+                                    )
+                                )
+                            except Exception:
+                                pass
+                        # 2. Decide pure-visual combat action only when engaged (dynamic visual activity or HP drop/low HP)
+                        if _sig["engaged"] and _deaths_delta <= 0:
+                            _post_dodge = bool(
+                                combat_last_dodge_mono > 0
+                                and 0.25 <= (_now_cbt - combat_last_dodge_mono) <= 0.95
+                            )
+                            _cdec = combat_rl.decide(
+                                _feat,
+                                zone_kind=zone_kind,
+                                post_dodge_counter=_post_dodge,
+                            )
+                            diag.record_combat_rl(combat_rl.snapshot())
+                            if _cdec.active and _cdec.action:
+                                _cur_keys = list(prediction.get("keys") or []) if isinstance(prediction, dict) else []
+                                _cur_moves = [k for k in _cur_keys if k in _MOVE_KEYS]
+                                _want_flask = False
+                                if _cdec.action == "flask_and_attack":
+                                    if (_now_cbt - combat_last_flask_mono) >= 1.6 and _hp_now < 0.75:
+                                        _want_flask = True
+                                    _new_keys = _cur_moves + ["mouse_right"] if _cur_moves else ["mouse_right"]
+                                    prediction = dict(prediction or {}, keys=_new_keys, x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    combat_last_attack_mono = _now_cbt
+                                    diag.record_prediction(prediction)
+                                    diag.record_gate("pure_visual_combat_flask_attack")
+                                elif _cdec.action == "kite_attack":
+                                    _new_keys = (_cur_moves if _cur_moves else ["move_up"]) + ["mouse_right"]
+                                    prediction = dict(prediction or {}, keys=_new_keys, x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    combat_last_attack_mono = _now_cbt
+                                    diag.record_prediction(prediction)
+                                    diag.record_gate("pure_visual_combat_kite_attack")
+                                elif _cdec.action == "attack_burst":
+                                    prediction = dict(prediction or {}, keys=["mouse_right"], x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    combat_last_attack_mono = _now_cbt
+                                    diag.record_prediction(prediction)
+                                    diag.record_gate("pure_visual_combat_attack_burst")
+                                elif _cdec.action == "dodge_evade":
+                                    prediction = dict(prediction or {}, keys=["dodge"], x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    combat_last_dodge_mono = _now_cbt
+                                    diag.record_prediction(prediction)
+                                    diag.record_gate("pure_visual_combat_dodge")
+                                if _want_flask:
+                                    try:
+                                        _dispatch(bot.call_worker, lost, "press_key", {"keys": "1", "holdMs": 45})
+                                        combat_last_flask_mono = _now_cbt
+                                        diag.record_input("press_key", duration_ms=45)
+                                        diag.record_gate("pure_visual_life_flask")
+                                    except Exception:
+                                        pass
                     elif combat_rl is not None:
                         if _deaths_delta > 0 and _CombatStateFeatures is not None:
                             try:
