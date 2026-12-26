@@ -1,6 +1,12 @@
 import numpy as np
 
-from play_runtime.vision_combat_rl import CombatRLRuntime, extract_visual_combat_signal
+from play_runtime.vision_combat_rl import (
+    CombatRLRuntime,
+    CombatStateFeatures,
+    VisualMotionPersistenceTracker,
+    compute_combat_reward,
+    extract_visual_combat_signal,
+)
 import updater
 
 
@@ -71,3 +77,25 @@ def test_updater_web_redirect_fallback_populates_fast_payload_zip():
     assert info.latest_version == "1.1.336"
     assert info.fast_download_url.endswith("/v1.1.336/payload.zip")
     assert info.fast_sha256_url.endswith("/v1.1.336/payload.zip.sha256")
+
+
+def test_temporal_persistence_blocks_single_frame_wave_shimmer():
+    tracker = VisualMotionPersistenceTracker(required_frames=3, max_shift=0.22)
+    # 1-frame and 2-frame wave shimmer must be rejected
+    assert tracker.update(True, 0.70, 0.35) is False
+    assert tracker.update(False, 0.70, 0.35) is False
+    assert tracker.update(True, 0.70, 0.35) is False
+    assert tracker.update(True, 0.72, 0.36) is False
+    # 3rd consecutive frame in same/adjacent region -> confirmed
+    assert tracker.update(True, 0.74, 0.38) is True
+
+
+def test_fake_kill_reward_blocked_without_verified_combat():
+    prev_s = CombatStateFeatures(enemy_count=1, enemy_dist_norm=0.4, hp_ratio=1.0, hp_drop=0.0, mp_ratio=1.0, since_attack_sec=2.0)
+    next_s = CombatStateFeatures(enemy_count=0, enemy_dist_norm=0.5, hp_ratio=1.0, hp_drop=0.0, mp_ratio=0.95, since_attack_sec=0.2)
+    # Transient shimmer vanishing (1 -> 0) with verified_combat=False must NEVER grant +0.38; must penalize (-0.15)
+    r_fake = compute_combat_reward(action="kite_attack", prev_state=prev_s, next_state=next_s, verified_combat=False, xp_gained=False)
+    assert r_fake <= -0.10
+    # Real combat with XP gain grants positive kill reward
+    r_real = compute_combat_reward(action="kite_attack", prev_state=prev_s, next_state=next_s, verified_combat=True, xp_gained=True)
+    assert r_real >= 0.30

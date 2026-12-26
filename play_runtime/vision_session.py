@@ -105,11 +105,15 @@ try:
     from .vision_combat_rl import (
         CombatRLRuntime as _CombatRLRuntime,
         CombatStateFeatures as _CombatStateFeatures,
+        VisualMotionPersistenceTracker as _VisualMotionPersistenceTracker,
+        estimate_xp_bar_fill_bgr as _estimate_xp_bar_fill_bgr,
         extract_visual_combat_signal as _extract_visual_combat_signal,
     )
 except ImportError:
     _CombatRLRuntime = None
     _CombatStateFeatures = None
+    _VisualMotionPersistenceTracker = None
+    _estimate_xp_bar_fill_bgr = None
     _extract_visual_combat_signal = None
 try:
     from .vision_move_rl import (
@@ -5537,6 +5541,13 @@ def _play(
         move_rl_prev_frame = None
         move_rl_last_flow = (0.0, 0.0, 0.0)
         combat_rl_prev_frame = None
+        combat_motion_tracker = (
+            _VisualMotionPersistenceTracker(required_frames=3, max_shift=0.22)
+            if _VisualMotionPersistenceTracker is not None
+            else None
+        )
+        combat_prev_xp_fill = None
+        combat_prev_hp_drop = 0.0
         if practice is True and not preview and _VisionMovePolicyRL is not None:
             try:
                 vision_move_rl = _VisionMovePolicyRL(root_path, model_hash=_rl_model_hash)
@@ -7619,11 +7630,50 @@ def _play(
                         combat_prev_hp_ratio = _hp_now
                         _feat = _sig["features"]
                         _hp_drop = float(_sig["hp_drop"])
+                        _cur_xp_fill = (
+                            _estimate_xp_bar_fill_bgr(frame)
+                            if _estimate_xp_bar_fill_bgr is not None
+                            else None
+                        )
+                        _xp_gained = bool(
+                            combat_prev_xp_fill is not None
+                            and _cur_xp_fill is not None
+                            and (_cur_xp_fill - combat_prev_xp_fill) >= 0.004
+                        )
+                        if _cur_xp_fill is not None:
+                            combat_prev_xp_fill = _cur_xp_fill
+                        _persistent_motion = (
+                            combat_motion_tracker.update(
+                                bool(_sig.get("strong_localized_motion")),
+                                float(_sig["aim_x"]),
+                                float(_sig["aim_y"]),
+                            )
+                            if combat_motion_tracker is not None
+                            else bool(_sig.get("strong_localized_motion"))
+                        )
+                        _engaged_now = bool(
+                            _hp_drop >= 0.015
+                            or _hp_now < 0.72
+                            or _model_atk_intent
+                            or _persistent_motion
+                        )
                         if _hp_drop >= 0.015:
                             combat_last_hit_mono = _now_cbt
-                        # 1. Learn from previous pure-visual combat decision outcome
-                        if combat_rl.observe_outcome(_feat, deaths_delta=_deaths_delta) is not None:
+                        # 1. Learn from previous pure-visual combat decision outcome (block fake +0.38 kill reward without real hit/XP)
+                        _verified_combat = bool(
+                            combat_prev_hp_drop >= 0.015
+                            or _hp_drop >= 0.015
+                            or _xp_gained
+                            or _deaths_delta > 0
+                        )
+                        if combat_rl.observe_outcome(
+                            _feat,
+                            deaths_delta=_deaths_delta,
+                            verified_combat=_verified_combat,
+                            xp_gained=_xp_gained,
+                        ) is not None:
                             diag.record_combat_rl(combat_rl.snapshot())
+                        combat_prev_hp_drop = _hp_drop
                         if balance_tracker is not None and (_deaths_delta > 0 or _hp_drop >= 0.015):
                             try:
                                 diag.record_build_metrics(
@@ -7634,8 +7684,8 @@ def _play(
                                 )
                             except Exception:
                                 pass
-                        # 2. Decide pure-visual combat action only when engaged (dynamic visual activity or HP drop/low HP or model intent)
-                        if _sig["engaged"] and _deaths_delta <= 0:
+                        # 2. Decide pure-visual combat action only when engaged (persistent >=3f motion, HP drop/low HP, or model intent)
+                        if _engaged_now and _deaths_delta <= 0:
                             _post_dodge = bool(
                                 combat_last_dodge_mono > 0
                                 and 0.25 <= (_now_cbt - combat_last_dodge_mono) <= 0.95

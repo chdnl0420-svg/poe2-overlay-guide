@@ -211,30 +211,92 @@ def extract_visual_combat_signal(
     }
 
 
+class VisualMotionPersistenceTracker:
+    """1프레임 파도 반짝임·그림자 노이즈를 걸러내고 연속 N프레임 이상 같은/인접 구역 움직임만 인정한다."""
+
+    def __init__(self, required_frames: int = 3, max_shift: float = 0.22) -> None:
+        self.required_frames = max(2, int(required_frames))
+        self.max_shift = float(max_shift)
+        self._streak: int = 0
+        self._last_xy: Optional[Tuple[float, float]] = None
+
+    def reset(self) -> None:
+        self._streak = 0
+        self._last_xy = None
+
+    def update(self, strong_motion: bool, aim_x: float, aim_y: float) -> bool:
+        if not strong_motion:
+            self._streak = 0
+            self._last_xy = None
+            return False
+        if self._last_xy is not None:
+            if abs(aim_x - self._last_xy[0]) <= self.max_shift and abs(aim_y - self._last_xy[1]) <= self.max_shift:
+                self._streak += 1
+            else:
+                self._streak = 1
+        else:
+            self._streak = 1
+        self._last_xy = (float(aim_x), float(aim_y))
+        return self._streak >= self.required_frames
+
+
+def estimate_xp_bar_fill_bgr(frame_bgr: Any) -> Optional[float]:
+    """PoE2 최하단 경험치 바 영역의 밝은 채움 비율(0.0~1.0)을 순수 시각으로 측정한다."""
+    if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3:
+        return None
+    h, w = frame_bgr.shape[:2]
+    if h < 120 or w < 200:
+        return None
+    y0, y1 = max(0, int(h * 0.990)), h
+    x0, x1 = int(w * 0.18), int(w * 0.82)
+    strip = frame_bgr[y0:y1, x0:x1]
+    if strip.size == 0:
+        return None
+    # Experience bar is golden/bright yellow-white along the bottom strip
+    b = strip[:, :, 0].astype(float)
+    g = strip[:, :, 1].astype(float)
+    r = strip[:, :, 2].astype(float)
+    lit = ((r + g) * 0.5 > 110.0) & (r > b + 20.0)
+    return round(float(lit.mean()), 5)
+
+
 def compute_combat_reward(
     *,
     action: str,
     prev_state: CombatStateFeatures,
     next_state: CombatStateFeatures,
     deaths_delta: int = 0,
+    verified_combat: bool = True,
+    xp_gained: bool = False,
 ) -> float:
     """Compute verified objective combat reward from observed transition."""
     reward = 0.0
     attacked = action in ("attack_burst", "kite_attack", "flask_and_attack")
     next_hp_drop = max(0.0, float(prev_state.hp_ratio) - float(next_state.hp_ratio))
+    mana_spent = float(prev_state.mp_ratio) - float(next_state.mp_ratio)
 
-    if attacked and int(prev_state.enemy_count) > int(next_state.enemy_count) and int(deaths_delta) <= 0:
+    if not verified_combat:
+        # Pure vision safety: NEVER award fake +0.30/+0.08 kill reward when a transient shimmer disappears
+        # without any real combat evidence (HP hit or XP gain).
+        if attacked and int(deaths_delta) <= 0:
+            reward -= 0.15
+        if int(deaths_delta) > 0:
+            reward += PENALTY_DEATH
+        return round(float(reward), 6)
+
+    if attacked and int(deaths_delta) <= 0 and (
+        xp_gained or int(prev_state.enemy_count) > int(next_state.enemy_count)
+    ):
         reward += REWARD_ENEMY_KILLED
     if attacked and next_hp_drop < 0.08 and int(deaths_delta) <= 0:
-        # Penalize wasting mana firing into empty air when no threat/hit exists and enemy_count did not decrease
-        mana_spent = float(prev_state.mp_ratio) - float(next_state.mp_ratio)
         if (
-            int(prev_state.enemy_count) <= int(next_state.enemy_count)
+            not xp_gained
+            and int(prev_state.enemy_count) <= int(next_state.enemy_count)
             and prev_state.hp_drop < 0.015
             and next_hp_drop < 0.015
             and mana_spent > 0.01
         ):
-            reward -= 0.12
+            reward -= 0.15
         else:
             reward += REWARD_CLEAN_ATTACK
     if (
@@ -390,7 +452,7 @@ class CombatPolicyAgent:
 
     def to_payload(self, model_hash: str) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
-            "policy_version": 2,
+            "policy_version": 3,
             "input_schema": COMBAT_INPUT_SCHEMA,
             "action_schema": COMBAT_ACTION_SCHEMA,
             "model_hash": str(model_hash or "default"),
@@ -490,9 +552,9 @@ class CombatRLRuntime:
             if self.policy_path.stat().st_size > MAX_COMBAT_POLICY_BYTES:
                 return
             data = json.loads(self.policy_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and int(data.get("policy_version", 1) or 1) < 2:
-                # Back up contaminated legacy v1 policy and soft-realign to v2 attack-first prior
-                bak_path = self.policy_path.with_suffix(".json.v1.bak")
+            if isinstance(data, dict) and int(data.get("policy_version", 1) or 1) < 3:
+                old_ver = int(data.get("policy_version", 1) or 1)
+                bak_path = self.policy_path.with_suffix(f".json.v{old_ver}.bak")
                 if not bak_path.exists():
                     try:
                         shutil.copy2(self.policy_path, bak_path)
@@ -581,6 +643,8 @@ class CombatRLRuntime:
         next_state: CombatStateFeatures,
         *,
         deaths_delta: int = 0,
+        verified_combat: bool = True,
+        xp_gained: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Evaluate previous combat decision, run PPO update, persist policy & session.jsonl."""
         with self._lock:
@@ -594,6 +658,8 @@ class CombatRLRuntime:
                 prev_state=prev_state,
                 next_state=next_state,
                 deaths_delta=deaths_delta,
+                verified_combat=verified_combat,
+                xp_gained=xp_gained,
             )
             stats = self.agent.update_step(prev_vec, prev_mask, act_idx, old_prob, reward)
             self._learns += 1

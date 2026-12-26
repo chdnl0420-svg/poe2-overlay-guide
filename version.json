@@ -1,5 +1,5 @@
 {
-  "version": "1.1.337",
-  "release_notes": "순수 시각 전투 RL의 중앙 캐릭터/날개 타원 마스킹·자기 투사체 잔상 억제·허공 마나 낭비 페널티를 적용해 빈 갑판 오탐률을 75.5%에서 2% 이하로 낮추고, cursor/confidence 키 불일치 거부를 완전 해결했습니다.",
-  "notes": "v1.1.337: Eliminate empty-deck combat false positives (75.5% -> <=2%), add empty-air mana penalty, and fix cursor/confidence keys"
+  "version": "1.1.338",
+  "release_notes": "3프레임 시간 일관성 필터로 1프레임 파도 반짝임 오탐을 0%로 제거하고, 피격·경험치 근거 없는 가짜 처치 보상(+0.38)을 원천 차단(허공 공격 -0.15 페널티 및 v3 정책 정화)했습니다.",
+  "notes": "v1.1.338: Add 3-frame temporal persistence filter (0% wave shimmer FP) and block fake +0.38 kill reward without hit/XP evidence"
 }
