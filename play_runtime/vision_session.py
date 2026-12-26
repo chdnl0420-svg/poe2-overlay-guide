@@ -807,6 +807,7 @@ def _inject_field_combat_priority(
     rl_action = None
     if combat_rl is not None and state_feat is not None:
         try:
+            post_dodge_counter = bool(last_dodge_mono > 0 and 0.25 <= (now_mono - last_dodge_mono) <= 0.95)
             dec = combat_rl.decide(
                 state_feat,
                 zone_kind=zone_kind,
@@ -815,6 +816,7 @@ def _inject_field_combat_priority(
                 foreground_ok=True,
                 can_dodge=can_dodge,
                 can_flask=can_flask,
+                post_dodge_counter=post_dodge_counter,
             )
             if dec.active and dec.action:
                 rl_action = dec.action
@@ -4227,6 +4229,19 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
     except Exception:
         lost.set()
         raise
+
+
+def _preserve_combat_combo_keys(chosen_keys, combo_keys, *, combo_active=False):
+    """Preserve simultaneous [WASD move + mouse_right attack] combo on combat_rl kite_attack/reposition turns."""
+    if not combo_active:
+        return list(chosen_keys) if isinstance(chosen_keys, (list, tuple)) else chosen_keys
+    if not isinstance(combo_keys, (list, tuple)):
+        return list(chosen_keys) if isinstance(chosen_keys, (list, tuple)) else chosen_keys
+    has_move = any(k in _MOVE_KEYS for k in combo_keys)
+    has_right = "mouse_right" in combo_keys
+    if has_move and has_right:
+        return list(combo_keys)
+    return list(chosen_keys) if isinstance(chosen_keys, (list, tuple)) else chosen_keys
 
 
 def _should_trigger_atlas_hunt_return(atlas_controller) -> bool:
@@ -7935,6 +7950,10 @@ def _play(
                                     or not ppo_active or not 0 <= time.monotonic() - after <= .25):
                                 release_held_inputs()
                                 continue
+                            _combat_combo_active = bool(
+                                locals().get("_combat_gate_reason") in ("combat_rl_kite_attack", "combat_rl_reposition")
+                            )
+                            subset = _preserve_combat_combo_keys(subset, eff_keys, combo_active=_combat_combo_active)
                             if subset != eff_keys:
                                 eff_keys = list(subset)
                                 eff_prediction = dict(prediction, keys=eff_keys)

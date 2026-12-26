@@ -418,6 +418,7 @@ class CombatRLRuntime:
         can_dodge: bool = True,
         can_flask: bool = True,
         greedy: bool = False,
+        post_dodge_counter: bool = False,
     ) -> CombatRLDecision:
         """Select one of 5 combat actions ONLY in active field/combat zones with no UI panels."""
         with self._lock:
@@ -441,9 +442,9 @@ class CombatRLRuntime:
             mask = [
                 True,
                 True,
-                bool(can_dodge and not safe_ranged),
+                bool(can_dodge and not safe_ranged and not post_dodge_counter),
                 bool(can_flask and low_hp_urgent),
-                True,
+                bool(not post_dodge_counter),
             ]
             vec = state.to_vector()
             act_idx, prob, _probs = self.agent.act(vec, mask, greedy=greedy)
