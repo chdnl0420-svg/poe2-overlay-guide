@@ -97,6 +97,7 @@ class ScoreRun:
         self.supply.tier = self.reader.desired_tier = self.book.desired_tier
         self.recent_combat = deque()
         self.death_summary = ""
+        self._life_lost = 0.
         self.survey = Survey(folder)
         self.exploration = Exploration()
         self.vitality = Vitality()
@@ -127,7 +128,7 @@ class ScoreRun:
         self.selection = None
         self.ui_actions = {}
         self._visits={}
-        self._view=self._view_at=self._close_at=None
+        self._view=self._close_at=None
         self.last_attack = -10.
         self.xp_floor = None
         self.xp_confirm = None
@@ -140,7 +141,7 @@ class ScoreRun:
         self.killed = False
         self.dead = False
         self.revive_due = False
-        self.deaths = 0
+        self.deaths = self._reviewed_deaths = 0
         self.deferred = None
         self.interrupted_death = False
         self.held_life = None
@@ -177,11 +178,21 @@ class ScoreRun:
         life = self.held_life or (self.vitality.previous,self.vitality.debt,dict(self.rewards))
         interrupted = self.cut_short
         visit=self.ui_actions.get("repeat_view")
+        healing=self.ui_actions.get("recovery")
         self.interrupt()
+        if healing and not previous_death and healing[0].zone==zone and captured-healing[1]<=4.:
+            self.ui_actions["recovery"]=healing
         if visit and zone==visit[0].zone and not previous_death:
             self.ui_actions["repeat_view"]=visit
         if resolved and resolved[0].zone == zone and 0 < captured - resolved[0].captured <= 6.:
             self.resolved = resolved
+        if pending and pending.screen=="field" and zone and zone==pending.zone and captured<=self.ack_time:
+            if not previous_death:
+                self.held_life=life
+            self.interrupted_death = previous_death
+            self.deferred = pending
+            self.cut_short = True
+            return
         travel = pending and pending.action.label in ("ring", "revive", "hideout", "activate")
         transfer = (pending and pending.action.kind=="transfer" and pending.screen in ("stash","atlas")
                     and zone and zone==pending.zone==self.book.private_hub and not previous_death)
@@ -328,11 +339,54 @@ class ScoreRun:
                 and shot is not None and shot is self.shot):
             self.combat_reward("xp_progress",min(.65,(old-peak)*145),now)
 
+    def _recovery_credit(self,scene,zone,now,change):
+        tracked=self.ui_actions.get("recovery")
+        if not tracked:
+            return change
+        offer,at,row=tracked
+        elapsed=now-at
+        if (zone!=offer.zone or not 0<elapsed<=4. or not 0<scene.life<=1.
+                or (not self._healing and elapsed>1.5)):
+            self.ui_actions.pop("recovery",None)
+            return min(0.,change)
+        if change<0 or scene.life<self._healed_to-.035:
+            self.vitality.debt=0.
+            self._heal_limit=self._healed_to
+            return min(0.,change)
+        gain=min(scene.life,self._heal_limit)-self._healed_to
+        if gain>=.08:
+            self._healing=True
+        if "life_confirmed" not in scene.signals:
+            return 0.
+        end=scene.life==1.
+        if end:
+            self.ui_actions.pop("recovery",None)
+        minimum=.08 if self._healed_to==offer.life else 0. if end else .035
+        if not self._healing or gain<=0 or gain<minimum:
+            return 0.
+        self._healed_to+=gain
+        if offer is self.pending:
+            return gain
+        if row and self.policy.credit(*row,gain):
+            self.totals["life"]+=gain
+            self._log(offer,"delayed_result",True,{"life":gain})
+        return 0.
+
     def arm_verification(self, offer, now):
+        if offer.screen=="field" and "flask" in offer.action.keys:
+            self.ui_actions.pop("recovery",None)
+            if offer.zone and 0<offer.life<1.:
+                self.ui_actions["recovery"]=(offer,now,None)
+                self._healed_to=offer.life
+                self.vitality.debt=0.
+                verified={"life_confirmed","flask_liquid"}.issubset(offer.signals)
+                self._heal_limit=min(1.,offer.life+(self._life_lost if verified else 0.))
+                self._healing=False
         if (offer.zone and offer.zone==self.book.private_hub and offer.screen=="hideout"
                 and offer.action.kind in ("click","panel")):
             self.ui_actions["repeat_view"]=(offer,now,None)
-            self._view=self._view_at=self._close_at=None
+            self._visit_delay=0.
+            self._view=self._close_at=None
         elif "repeat_view" in self.ui_actions and offer.action.kind!="wait":
             if self._view and offer.screen==self._view[0] and offer.action.label in ("close","close_atlas_tree"):
                 self._close_at=now
@@ -417,7 +471,7 @@ class ScoreRun:
                 self._visits.clear()
                 self.ui_actions.pop("repeat_view",None)
             elif not self._view:
-                self._view,self._view_at=view,now
+                self._view=view
             return
         if self._view:
             if self._close_at and now>self._close_at:
@@ -426,7 +480,7 @@ class ScoreRun:
                 previous=self._visits.get(screen)
                 self._visits[screen]=(self._view,now)
                 if previous and previous[0]==self._view and 0<now-previous[1]<=30.:
-                    scores["repeat_view"]=-.035*min(3.,self._view_at-stamp)
+                    scores["repeat_view"]=-.035*min(3.,max(0.,now-stamp-self._visit_delay))
                     return
             self.ui_actions.pop("repeat_view",None)
 
@@ -822,6 +876,7 @@ class ScoreRun:
         self.interrupt()
 
     def interrupt(self):
+        self.ui_actions.pop("recovery",None)
         self.ui_actions.pop("repeat_view",None)
         self._previous_ui = self._map_walls = self._timed_frame = None
         self.ui_actions.pop("portal_visible",None)
@@ -876,6 +931,7 @@ class ScoreRun:
                                           and not deaths and "unverified_hub" not in scene.signals))
         self._field_frame = frame if frame is self.reader.frame and scene.screen == "field" and not deaths else None
         if zone!=self.zone or deaths:
+            self._life_lost=0.
             self.portal_attempts=0
             self.ranger = RangerCombat()
         if zone!=self.zone and self.zone:
@@ -883,6 +939,7 @@ class ScoreRun:
             self.supply.observe("",zone,captured)
             self.reader._bag_tiers.clear()
         if zone!=self.zone or deaths or scene.screen!="field":
+            self.ui_actions.pop("recovery",None)
             self.focus = EnemyFocus()
         if zone != self.zone:
             self._visits.clear()
@@ -931,7 +988,7 @@ class ScoreRun:
         self.xp = None
         self.killed = False
         if scene.screen == "field" and not deaths:
-            vitality = self.vitality.observe(scene.life)
+            vitality = self._recovery_credit(scene,zone,captured,self.vitality.observe(scene.life))
             if vitality:
                 self.rewards["life"] += vitality
             bar = health_bar(frame)
@@ -1257,7 +1314,10 @@ class ScoreRun:
                     advanced=(np.linalg.norm(start-scene.offset)<65.
                               and np.linalg.norm(start)-np.linalg.norm(scene.offset)>=4.)
                 if not advanced and (after == before or (after == self._previous_ui and "repeat_view" not in self.ui_actions)):
-                    self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
+                    delay = min(3., captured - self.ack_time)
+                    self.rewards["delay"] = -.035 * delay
+                    if "repeat_view" in self.ui_actions:
+                        self._visit_delay += delay
                 self._previous_ui = before
             else:
                 self._previous_ui = None
@@ -1419,14 +1479,20 @@ class ScoreRun:
             record["context_weight"] = round(offer.context_weight, 6)
         if ack and rewards:
             self.book.note_result(offer.zone,rewards)
+            if offer.screen=="field" and offer.zone==self.zone and not self.dead and "life" in rewards:
+                change=rewards["life"]
+                self._life_lost=max(0.,min(1.,self._life_lost-(change/2 if change<0 else change)))
         self.combat.observe(record)
         self.interface.observe(record)
         self.journal.append(record)
         while self.recent_combat and self.recent_combat[0]["t"] < record["t"]-15.:
             self.recent_combat.popleft()
-        if (offer.screen == "field" and event=="decision") or (ack and rewards.get("death",0)<0):
+        review_due = (ack and offer.zone and (rewards.get("death",0)<0 or
+                      (event=="decision" and offer.screen=="death" and self.deaths>self._reviewed_deaths)))
+        if (offer.screen == "field" and event=="decision") or review_due:
             self.recent_combat.append(record)
-        if ack and rewards.get("death",0) < 0:
+        if review_due:
+            self._reviewed_deaths=self.deaths
             from .vision_death_review import build_death_review, save_death_review
             report = build_death_review(self.recent_combat,zone=offer.zone,death_time=record["t"])
             self.death_summary = report["summary"]

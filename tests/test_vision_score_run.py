@@ -255,6 +255,36 @@ def test_death_and_actual_revival_score_once_with_gap_and_no_respawn_farming(tmp
     run.close()
 
 
+def test_unattributed_verified_death_still_reports_same_session_without_moving_penalty(tmp_path,monkeypatch):
+    from play_runtime import vision_death_review
+    reports=[]
+    monkeypatch.setattr(vision_death_review,"save_death_review",lambda root,report:reports.append(report))
+    run=ScoreRun(tmp_path,FakeEncoder(),"expired-decision")
+    run.ack(step(run,1.,Scene("field",life=.46,signals=("life_confirmed",))),True,1.15)
+    run.unverified(7.4,"G6_4:2",0)
+    dead=Scene("death",targets=(Target("revive",(480,420)),))
+    for stamp in (8.,9.):
+        p=step(run,stamp,dead)
+        if p:
+            run.ack(p,True,stamp+.03)
+    assert not run.totals["death"]
+    assert len(reports)==1 and reports[0]["death_verified"]
+    assert reports[0]["session"]=="expired-decision"
+    assert reports[0]["stats"]["accepted_inputs"]==1
+    run.close()
+
+
+def test_death_screen_without_log_resets_the_confirmed_injury_balance(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"same-zone")
+    run.ack(step(run,1.,Scene("field",life=1.)),True,1.05)
+    run.ack(step(run,4.,Scene("field",life=.3)),True,4.05)
+    assert run._life_lost==pytest.approx(.7)
+    step(run,5.,Scene("death",targets=(Target("revive",(480,420)),)),deaths=0)
+    step(run,6.,Scene("field",life=.3))
+    assert run._life_lost==0.
+    run.close()
+
+
 def test_unconfirmed_revive_or_start_on_death_screen_has_no_bonus(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"already_dead")
     monkeypatch.setattr(run.policy,"choose",lambda *a:1)
@@ -397,6 +427,66 @@ def test_screen_recovery_keeps_death_credit_without_resuming_a_held_input(tmp_pa
         run.close()
 
 
+@pytest.mark.parametrize("interrupted",[False,True])
+def test_early_unverified_capture_does_not_erase_a_later_death_receipt(tmp_path,interrupted):
+    run=ScoreRun(tmp_path,FakeEncoder(),"late-death")
+    move=step(run,1.,Scene("field",life=.276))
+    run.ack(move,True,1.478)
+    run.unverified(1.31,"G6_4:2",0)
+    assert run.pending is None and run.proposal is None
+    if interrupted:
+        run.recover("G6_4:2",1.86,"user_input")
+    dead=Scene("death",targets=(Target("revive",(480,420)),))
+    step(run,2.401,dead)
+    step(run,3.1,dead,deaths=1)
+    assert run.totals["death"]==(0. if interrupted else -12.)
+    assert run.deaths==1
+    run.close()
+
+
+@pytest.mark.parametrize("earlier,logged",[(False,False),(True,False),(False,True),(True,True)])
+def test_pre_ack_capture_preserves_confirmed_log_deaths_in_either_order(tmp_path,earlier,logged):
+    run=ScoreRun(tmp_path,FakeEncoder(),"reverse-order")
+    move=step(run,1.,Scene("field",life=.276))
+    run.ack(move,True,1.478)
+    if earlier:
+        run.unverified(1.8,"G6_4:2",1)
+    run.unverified(1.31,"G6_4:2",int(logged))
+    assert run.pending is None and run.proposal is None
+    step(run,2.401,Scene("field",life=1.))
+    assert run.deaths==int(earlier or logged)
+    assert run.totals["death"]==(-12. if earlier or logged else 0.)
+    run.close()
+
+
+def test_new_ack_replaces_interrupted_field_action_before_later_death(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"new-input")
+    run.ack(step(run,1.),True,1.478)
+    run.unverified(1.31,"G6_4:2",0)
+    next_move=step(run,1.87)
+    assert next_move is not None and run.pending is None
+    run.ack(next_move,True,1.93)
+    step(run,2.7,Scene("death",targets=(Target("revive",(480,420)),)))
+    run.close()
+    rows=[json.loads(v) for v in run.log_path.read_bytes().splitlines()]
+    assert [r["captured"] for r in rows if "death" in r["scores"]]==[1.87]
+
+
+def test_current_log_death_accompanying_older_frame_uses_latest_confirmed_action(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"stale-with-log")
+    first=step(run,1.)
+    run.ack(first,True,1.05)
+    second=step(run,3.)
+    run.ack(second,True,3.12)
+    run.unverified(1.6,"G6_4:2",1)
+    assert run.pending is None
+    step(run,4.,Scene("field",life=1.))
+    assert run.deaths==1
+    run.close()
+    rows=[json.loads(v) for v in run.log_path.read_bytes().splitlines()]
+    assert [r["captured"] for r in rows if "death" in r["scores"]]==[3.]
+
+
 def test_recovered_field_action_is_never_renewed_after_a_capture_gap(tmp_path):
     run=ScoreRun(tmp_path,FakeEncoder(),"fresh")
     p=step(run,1.,Scene("field",life=.91))
@@ -441,6 +531,127 @@ def test_failed_keep_and_rejected_replacement_preserve_only_the_acknowledged_act
     assert [e["captured"]for e in events if e["scores"].get("death")]==[1.]
     assert len([e for e in events if e["event"]=="keep_failed"])==1
     run.close()
+
+
+@pytest.mark.parametrize("before,first,confirmed,second,final,expected",[
+    (.281,.424,False,.928,1.,.719),
+    (.348,.538,True,.869,1.,.652),
+    (.79,.898,True,1.,1.,.21),
+    (1.,1.,True,1.,1.,0.),
+])
+def test_measured_life_gain_credits_the_approved_source_once(tmp_path,monkeypatch,before,first,confirmed,second,final,expected):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"healing")
+    frame=np.full((576,960,3),25,np.uint8)
+    keys={"flask":"","move_up":"","skill_5":"Barrage"}
+    def step(t,value,key=None,confirmed=True):
+        sc=Scene("field",life=value,signals=("life_confirmed","flask_liquid") if confirmed else ("flask_liquid",))
+        idx=next(i for i,c in enumerate(options(sc,keys)) if c.keys==(key,)) if key else 0
+        monkeypatch.setattr(run.policy,"choose",lambda *args:idx)
+        p=run.offer(frame,scene=sc,captured=t,zone="MapR:3",kind="combat",atlas=True,deaths=0,bound=keys)
+        assert p and (not key or key in p.action.keys)
+        run.ack(p,True,t+.035)
+    step(1.,1.)
+    step(2.,before,"flask")
+    step(2.9,first,"skill_5",confirmed)
+    step(4.3,second,"move_up")
+    step(5.7,final)
+    step(6.9,final)
+    run.close()
+    gains=[r for r in map(json.loads,run.log_path.read_bytes().splitlines()) if r["scores"].get("life",0)>0]
+    assert all(r["action"]=="flask" and r["captured"]==2. for r in gains)
+    assert sum(r["scores"]["life"] for r in gains)==pytest.approx(expected)
+
+
+@pytest.mark.parametrize("case",["unacknowledged","unverified","timeout","zone","gap","death","late","liquid_unknown","slow"])
+def test_no_automatic_heal_credit_for_unproven_gains(tmp_path,monkeypatch,case):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"unproven")
+    frame=np.full((576,960,3),25,np.uint8)
+    sc=Scene("field",life=.3,signals=("life_confirmed","flask_unknown" if case=="liquid_unknown" else "flask_liquid"))
+    idx=next(i for i,c in enumerate(options(sc,("flask",))) if c.keys==("flask",))
+    monkeypatch.setattr(run.policy,"choose",lambda *args:idx)
+    p=run.offer(frame,scene=sc,captured=1.,zone="MapA:1",kind="combat",atlas=True,deaths=0,bound=("flask",))
+    run.ack(p,case!="unacknowledged",1.05)
+    if case=="gap":
+        run.recover("MapA:1",1.2,"user_input")
+    zone="MapB:1" if case=="zone" else "MapA:1"
+    after=Scene("field",life=.34 if case=="slow" else 1.,signals=() if case=="unverified" else ("life_confirmed",))
+    monkeypatch.setattr(run.policy,"choose",lambda *args:0)
+    t={"timeout":6.,"late":3.}.get(case,2.)
+    run.offer(frame,scene=after,captured=t,zone=zone,kind="combat",atlas=True,deaths=int(case=="death"),bound=("flask",))
+    run.close()
+    assert not any(r["scores"].get("life",0)>0 for r in map(json.loads,run.log_path.read_bytes().splitlines()))
+
+
+@pytest.mark.parametrize("case,expected",[
+    ("no_loss",0.),("limited",.4),("pre",.7),("post",.7),("late",0.),
+    ("unknown",0.),("unconfirmed",0.),("interrupted",0.),("near_full",.7)
+])
+def test_healing_requires_prior_loss_and_survives_only_short_verified_gaps(tmp_path,monkeypatch,case,expected):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"heal-proof")
+    frame=np.zeros((576,960,3),np.uint8)
+    zone="MapR:3"
+    def take(t,hp,flask=False,read=True):
+        labels=("life_confirmed",) if read else ()
+        sc=Scene("field",life=hp,signals=labels+(("flask_liquid",) if case!="unknown" else ()))
+        idx=next(i for i,c in enumerate(options(sc,("flask",))) if c.keys==("flask",)) if flask else 0
+        monkeypatch.setattr(run.policy,"choose",lambda *args:idx)
+        o=run.offer(frame,scene=sc,captured=t,zone=zone,kind="combat",atlas=True,deaths=0,bound=("flask",))
+        if o:
+            run.ack(o,True,t+(.4 if flask else .04))
+    if case!="no_loss":
+        take(1.,.7 if case=="limited" else 1.)
+    take(2.,.3,True)
+    if case=="pre":
+        run.unverified(2.2,zone,0)
+    if case=="interrupted":
+        run.recover(zone,2.41,"focus_lost")
+    valid=case!="unconfirmed"
+    if case!="late":
+        take(3.1,.98 if case=="near_full" else .6,read=valid)
+    if case=="post":
+        run.unverified(3.4,zone,0)
+    take(4.2,1.,read=valid)
+    if case=="near_full":
+        assert "recovery" not in run.ui_actions
+    run.close()
+    gains=[r for r in map(json.loads,run.log_path.read_bytes().splitlines()) if r["scores"].get("life",0)>0]
+    assert all(r["captured"]==2. for r in gains)
+    assert sum(r["scores"]["life"] for r in gains)==pytest.approx(expected)
+
+
+@pytest.mark.parametrize("hurt",[False,True,"two_hits","after_expiry"])
+def test_partial_recovery_expiry_cannot_credit_the_next_action(tmp_path,monkeypatch,hurt):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"expired-heal")
+    frame=np.zeros((576,960,3),np.uint8)
+    def take(t,hp,use=False):
+        sc=Scene("field",life=hp,signals=("life_confirmed","flask_liquid"))
+        idx=next(i for i,c in enumerate(options(sc,("flask",))) if c.keys==("flask",)) if use else 0
+        monkeypatch.setattr(run.policy,"choose",lambda *args:idx)
+        p=run.offer(frame,scene=sc,captured=t,zone="MapR:3",kind="combat",atlas=True,deaths=0,bound=("flask",))
+        run.ack(p,True,t+.035)
+    take(1.,1.)
+    take(2.,.5,True)
+    take(2.9,.7)
+    if hurt=="after_expiry":
+        take(5.9,.7)
+        take(6.6,.4)
+        assert run.vitality.debt==pytest.approx(.3)
+    elif hurt:
+        take(3.8,.55)
+        if hurt=="two_hits":
+            take(4.5,.4)
+        take(5.3,.85)
+    else:
+        take(6.1,.85)
+    if hurt!="after_expiry":
+        take(7.1,1.)
+    run.close()
+    assert [(r["action"],r["scores"]["life"]) for r in map(json.loads,run.log_path.read_bytes().splitlines())
+            if r["scores"].get("life",0)>0]==[("flask",pytest.approx(.2))]
 
 
 def test_recovery_considers_a_short_frame_loss_but_not_revive_or_zone_change(tmp_path):
@@ -675,6 +886,34 @@ def test_confirmed_round_trip_cost_survives_an_unrelated_panel_only(tmp_path,mon
     charged=[r["captured"] for r in rows if "repeat_view" in r["scores"]]
     assert charged==([t] if gap=="alternate" else [])
     assert not [r for r in rows if r["captured"] in (1.,2.,4.,5.,t,t+1.) and "delay" in r["scores"]]
+
+
+@pytest.mark.parametrize("wait", [False,True])
+def test_repeated_visit_cost_counts_return_time_once_and_keeps_the_cap(tmp_path,monkeypatch,wait):
+    run=ScoreRun(tmp_path,FakeEncoder(),"roundtrip-time")
+    zone=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    frame=np.zeros((576,960,3),np.uint8)
+    floor=Scene("hideout",(Target("stash",(473,205)),),inventory_closed=True)
+    panel=Scene("stash",(Target("close",(600,15)),))
+    def step(t,scene,choice):
+        monkeypatch.setattr(run.policy,"choose",lambda *args:choice)
+        o=run.offer(frame,scene=scene,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
+        run.ack(o,True,t+.03)
+    for t in (1.,5.,10.):
+        step(t,floor,1)
+        if wait:
+            step(t+.7,panel,0)
+        step(t+1.8,panel,1)
+        step(t+(5. if t==10. else 3.),floor,0)
+    run.close()
+    rows=[json.loads(v) for v in run.log_path.read_bytes().splitlines()]
+    def score(t,key):
+        return sum(r["scores"].get(key,0) for r in rows if r["captured"]==t)
+    assert not score(1.,"repeat_view")
+    assert score(5.,"repeat_view")+score(5.7,"delay")==pytest.approx(-.035*2.97)
+    assert score(10.,"repeat_view")==pytest.approx(-.035*3.)
+    assert not score(6.8,"delay")
 
 
 def test_background_grading_uses_only_confirmed_hideout_scenes(tmp_path,monkeypatch):
