@@ -307,7 +307,7 @@ class ScoreRun:
                 and {"personal","bag_unmarked"}.issubset(previous.signals)
                 and ("stock" in previous.signals or "tab" in previous.targets)):
             return -.35
-        if previous.screen=="atlas" and "bag_unmarked" in getattr(previous,"signals",()):
+        if previous.screen=="atlas" and {"bag_unmarked","tier_incompatible","travel_only"}.intersection(getattr(previous,"signals",())):
             return 0.
         if (previous.screen != "atlas" or scene.screen not in ("hideout","stash")
                 or previous.action.label != "close" or self.activation is not None):

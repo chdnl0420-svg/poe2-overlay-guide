@@ -292,6 +292,7 @@ class ScorePolicy:
             relative=probabilities/np.bincount(classes)[classes]
             mass=np.bincount(groups,weights=probabilities)
             probabilities=relative*(mass/np.bincount(groups,weights=relative))[groups]
+            probabilities/=probabilities.sum(dtype=np.float64)
         return probabilities
 
     def choose(self, state, actions, advantage=None, context_weight=0.):

@@ -297,6 +297,20 @@ def test_travel_cost_values_learn_which_input_explains_progress_not_a_key_table(
         np.testing.assert_allclose(*p.probabilities(x,a)[:2],atol=.01)
 
 
+def test_combat_sampler_always_receives_normalized_probabilities(tmp_path):
+    from play_runtime.vision_score_scene import ACTION_DIM,action_groups,Scene,features,options
+    scene=Scene("field",bars=((454,192,23),(510,250,60)))
+    pool=options(scene,("move_up","move_down","move_left","move_right","skill_6","skill_8","mouse_right","flask","dodge"))
+    x,a=features(np.zeros((576,960,3),np.uint8),scene,pool,[.06]*96,None)
+    policy=ScorePolicy(tmp_path,len(x),ACTION_DIM,group_by=action_groups,seed=17,aim_index=-1)
+    for _ in range(16):
+        policy.weights[:]=policy.rng.normal(0,.3,policy.weights.shape)
+        adv=policy.rng.uniform(-.25,.25,len(a)).astype(np.float32)
+        distribution=policy.probabilities(x,a,adv)
+        assert abs(float(distribution.sum())-1)<1.e-12
+        assert 0<=policy.choose(x,a,adv)<len(a)
+
+
 def test_alternative_aim_counts_do_not_dilute_learned_direction_or_other_actions(tmp_path):
     from play_runtime.vision_score_scene import ACTION_DIM,action_groups,Scene,features,options
     def distribution(extra,sign):

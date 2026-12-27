@@ -977,8 +977,26 @@ class Reader:
                 return None
         targets = []
         signals = ["atlas"]
+        if self.frame is frame and not obs.inventory_open and not obs.atlas_node_selected:
+            point=activation_point(frame,(frame.shape[1]*43//100,frame.shape[0]//3))
+            if point:
+                x,y=point
+                lines=self.region(frame,(x-40,y-13,x+40,y+14),4.)
+                if any("".join(line["text"].split()).lower() in ("이동","travel") for line in lines):
+                    close=_close_button(frame,(592,8,616,26))
+                    return Scene("atlas",(Target("close",close),) if close else (),signals=("atlas","travel_only"))
         if obs.atlas_node_selected:
             signals.append("selected")
+            if getattr(obs,"waystone_slot_point",None) and self.frame is frame:
+                x,y=_pixel(obs.waystone_slot_point)
+                lines=self.region(frame,(x-99,y-85,x+123,y+7),3.)
+                for line in lines:
+                    text="".join(line["text"].split())
+                    limit=re.search(r"경로석\((\d{1,2})등급\)이상",text)
+                    if limit and 1<int(limit[1])<=16:
+                        close=_close_button(frame,(592,8,616,26))
+                        return Scene("atlas",(Target("close",close),) if close else (),
+                                     signals=("atlas","selected","tier_incompatible"))
             if obs.waystone_inserted:
                 self.missing_mark = False
                 self.empty_frame = None

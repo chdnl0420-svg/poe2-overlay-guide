@@ -365,6 +365,32 @@ def test_life_text_beats_orb_area_and_single_ocr_failure_is_not_healing(monkeypa
     assert r.life_ratio(f,.043)==pytest.approx(300/1426)
 
 
+def test_atlas_requires_compatible_tier_and_never_aims_behind_a_travel_only_panel(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_atlas_mapping import AtlasObservation,AtlasNodeCandidate
+    reader=sc.Reader()
+    f=np.full((576,960,3),42,np.uint8)
+    f[9:22,594:607]=(18,33,199)
+    reader.bind(f,f)
+    node=AtlasNodeCandidate("n",.48,.36)
+    generic=AtlasObservation(zone_kind="hideout",atlas_ui_open=True,atlas_nodes=(node,),inventory_open=False)
+    monkeypatch.setattr(sc,"activation_point",lambda *_:(425,290))
+    monkeypatch.setattr(reader,"region",lambda *args:[{"text":"이동"}])
+    special=reader.atlas(f,generic,None)
+    assert "travel_only" in special.signals and {t.name for t in special.targets}=={"close"}
+    monkeypatch.setattr(sc,"activation_point",lambda *_:None)
+    assert "node" in {t.name for t in reader.atlas(f,generic,None).targets}
+    panel=AtlasObservation(zone_kind="hideout",atlas_ui_open=True,atlas_node_selected=True,
+                           waystone_slot_point=(.43,.55),inventory_open=True,unidentified_slots=((.72,.68),))
+    monkeypatch.setattr(sc,"stamped_cells",lambda *_:((691,392),))
+    monkeypatch.setattr(reader,"item_tier",lambda *_:1)
+    monkeypatch.setattr(reader,"region",lambda *args:[{"text":"입장 조건 경로석 (6등급) 이상"}])
+    blocked=reader.atlas(f,panel,(691,392))
+    assert "tier_incompatible" in blocked.signals and {t.name for t in blocked.targets}=={"close"}
+    monkeypatch.setattr(reader,"region",lambda *args:[{"text":"몬스터 레벨 65"}])
+    assert "stone" in {t.name for t in reader.atlas(f,panel,(691,392)).targets}
+
+
 def test_loading_atlas_does_not_offer_the_close_button_before_terrain_arrives():
     from play_runtime.vision_score_scene import Reader
     from play_runtime.vision_atlas_mapping import AtlasObservation
