@@ -290,9 +290,158 @@ def test_closed_consent_and_errors(batch):
     assert not (root / "vision_feedback").exists()
 
 
+def test_saved_pairs_use_the_rest_of_the_shared_budget(batch):
+    root, _, request = batch
+    day=judge.datetime.date.today().isoformat()
+    ledger=root/"vision_judge.json"
+    ledger.write_text(json.dumps(dict(days={day:9999},live_days={day:9899},seen={},done={})))
+    request.return_value=("unknown",1,"none")
+    assert run(root)["judged"]==1
+    assert run(root)["judged"]==0
+    assert json.loads(ledger.read_bytes())["days"][day]==10000
+    request.assert_called_once()
+
+
+def test_saved_pairs_skip_retired_files_and_prior_local_results(batch):
+    root,folder,request=batch
+    request.return_value=("unknown",1,"none")
+    lines=(folder/"manifest.jsonl").read_bytes().splitlines()
+    done={hashlib.sha256(folder.name.encode()+b"\0"+line).hexdigest():True for line in lines[:2]}
+    (root/"vision_local_judge.json").write_text(json.dumps(dict(done=done)))
+    (folder/"frames"/"frame_00000000.jpg").unlink()
+    assert run(root)==dict(judged=4,accepted=0,unknown=4,failed=0,pending=0)
+    assert request.call_count==4
+    assert run(root)["failed"]==0
+
+
+@pytest.mark.parametrize("cause",["leave","live_retry"])
+def test_background_grading_yields_to_gameplay_without_overlapping(batch,cause):
+    root,_,request=batch
+    first,release=threading.Event(),threading.Event()
+    def answer(*args):
+        first.set()
+        assert release.wait(3)
+        return "unknown",1,"none"
+    request.side_effect=answer
+    live=judge.LiveCombatJudge(root)
+    try:
+        live.poll_saved(False)
+        assert live.saved is None
+        live.poll_saved(True)
+        assert first.wait(3)
+        original=live.saved
+        live.poll_saved(True)
+        assert live.saved is original
+        if cause=="leave":
+            live.poll_saved(False)
+        else:
+            live.retry=judge.time.monotonic()+15.
+            frame=np.zeros((576,960,3),np.uint8)
+            assert not live.submit("retrying","attack",frame,frame.copy())
+        release.set()
+        assert original.result(timeout=4)["judged"]==1
+        live.poll_saved(True)
+        assert live.saved is original
+        request.assert_called_once()
+    finally:
+        release.set()
+        live.close()
+
+
+@pytest.mark.parametrize("stop", ["vision_stopped.json", "vision_auto.enabled", "vision_judge.enabled"])
+def test_saved_grading_respects_manual_stop_and_disabled_consent(batch,stop):
+    root,_,request=batch
+    if stop=="vision_stopped.json":
+        (root/stop).write_text('{"pending":["sample"]}')
+    else:
+        (root/stop).unlink()
+    live=judge.LiveCombatJudge(root)
+    try:
+        live.poll_saved(True)
+        live.saved.result(timeout=3)
+        request.assert_not_called()
+    finally:
+        live.close()
+
+
+def test_live_priority_interrupts_saved_batch_and_uses_the_same_daily_counter(batch):
+    root,folder,request=batch
+    before,after=[cv2.imread(str(folder / f"frames/frame_{i:08d}.jpg")) for i in (0,1)]
+    started,release=threading.Event(),threading.Event()
+    def respond(key,category,images,usage=None):
+        if usage is None:
+            started.set()
+            assert release.wait(4)
+        return "unknown",1,"none"
+    request.side_effect=respond
+    live=judge.LiveCombatJudge(root)
+    try:
+        live.poll_saved(True)
+        assert started.wait(3)
+        assert live.submit("shot","attack",before,after)
+        release.set()
+        assert wait_result(live)==[("shot",None)]
+        assert live.saved.result()["judged"]==1
+        ledger=json.loads((root/"vision_judge.json").read_bytes())
+        day=judge.datetime.date.today().isoformat()
+        assert ledger["days"][day]==2 and ledger["live_days"][day]==1
+        assert request.call_count==2
+    finally:
+        release.set()
+        live.close()
+
+
+@pytest.mark.parametrize("data", ["malformed", "{}", '{"done":null}'])
+def test_unreadable_local_receipt_defers_upload_until_repaired(batch,data):
+    root,_,request=batch
+    state=root/"vision_local_judge.json"
+    state.write_text(data)
+    assert run(root)["failed"]==1
+    request.assert_not_called()
+    diag=json.loads((root/"vision_judge.json").read_bytes())["diagnostics"]
+    assert diag["last_local_validation"]=="local_ledger"
+    state.write_text('{"done":{}}')
+    request.return_value=("unknown",1,"none")
+    assert run(root)["judged"]==5
+
+
+def test_stop_during_preparation_does_not_reserve_saved_quota(batch):
+    root,_,request=batch
+    def pause():
+        (root/"vision_stopped.json").write_text('{"pending":["sample"]}')
+        return "mock"
+    with patch.object(judge.boss_review,"api_key",side_effect=pause):
+        assert run(root)["pending"]==6
+    request.assert_not_called()
+    ledger=root/"vision_judge.json"
+    assert not ledger.exists() or not json.loads(ledger.read_bytes())["days"]
+
+
+def test_saved_grading_rechecks_stop_before_sending_another_pair(batch):
+    root,_,request=batch
+    def stop(*args):
+        (root/"vision_stopped.json").write_text('{"pending":["sample"]}')
+        return "unknown",1,"none"
+    request.side_effect=stop
+    assert run(root)["judged"]==1
+    request.assert_called_once()
+
+
+def test_saved_grading_waits_for_live_retry_without_an_existing_job(batch):
+    root,_,request=batch
+    live=judge.LiveCombatJudge(root)
+    try:
+        live.retry=judge.time.monotonic()+15.
+        live.poll_saved(True)
+        assert live.saved is None
+        request.assert_not_called()
+    finally:
+        live.close()
+
+
 def test_daily_limit(batch, monkeypatch):
     root, _, request = batch
-    monkeypatch.setattr(judge, "_DAILY", 2)
+    monkeypatch.setattr(judge, "_TOTAL_DAILY", 2)
     request.return_value = ("unknown", 1, "none")
     assert run(root)["pending"] == run(root)["pending"] == 4
     assert request.call_count == 2

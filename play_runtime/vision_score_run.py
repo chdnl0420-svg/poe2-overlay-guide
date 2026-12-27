@@ -869,6 +869,9 @@ class ScoreRun:
 
     def _observe(self, frame, scene, captured, zone, kind, atlas, deaths):
         self._collect_combat(ending=bool(deaths or scene.screen != "field" or zone != self.zone))
+        self.combat_judge.poll_saved(bool(kind=="hideout" and zone and zone==self.book.private_hub
+                                          and scene.screen in self.interface.screens and scene.screen!="town"
+                                          and not deaths and "unverified_hub" not in scene.signals))
         self._field_frame = frame if frame is self.reader.frame and scene.screen == "field" and not deaths else None
         if zone!=self.zone or deaths:
             self.portal_attempts=0

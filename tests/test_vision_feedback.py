@@ -63,14 +63,17 @@ class FeedbackTests(unittest.TestCase):
                 self.assertEqual(image[100, 500, 0], value)
             self.assertTrue((frame == 180).all())
 
-    def test_requires_both_flags(self):
+    def test_local_recording_requires_auto_and_api_requires_both_flags(self):
+        import threading
+        from play_runtime import vision_judge
         for flag in ("vision_auto.enabled", "vision_judge.enabled"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / flag).touch()
                 writer = Feedback(root, Mock())
-                self.assertFalse(writer.enabled)
+                self.assertEqual(writer.enabled, flag == "vision_auto.enabled")
                 writer.close()
+                self.assertFalse(vision_judge._enabled(root, threading.Event()))
 
     def test_ui_error_and_gap_break_pairs(self):
         with tempfile.TemporaryDirectory() as tmp, patch(

@@ -16,7 +16,7 @@ def test_confirmed_pair_resolves_original_attack_only_once(tmp_path, vote, expec
         assert kind == "attack" and before[300,500,0] == 20 and after[300,500,0] == 40
         rows.append((key, vote))
         return True
-    run.combat_judge = SimpleNamespace(submit=submit, collect=lambda: [rows.pop()] if rows else [], close=lambda: None)
+    run.combat_judge = SimpleNamespace(submit=submit, poll_saved=lambda _: None, collect=lambda: [rows.pop()] if rows else [], close=lambda: None)
     frame = np.full((576,960,3), 20, np.uint8)
     run.reader.bind(frame, frame)
     scene = Scene("field", life=1., bars=((447,329,61),))
@@ -123,7 +123,7 @@ def test_two_consecutive_attacks_keep_separate_replay_credit(tmp_path):
     def submit(key, *_):
         sent.append(key)
         return True
-    run.combat_judge = SimpleNamespace(submit=submit, collect=lambda: [replies.pop()] if replies else [],
+    run.combat_judge = SimpleNamespace(submit=submit, poll_saved=lambda _: None, collect=lambda: [replies.pop()] if replies else [],
                                        close=lambda: None)
     def take(t, value, width):
         frame = np.full((576,960,3), value, np.uint8)

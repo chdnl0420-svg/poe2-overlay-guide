@@ -31,7 +31,6 @@ except ModuleNotFoundError as _exc:
     guarded_reward = None
 
 _INITIAL_GUARDED_REWARD = guarded_reward
-_DAILY = 100
 _TOTAL_DAILY = 10_000
 _LOCK = threading.Lock()
 _OPPORTUNITIES = ("idle_attack", "idle_evade", "idle_move")
@@ -435,6 +434,20 @@ def _process(root, cancel, counts, budget):
     def save():
         _atomic(ledger, json.dumps(state).encode())
 
+    local = root / "vision_local_judge.json"
+    local_done = {}
+    if os.path.lexists(local):
+        try:
+            local_done = json.loads(_safe(local).read_bytes(), object_pairs_hook=_unique)["done"]
+            if not isinstance(local_done, dict):
+                raise ValueError
+        except (OSError, ValueError, TypeError, KeyError):
+            counts["failed"] += 1
+            budget["local_validation"] += 1
+            diagnostics["local_validation"] += 1
+            diagnostics["last_local_validation"] = "local_ledger"
+            save()
+            return
     queue = []
     batches = {}
     for folder, line in _pairs(root):
@@ -442,7 +455,7 @@ def _process(root, cancel, counts, budget):
             return
         token = hashlib.sha256(folder.name.encode() + b"\0" + line).hexdigest()
         batches.setdefault(folder, []).append((line, token))
-        if token not in done:
+        if token not in done and local_done.get(token) is not True:
             queue.append((folder, line, token))
     counts["pending"] = len(queue)
     if state.get("day") != day:
@@ -450,7 +463,8 @@ def _process(root, cancel, counts, budget):
         errors.clear()
     key = None
     for folder, line, token in queue:
-        if not _enabled(root, cancel) or budget["requests"] >= 5:
+        if (not _enabled(root, cancel) or budget["requests"] >= 5
+                or os.path.lexists(root / "vision_stopped.json")):
             break
         if token in done:
             counts["pending"] -= 1
@@ -503,7 +517,7 @@ def _process(root, cancel, counts, budget):
         used = days.get(day, 0)
         live_used = state.get("live_days", {}).get(day, 0)
         if (type(used) is not int or type(live_used) is not int or not 0 <= live_used <= used
-                or used >= _TOTAL_DAILY or used - live_used >= _DAILY):
+                or used >= _TOTAL_DAILY):
             break
         if key is None:
             key = boss_review.api_key()
@@ -513,13 +527,13 @@ def _process(root, cancel, counts, budget):
             diagnostics["api_errors"] += 1
             diagnostics["last_api_error"] = "no_key"
             break
-        if not _enabled(root, cancel):
+        if not _enabled(root, cancel) or os.path.lexists(root / "vision_stopped.json"):
             break
         # Reserve before sending, including timeouts and interrupted requests.
         days[day] = budget["spent"] = used + 1
         errors[digest] = True
         save()
-        if not _enabled(root, cancel):
+        if not _enabled(root, cancel) or os.path.lexists(root / "vision_stopped.json"):
             break
         budget["requests"] += 1
         try:
@@ -647,7 +661,26 @@ class LiveCombatJudge:
         self.future = None
         self.sample = None
         self.submitted = set()
-        self.deadline = self.retry = 0.
+        self.deadline = self.retry = self._next_saved = 0.
+        self.saved = None
+        self._saved_cancel = threading.Event()
+
+    def poll_saved(self, eligible):
+        if not eligible:
+            if self.saved is not None and not self.saved.done():
+                self._saved_cancel.set()
+            return
+        now = time.monotonic()
+        if (self.cancel.is_set() or self.future is not None or now < max(self._next_saved, self.retry)
+                or (self.saved is not None and not self.saved.done())):
+            return
+        self._next_saved = now + 30.
+        self._saved_cancel = threading.Event()
+        self.saved = self.worker.submit(self._review_saved, self._saved_cancel)
+
+    def _review_saved(self, cancel):
+        if not os.path.lexists(self.root / "vision_stopped.json"):
+            return judge_pending(self.root, cancel, lambda _: None)
 
     def submit(self, sample_id, category, before, after):
         from .vision_reward_guard import _parse_category
@@ -655,9 +688,12 @@ class LiveCombatJudge:
             return False
         if sample_id in self.submitted:
             return True
-        if (self.future is not None or time.monotonic() < self.retry or not _parse_category(category)
+        if (not _parse_category(category)
                 or not all(isinstance(frame, np.ndarray) and frame.dtype == np.uint8 and
                            frame.shape == (576, 960, 3) for frame in (before, after))):
+            return False
+        self.poll_saved(False)
+        if self.future is not None or time.monotonic() < self.retry:
             return False
         self.sample = sample_id
         self.submitted.add(sample_id)
@@ -686,10 +722,13 @@ class LiveCombatJudge:
 
     def close(self):
         self.cancel.set()
+        self._saved_cancel.set()
         self.worker.shutdown(wait=False, cancel_futures=True)
 
     def _score(self, category, before, after, deadline):
         from .vision_score_run import health_bar
+        if time.monotonic() >= deadline:
+            return None
         if not _enabled(self.root, self.cancel):
             self.retry = time.monotonic() + 5.
             return None

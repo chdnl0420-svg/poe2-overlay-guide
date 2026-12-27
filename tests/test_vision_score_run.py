@@ -677,6 +677,23 @@ def test_confirmed_round_trip_cost_survives_an_unrelated_panel_only(tmp_path,mon
     assert not [r for r in rows if r["captured"] in (1.,2.,4.,5.,t,t+1.) and "delay" in r["scores"]]
 
 
+def test_background_grading_uses_only_confirmed_hideout_scenes(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"saved-scenes")
+    hub=run.book.private_hub="HideoutA:1"
+    frame=np.zeros((576,960,3),np.uint8)
+    checks=[]
+    monkeypatch.setattr(run.combat_judge,"poll_saved",checks.append)
+    for i,(zone,kind,screen,deaths) in enumerate([
+        (hub,"hideout","hideout",0),(hub,"hideout","stash",0),
+        (hub,"hideout","field",0),(hub,"hideout","unknown",0),
+        (hub,"hideout","death",1),("HideoutOther:1","hideout","hideout",0),
+        ("MapA:1","combat","field",0),("MapA:1","combat","field",0)
+    ]):
+        run._observe(frame,Scene(screen),float(i+1),zone,kind,False,deaths)
+    run.close()
+    assert checks==[True,True,False,False,False,False,False,False]
+
+
 def test_verified_progress_in_hideout_does_not_cost_delay_or_reward_retracing(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"approach")
     zone=run.book.zone=run.book.private_hub="HideoutA:1"

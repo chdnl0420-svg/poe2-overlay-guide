@@ -91,10 +91,14 @@ def test_offer_opportunity_requires_active_markers_and_panel_protection(tmp_path
             (sub / only_flag).touch()
         with patch("play_runtime.demo_recording._check_screen"):
             writer = Feedback(sub, Mock())
-            assert writer.offer_opportunity(frame, 1.0, "idle_attack") is False
-            writer.offer(frame, 1.3)
+            local = only_flag == "vision_auto.enabled"
+            assert writer.offer_opportunity(frame, 1.0, "idle_attack") is local
+            writer.offer(frame // 2, 1.3)
             writer.close()
-        assert not list(sub.rglob("*.jpg"))
+        assert bool(list(sub.rglob("*.jpg"))) is local
+        with patch.object(judge, "_request") as request:
+            assert not judge.judge_pending(sub, threading.Event(), lambda _: None)["judged"]
+            request.assert_not_called()
 
     panel_dir = tmp_path / "panel_block"
     panel_dir.mkdir()
@@ -394,7 +398,7 @@ def test_judge_separates_api_error_vs_local_validation_diagnostics(tmp_path, mon
 
 def test_judge_prompt_and_budget_safeguards():
     prompt = judge._PROMPT.lower()
-    assert judge._DAILY == 100
+    assert judge._TOTAL_DAILY == 10_000
     for token in ("idle_attack", "idle_evade", "idle_move", "waiting", "cooldown", "loading", "retreat"):
         assert token in prompt
 

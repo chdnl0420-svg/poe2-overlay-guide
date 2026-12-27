@@ -761,7 +761,8 @@ def test_vision_session_starts_live_trainer_and_publishes_only_after_input_stopp
         _plan=lambda *a, **kw: False,
     )
     feedback_mock = SimpleNamespace(Feedback=FakeFeedback, executed=lambda *a, **kw: [])
-    legacy_safety_mock = SimpleNamespace(load_veto=lambda: None)
+    bot_mock.load_veto = lambda: None
+    monkeypatch.setattr(session, "DEFAULT_PURE_VISION_AI", False)
 
     monkeypatch.setitem(sys.modules, f"{pkg_name}.skill_bar", skill_bar)
     monkeypatch.setattr(pkg, "skill_bar", skill_bar, raising=False)
@@ -782,8 +783,6 @@ def test_vision_session_starts_live_trainer_and_publishes_only_after_input_stopp
     monkeypatch.setattr(pkg, "vision_actions", actions_mock, raising=False)
     monkeypatch.setitem(sys.modules, f"{pkg_name}.vision_feedback", feedback_mock)
     monkeypatch.setattr(pkg, "vision_feedback", feedback_mock, raising=False)
-    monkeypatch.setitem(sys.modules, f"{pkg_name}.legacy_safety", legacy_safety_mock)
-    monkeypatch.setattr(pkg, "legacy_safety", legacy_safety_mock, raising=False)
     monkeypatch.setitem(sys.modules, f"{pkg_name}.vision_live_training", vision_live_training)
     monkeypatch.setattr(pkg, "vision_live_training", vision_live_training, raising=False)
     monkeypatch.setattr(vision_live_training, "LiveTrainer", FakeLiveTrainer)
