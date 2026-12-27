@@ -162,6 +162,45 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
             finally:
                 run.close()
 
+    def test_empty_bag_hides_unusable_device_only_on_observed_resupply_route(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as td:
+            run = self._make_run(td)
+            try:
+                zone = "HideoutShrine:1"
+                run.book.supplied = False
+                device = Target("device", (460, 220))
+                scene = Scene("hideout", (device,), inventory_closed=True, signals=("bag_unmarked",),
+                              supply_offset=(-75, 90))
+                def names(view):
+                    return {target.name for target in run.verify_insertion(view, zone, 20.).targets}
+
+                self.assertIn("device", names(scene))
+                atlas = Scene("atlas", (), signals=("atlas", "selected", "bag_unmarked"))
+                run.selection = (zone, 17., 0)
+                run.verify_insertion(atlas, zone, 18.)
+                run.verify_insertion(atlas, zone, 19.)
+                self.assertNotIn("device", names(scene))
+                self.assertIn("device", names(replace(scene, inventory_closed=False)))
+                visible_stash = replace(scene, supply_offset=None, targets=(device, Target("stash", (370, 175))))
+                self.assertEqual({"stash"}, names(visible_stash))
+                self.assertIn("device", names(replace(scene, signals=())))
+                self.assertIn("device", names(replace(scene, supply_offset=None)))
+                self.assertIn("device", names(replace(scene, targets=(device, Target("ring", (510, 250))))))
+                run.book.stages.add("inserted")
+                self.assertIn("device", names(scene))
+                run.book.stages.clear()
+                run.verify_insertion(replace(atlas, signals=("atlas", "selected", "occupied")), zone, 21.)
+                self.assertIn("device", names(scene))
+                for flag in ("occupied", "bag_marked", "supplied"):
+                    run.selection = (zone, 20., 1)
+                    run.verify_insertion(atlas, zone, 21.)
+                    self.assertNotIn("device", names(scene))
+                    self.assertIn("device", names(replace(scene, signals=("bag_unmarked", flag))))
+            finally:
+                run.close()
+
     def test_hideout_floor_masks_wait_when_valid_click_or_move_exists(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:

@@ -133,6 +133,7 @@ class ScoreRun:
         self._survey_hold = None
         self._landmark_rebased = set()
         self._depleted_streak = 0
+        self._empty_device_zone = None
         self._dead_ring_zone = ""
         self._dead_ring_at = 0.0
         self._ring_fail_streak = 0
@@ -362,10 +363,19 @@ class ScoreRun:
 
     def verify_insertion(self, scene, zone, captured):
         dead_ring = self._is_dead_ring(zone, captured)
+        stock_seen = not {"occupied", "bag_marked", "supplied"}.isdisjoint(scene.signals)
+        if zone != self._empty_device_zone or stock_seen:
+            self._empty_device_zone = None
         if scene.screen == "hideout" and self.is_private_hub(scene, zone):
             drop_targets = {"waypoint"}
             if self.book.supplied:
                 drop_targets.add("stash")
+            elif (self._empty_device_zone == zone and scene.inventory_closed and "bag_unmarked" in scene.signals
+                  and self.insertion is None and self.activation is None
+                  and self.book.stages.isdisjoint(("inserted", "activated"))
+                  and (dead_ring or not any(t.name == "ring" for t in scene.targets))
+                  and (scene.supply_offset is not None or any(t.name == "stash" for t in scene.targets))):
+                drop_targets.add("device")
             scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in drop_targets))
         if scene.screen == "hideout" and dead_ring:
             scene = replace(scene, targets=tuple(t for t in scene.targets if t.name != "ring"))
@@ -404,6 +414,8 @@ class ScoreRun:
                 seen = min(2,seen+1) if "selected" in scene.signals else 0
                 self.selection = (source,at,seen)
                 ready = seen == 2
+        if ready and zone == self.book.private_hub and "bag_unmarked" in scene.signals and not stock_seen:
+            self._empty_device_zone = zone
         if not ready:
             scene = replace(scene, signals=tuple(t for t in scene.signals if t != "selected"),
                             targets=tuple(t for t in scene.targets if t.name not in ("stone","activate")))
