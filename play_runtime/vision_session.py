@@ -5280,6 +5280,29 @@ def _score_walk_zone_key(perf_zone_name, instance_key):
     return str(perf_zone_name or "").strip() or str(instance_key or "").strip()
 
 
+def _record_session_exception(root_dir, exc, tb_text):
+    exc_name = type(exc).__name__
+    trimmed_tb = str(tb_text or "").strip()[-4000:]
+    loc = ""
+    matches = re.findall(r'File "([^"]+)", line (\d+)', trimmed_tb)
+    if matches:
+        fname, lineno = matches[-1]
+        loc = f" @ {Path(fname).name}:{lineno}"
+    msg = str(exc).strip()
+    detail = f"{exc_name}: {msg}{loc}" if msg else f"{exc_name}{loc}"
+    detail = detail[:300]
+    if root_dir is not None:
+        try:
+            log_path = Path(root_dir) / "session_exception.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] {detail}\n{trimmed_tb}\n\n")
+        except Exception:
+            pass
+    return detail
+
+
 def _score_decision(run,frame,**context):
     import cv2
     try:
@@ -10988,6 +11011,10 @@ def _play(
         diag.fail(code, prefix + detail_msg, category=category, detail=getattr(exc, "detail", ""))
         raise
     except Exception as exc:
+        import traceback
+
         prefix = "연습 AI 중지  " if practice else "가이드 AI 중지  "
-        diag.fail("exception", f"{prefix}{type(exc).__name__}", category="guard", detail=type(exc).__name__)
+        tb_text = traceback.format_exc()
+        detail_text = _record_session_exception(locals().get("root_path"), exc, tb_text)
+        diag.fail("exception", f"{prefix}{type(exc).__name__}", category="guard", detail=detail_text)
         raise

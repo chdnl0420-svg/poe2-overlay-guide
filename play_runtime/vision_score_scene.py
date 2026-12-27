@@ -779,7 +779,7 @@ class Reader:
                     if stash_border_only(frame,close):
                         return self.stash(frame,cursor)
             return None
-        if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지","메뉴 또는 패널") and kind in ("combat", "field")
+        if (detail in ("", "사망 화면", "생명력 확인 실패", "HUD 미감지","메뉴 또는 패널") and kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
             if detail=="메뉴 또는 패널":
@@ -798,7 +798,8 @@ class Reader:
                     p = 410 + round(row["x"] + row["w"]/2), 375 + round(row["y"] + row["h"]/2)
                     if 430 < p[0] < 542 and 414 < p[1] < 445:
                         return Scene("death", (Target("revive", p),))
-            return None
+            if detail:
+                return None
         if kind in ("town", "hideout"):
             from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
             if _detect_atlas_top_chrome(frame, 576, 960):

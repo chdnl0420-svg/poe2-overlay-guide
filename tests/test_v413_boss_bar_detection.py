@@ -102,6 +102,48 @@ class TestV413BossBarDetection(unittest.TestCase):
             finally:
                 run.close()
 
+    def test_death_screen_with_remaining_mana_and_empty_detail_still_returns_death_revive(self) -> None:
+        from unittest import mock
+        from play_runtime import vision_score_scene as mod
+
+        reader = mod.Reader()
+        frame = np.zeros((576, 960, 3), np.uint8)
+        frame[388:397, 451:520, 2] = 195
+        rows = [
+            {"text": "사망했습니다", "x": 25, "y": 10, "w": 91, "h": 18},
+            {"text": "체크포인트에서 부활", "x": 48, "y": 50, "w": 66, "h": 8},
+        ]
+        with mock.patch.object(reader, "read_text", return_value=rows):
+            with mock.patch.object(mod.vision_io_core, "estimate_hp_mp_ratio_bgr", return_value=(0.0, 0.88)):
+                found = reader.read(frame, "combat", "", None, True, False)
+                self.assertIsNotNone(found)
+                self.assertEqual(found.screen, "death")
+                self.assertEqual(found.targets, (mod.Target("revive", (491, 429)),))
+
+            with mock.patch.object(mod.vision_io_core, "estimate_hp_mp_ratio_bgr", return_value=(0.55, 0.88)):
+                alive = reader.read(frame, "combat", "", None, True, False)
+                self.assertIsNotNone(alive)
+                self.assertEqual(alive.screen, "field")
+
+    def test_record_session_exception_writes_traceback_log_and_compact_detail(self) -> None:
+        import traceback
+        from play_runtime.vision_session import _record_session_exception
+
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                [][0]
+            except IndexError as exc:
+                tb_text = traceback.format_exc()
+                detail = _record_session_exception(Path(td), exc, tb_text)
+            self.assertIn("IndexError", detail)
+            self.assertIn("test_v413_boss_bar_detection.py", detail)
+            self.assertLessEqual(len(detail), 300)
+            log_file = Path(td) / "session_exception.log"
+            self.assertTrue(log_file.is_file())
+            content = log_file.read_text(encoding="utf-8")
+            self.assertIn("IndexError", content)
+            self.assertIn("Traceback", content)
+
 
 if __name__ == "__main__":
     unittest.main()
