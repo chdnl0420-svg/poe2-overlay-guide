@@ -290,6 +290,52 @@ def test_closed_consent_and_errors(batch):
     assert not (root / "vision_feedback").exists()
 
 
+def test_saved_grading_uses_capture_time_instead_of_random_folder_order(batch):
+    root,folder,request=batch
+    manifest=folder/"manifest.jsonl"
+    lines=manifest.read_bytes().splitlines()
+    late=root/"vision_pending"/"first_alphabetically"
+    import shutil
+    shutil.copytree(folder,late)
+    (late/"manifest.jsonl").write_bytes(b"\n".join(lines[3:]))
+    manifest.write_bytes(b"\n".join(lines[:3]))
+    request.return_value=("success",1,"walk")
+    assert run(root)["accepted"]==5
+    assert run(root)["accepted"]==1
+    assert request.call_count==6
+
+
+def test_previously_passed_capture_time_does_not_spend_or_discard_old_pairs(batch):
+    root,folder,request=batch
+    ledger=root/"vision_judge.json"
+    ledger.write_text(json.dumps(dict(days={},seen={},done={},reward_guard=dict(v=1,last_t=20.,last_emitted_t=20.))))
+    request.return_value=("success",1,"walk")
+    assert run(root)["accepted"]==2
+    assert run(root)["judged"]==0
+    assert request.call_count==2
+    assert len(json.loads(ledger.read_bytes())["done"])==2
+    assert (folder/"frames/frame_00000000.jpg").is_file()
+
+
+@pytest.mark.parametrize("stop",[False,True])
+def test_older_frames_are_preserved_even_with_a_different_cached_vote(batch,stop):
+    root,folder,request=batch
+    ledger=root/"vision_judge.json"
+    ledger.write_text(json.dumps(dict(days={},seen={},done={},votes={"different":[.2,"walk"]},
+                                     reward_guard=dict(v=1,last_t=40.,last_emitted_t=40.))))
+    manifest=folder/"manifest.jsonl"
+    lines=manifest.read_text().splitlines()
+    manifest.write_text("\n".join(lines[:-2]+[json.dumps(dict(json.loads(s),t=40.)) for s in lines[-2:]]))
+    (folder/"frames/frame_00000000.jpg").unlink()
+    (folder/"frames/frame_00000001.jpg").write_bytes(b"broken")
+    if stop:
+        (root/"vision_stopped.json").touch()
+    result=run(root)
+    assert result["pending"]==result["failed"]==result["judged"]==0
+    assert not json.loads(ledger.read_bytes())["done"]
+    request.assert_not_called()
+
+
 def test_saved_pairs_use_the_rest_of_the_shared_budget(batch):
     root, _, request = batch
     day=judge.datetime.date.today().isoformat()

@@ -824,6 +824,47 @@ def test_fresh_entry_after_overtime_credits_the_ring_across_loading(tmp_path,mon
     assert run.book.cycles==0
 
 
+@pytest.mark.parametrize("case",["fresh","same","rejected","cancelled","expired","missing_tier"])
+def test_fresh_map_proves_activation_when_only_one_portal_frame_precedes_loading(tmp_path,monkeypatch,case):
+    run=ScoreRun(tmp_path,FakeEncoder(),"fast-entry")
+    hub=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.overtime_return=run.book.unfinished="MapPrev:3"
+    run.book.seen.add("MapPrev:3")
+    run.book.stages.update(("atlas","selected","inserted"))
+    run.book.slot_tier=1
+    frame=np.zeros((576,960,3),np.uint8)
+    def step(t,scene,label,approve=True,zone=hub):
+        from play_runtime.vision_score_scene import options
+        choices=options(scene,())
+        index=next(i for i,c in enumerate(choices) if c.label==label) if label else 0
+        monkeypatch.setattr(run.policy,"choose",lambda *a:index)
+        offer=run.offer(frame,scene=scene,captured=t,zone=zone,kind="hideout" if zone==hub else "combat",
+                        atlas=zone!=hub,deaths=0,bound=())
+        run.ack(offer,approve,t+.05)
+    proof=("atlas","selected","occupied","inserted")
+    if case!="missing_tier":
+        proof+=("slot_tier_1",)
+    step(1.,Scene("atlas",(Target("activate",(412,373)),),signals=proof),"activate",case!="rejected")
+    step(2.,Scene("hideout",(Target("device",(576,205)),)),"device")
+    step(3.,Scene("atlas",(Target("close",(600,16)),),signals=("atlas","occupied")),"close")
+    if case=="cancelled":
+        step(4.,Scene("atlas",(Target("node",(420,185)),),signals=("atlas",)),"node")
+    assert not run.activation and "activated" not in run.book.stages
+    t=25. if case=="expired" else 5.
+    step(t,Scene("hideout",(Target("ring",(561,262)),)),"ring")
+    run.unverified(t+.6,hub,0)
+    new="MapPrev:3" if case=="same" else "MapFresh:8"
+    step(t+2.,Scene("field",life=1.),None,zone=new)
+    step(t+3.,Scene("field",life=1.),None,zone=new)
+    run.close()
+    assert not run.book.cycles and not run.book.cleared
+    assert run.book.play_seconds.get(new)==(None if case=="same" else 1.)
+    receipts=[(r["action"],k) for r in map(json.loads,run.log_path.read_bytes().splitlines())
+              for k in r["scores"] if k in ("activated","entered")]
+    assert receipts==([("click/activate","activated"),("click/ring","entered")] if case=="fresh" else [])
+
+
 def test_cycle_reward_follows_the_two_approved_portal_actions(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"cycle")
     hub="HideoutA:1"

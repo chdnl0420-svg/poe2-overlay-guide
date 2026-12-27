@@ -7460,7 +7460,7 @@ def _play(
                                 rejection = actions.last_drop_reason or "ack_mismatch"
                             if wire is not None:
                                 wire.finish(actions, prediction, None, acked)
-                            if acked and sent and decision:
+                            if acked and sent and decision and scene.screen == "field" and pre_kind in ("field", "combat"):
                                 feedback.offer(frame, start, time.monotonic(), sent, prediction["cursor"])
                     except demo._End as exc:
                         if str(exc) != "unsafe_screen":

@@ -368,7 +368,9 @@ class ScoreRun:
             self.ui_actions["entered"] = (offer,now,None)
         if offer.screen == "atlas" and offer.action.label in ("node","close","stone"):
             self.activation = None
-            self.ui_actions.pop("activated",None)
+            if (offer.action.label!="close" or "occupied" not in getattr(offer,"signals",())
+                    or "tier_incompatible" in offer.signals):
+                self.ui_actions.pop("activated",None)
         if offer.screen == "atlas" and offer.action.label == "activate":
             self._device_receipt = None
             self._receipt_empty_frames = 0
@@ -1074,6 +1076,11 @@ class ScoreRun:
         if (atlas and entry and not deaths and self.book.zone==entry[0].zone==self.book.private_hub
                 and zone!=entry[0].zone and 0<captured-entry[1]<=20.):
             signals.add("portal_entry")
+            activation=self.ui_actions.get("activated")
+            if (activation and scene.screen=="field" and activation[0].zone==entry[0].zone
+                    and 0<entry[1]-activation[1]<=15. and captured-activation[1]<=20.
+                    and {"selected","inserted","occupied",f"slot_tier_{self.book.desired_tier}"}.issubset(activation[0].signals)):
+                signals.add("activation_entry")
         if deaths:
             self.ui_actions.pop("early_exit",None)
             self.ui_actions.pop("entered",None)

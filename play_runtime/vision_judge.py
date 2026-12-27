@@ -456,19 +456,33 @@ def _process(root, cancel, counts, budget):
         token = hashlib.sha256(folder.name.encode() + b"\0" + line).hexdigest()
         batches.setdefault(folder, []).append((line, token))
         if token not in done and local_done.get(token) is not True:
-            queue.append((folder, line, token))
+            try:
+                captured = json.loads(line, object_pairs_hook=_unique)["t"]
+            except (ValueError, KeyError, TypeError):
+                captured = None
+            if type(captured) not in (float, int) or not 0 <= captured < math.inf:
+                captured = -1
+            queue.append((captured, folder, line, token))
+    queue.sort(key=lambda item: (item[0] < 0, item[0]))
     counts["pending"] = len(queue)
     if state.get("day") != day:
         state.update(day=day, failures=0, retry=0)
         errors.clear()
     key = None
-    for folder, line, token in queue:
+    for captured, folder, line, token in queue:
+        last = reward_guard.get("last_t")
+        emitted = reward_guard.get("last_emitted_t")
+        stale = captured >= 0 and ((last is not None and captured < last)
+                                   or (emitted is not None and captured <= emitted))
+        if token in done or stale:
+            counts["pending"] -= 1
+            if token in done or not votes or captured != emitted:
+                continue
         if (not _enabled(root, cancel) or budget["requests"] >= 5
                 or os.path.lexists(root / "vision_stopped.json")):
+            if stale:
+                continue
             break
-        if token in done:
-            counts["pending"] -= 1
-            continue
         try:
             row = json.loads(line, object_pairs_hook=_unique)
             before, first, a = _image(folder, row["frame"])
@@ -477,12 +491,16 @@ def _process(root, cancel, counts, budget):
             if np.array_equal(first, second):
                 raise ValueError
         except OSError:
+            if stale:
+                continue
             counts["failed"] += 1
             budget["local_validation"] += 1
             diagnostics["local_validation"] += 1
             diagnostics["last_local_validation"] = "io_error"
             continue
         except (KeyError, TypeError, ValueError, cv2.error) as exc:
+            if stale:
+                continue
             counts["failed"] += 1
             budget["local_validation"] += 1
             diagnostics["local_validation"] += 1
@@ -492,6 +510,10 @@ def _process(root, cancel, counts, budget):
             continue
         images = [_jpeg(first), _jpeg(second)]
         digest = hashlib.sha256(category.encode() + b"".join(images)).hexdigest()
+        if stale:
+            if digest not in votes or digest in seen or digest in errors:
+                continue
+            counts["pending"] += 1
         if digest in seen:
             done[token] = True
             counts["pending"] -= 1

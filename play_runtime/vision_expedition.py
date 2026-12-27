@@ -262,10 +262,18 @@ class Expedition:
                 reward["repeat_map"]=-.3
                 self.paid_stages.add("repeat_map")
             if changed and zone not in self.seen:
-                valid_entry = (self.kind=="hideout" and self.zone==self.private_hub and not deaths and "activated" in self.stages
-                               and "portal_entry" in signals and self.slot_tier==self.desired_tier)
-                if valid_entry:
+                arrival = (self.kind=="hideout" and self.zone and self.zone==self.private_hub
+                           and not deaths and "portal_entry" in signals)
+                if arrival:
                     self.play_seconds.setdefault(zone,0.)
+                confirmed = "activated" in self.stages
+                if (arrival and not confirmed and "activation_entry" in signals
+                        and "inserted" in self.stages and self.slot_tier==self.desired_tier):
+                    confirmed = True
+                    if ("activated" not in self.paid_stages
+                            and (not self.unfinished or self.overtime_return==self.unfinished)):
+                        reward["activated"] = self.points["activated"]
+                valid_entry = arrival and confirmed and self.slot_tier==self.desired_tier
                 self.active_tier = self.desired_tier if valid_entry else None
                 self.run_deaths = 0
                 self.slot_tier = None
