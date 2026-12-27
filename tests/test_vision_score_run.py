@@ -646,6 +646,37 @@ def test_repeat_closed_panel_costs_only_the_original_opening_after_actual_return
     assert not [r for r in records if r["captured"] in (5.,6.) and "delay" in r["scores"]]
 
 
+@pytest.mark.parametrize("gap",["alternate","changed","stale","intervention","different_zone"])
+def test_confirmed_round_trip_cost_survives_an_unrelated_panel_only(tmp_path,monkeypatch,gap):
+    run=ScoreRun(tmp_path,FakeEncoder(),"mixed-trip")
+    zone=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    f=np.zeros((576,960,3),np.uint8)
+    floor=Scene("hideout",(Target("stash",(473,205)),),signals=("atlas_check_available",),inventory_closed=True)
+    def step(t,view,index,where=zone):
+        monkeypatch.setattr(run.policy,"choose",lambda *args:index)
+        offer=run.offer(f,scene=view,captured=t,zone=where,kind="hideout",atlas=False,deaths=0,bound=())
+        run.ack(offer,True,t+.03)
+    def trip(t,screen,signals=()):
+        step(t,floor,2 if screen=="stash" else 1)
+        step(t+1.,Scene(screen,(Target("close",(600,15)),),signals=signals),1)
+        step(t+2.,floor,0)
+    trip(1.,"stash")
+    trip(4.,"atlas_tree")
+    assert not run.totals["repeat_view"]
+    if gap=="intervention":
+        run.recover(zone,6.1,"focus_lost")
+    elif gap=="different_zone":
+        step(7.,floor,0,"HideoutB:1")
+    t=44. if gap=="stale" else 9.
+    trip(t,"stash",("stock",) if gap=="changed" else ())
+    run.close()
+    rows=[json.loads(line) for line in run.log_path.read_bytes().splitlines()]
+    charged=[r["captured"] for r in rows if "repeat_view" in r["scores"]]
+    assert charged==([t] if gap=="alternate" else [])
+    assert not [r for r in rows if r["captured"] in (1.,2.,4.,5.,t,t+1.) and "delay" in r["scores"]]
+
+
 def test_verified_progress_in_hideout_does_not_cost_delay_or_reward_retracing(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"approach")
     zone=run.book.zone=run.book.private_hub="HideoutA:1"

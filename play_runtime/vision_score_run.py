@@ -126,7 +126,8 @@ class ScoreRun:
         self.refill_seen = 0
         self.selection = None
         self.ui_actions = {}
-        self._last_visit=self._view=self._view_at=self._close_at=None
+        self._visits={}
+        self._view=self._view_at=self._close_at=None
         self.last_attack = -10.
         self.xp_floor = None
         self.xp_confirm = None
@@ -336,7 +337,7 @@ class ScoreRun:
             if self._view and offer.screen==self._view[0] and offer.action.label in ("close","close_atlas_tree"):
                 self._close_at=now
             else:
-                self._last_visit=None
+                self._visits.clear()
                 self.ui_actions.pop("repeat_view",None)
         if (self.revive_due and offer.screen=="death" and offer.action.kind=="click"
                 and offer.action.label=="revive"):
@@ -411,16 +412,18 @@ class ScoreRun:
             view=(scene.screen,frozenset(scene.signals),tuple(sorted(t.name for t in scene.targets)),
                   self.atlas_progress.points)
             if self._view and view!=self._view:
-                self._last_visit=None
+                self._visits.clear()
                 self.ui_actions.pop("repeat_view",None)
             elif not self._view:
                 self._view,self._view_at=view,now
             return
         if self._view:
             if self._close_at and now>self._close_at:
-                previous,self._last_visit=self._last_visit,self._view
-                if previous==self._view:
-                    self._previous_ui=None
+                self._previous_ui=None
+                screen=self._view[0]
+                previous=self._visits.get(screen)
+                self._visits[screen]=(self._view,now)
+                if previous and previous[0]==self._view and 0<now-previous[1]<=30.:
                     scores["repeat_view"]=-.035*min(3.,self._view_at-stamp)
                     return
             self.ui_actions.pop("repeat_view",None)
@@ -804,7 +807,7 @@ class ScoreRun:
                 and "repeat_view" in self.ui_actions and 0<=now-self.ack_time<=.1):
             self.unverified(now,zone,0)
             return
-        self._last_visit=None
+        self._visits.clear()
         self.ui_actions.pop("repeat_view",None)
         last=self.pending or self.deferred or (self.resolved[0] if self.resolved else None)
         if last and last.screen=="field" and last.zone==zone:
@@ -877,7 +880,7 @@ class ScoreRun:
         if zone!=self.zone or deaths or scene.screen!="field":
             self.focus = EnemyFocus()
         if zone != self.zone:
-            self._last_visit=None
+            self._visits.clear()
             self.exploration = Exploration()
             self.vitality = Vitality()
             self.zone = zone
@@ -1148,7 +1151,7 @@ class ScoreRun:
                     scores["revive"]=1.
                 self.revive_due=False
         if scores:
-            self._last_visit=None
+            self._visits.clear()
         self._score_visit(scene,zone,captured,deaths,scores)
         return scene,self._credit_milestones(scores,captured)
 
