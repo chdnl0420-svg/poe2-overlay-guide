@@ -112,6 +112,8 @@ class InterfaceValue:
     def __init__(self,path):
         self.pending = {}
         self.values = {}
+        if path is None:
+            return
         for file in (path.with_suffix(".previous.jsonl"),path):
             if not file.is_file():
                 continue
@@ -164,6 +166,8 @@ class CombatValue:
         self.results = {}
         self.counts = Counter()
         self.sums = Counter()
+        if path is None:
+            return
         for file in (path.with_suffix(".previous.jsonl"), path):
             if not file.is_file():
                 continue

@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from . import vision_judge, vision_io_core
+from .vision_decision_journal import DecisionJournal
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import DEATH_PENALTY, Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
@@ -83,8 +84,8 @@ class ScoreRun:
         self.landmark = Landmark()
         self.landmark_key = ""
         self.log_path = folder / "decisions.jsonl"
-        self.combat = CombatValue(self.log_path)
-        self.interface = InterfaceValue(self.log_path)
+        self.journal = DecisionJournal(self.log_path)
+        self._restore_log_memory()
         self.reader = Reader()
         self.survey = Survey(folder)
         self.exploration = Exploration()
@@ -619,10 +620,18 @@ class ScoreRun:
             scene=replace(scene,zones=zones)
         return scene,encoded
 
+    def _restore_log_memory(self):
+        combat, interface = CombatValue(None), InterfaceValue(None)
+        complete = self.journal.replay(combat.observe, interface.observe)
+        if complete or not hasattr(self, "combat"):
+            self.combat, self.interface = combat, interface
+        self._history_retry_at = None if complete else time.monotonic() + 2.
+
     def close(self):
         self.encode_pool.shutdown(wait=True)
         self.reader.close()
         self.policy.save()
+        self.journal.flush(force=True)
 
     def recover(self,zone,now,code):
         last=self.pending or self.deferred or (self.resolved[0] if self.resolved else None)
@@ -1172,14 +1181,14 @@ class ScoreRun:
             record["context_weight"] = round(offer.context_weight, 6)
         self.combat.observe(record)
         self.interface.observe(record)
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.log_path.exists() and self.log_path.stat().st_size >= 16 * 1024 * 1024:
-            os.replace(self.log_path, self.log_path.with_suffix(".previous.jsonl"))
-        with self.log_path.open("a", encoding="utf8") as out:
-            out.write(json.dumps(record, allow_nan=False) + "\n")
+        self.journal.append(record)
+        if (self._history_retry_at is not None and not self.journal.pending
+                and time.monotonic() >= self._history_retry_at):
+            self._restore_log_memory()
 
     def snapshot(self):
-        return dict(source="score_policy", updates=self.policy.updates,
+        return dict(source="score_policy", updates=self.policy.updates, log_pending=self.journal.pending,
+                    log_lock_events=self.journal.lock_events,
                     combat_samples=self.combat.samples,
                     landmark_offset=self.landmark.previous, closest=self.landmark.best,
                     distance_samples=self.policy.distance.samples,
