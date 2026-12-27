@@ -918,6 +918,44 @@ def test_repeated_visit_cost_counts_return_time_once_and_keeps_the_cap(tmp_path,
     assert not score(6.8,"delay")
 
 
+@pytest.mark.parametrize("interaction",["inspect","hover","changed_view","purchase","focus"])
+def test_other_panel_lookup_preserves_only_independent_repeat_evidence(tmp_path,interaction):
+    from play_runtime.vision_score_scene import Option
+    run=ScoreRun(tmp_path,FakeEncoder(),"check-panel")
+    hub=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    def ack(screen,kind,label,t):
+        item=SimpleNamespace(screen=screen,zone=hub,action=Option(kind,label=label),signals=(),targets=())
+        run.arm_verification(item,t)
+    def see(kind,t,signals=(),labels=("close",)):
+        record={}
+        run._score_visit(Scene(kind,tuple(Target(x,(440,180)) for x in labels),signals=signals),hub,t,0,record)
+        return record
+    def visit(t):
+        ack("hideout","panel","open_atlas_tree",t)
+        see("atlas_tree",t+.8)
+        ack("atlas_tree","click","close",t+1.2)
+        return see("hideout",t+1.8,labels=())
+    assert not visit(1.)
+    run._visits["atlas"]=(None,3.)
+    ack("hideout","click","device",4.)
+    see("atlas",4.5,("atlas",),("node","close"))
+    if interaction=="inspect":
+        ack("atlas","click","node",5.)
+    elif interaction=="hover":
+        ack("atlas","hover","unread",5.)
+    elif interaction=="changed_view":
+        see("atlas",5.,("atlas",),("close",))
+    elif interaction=="purchase":
+        ack("atlas","transfer","stone",5.)
+    else:
+        run.recover(hub,5.,"focus_lost")
+    assert "atlas" not in run._visits
+    result=visit(7.)
+    assert ("repeat_view" in result)==(interaction in ("inspect","hover","changed_view"))
+    run.close()
+
+
 def test_background_grading_uses_only_confirmed_hideout_scenes(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"saved-scenes")
     hub=run.book.private_hub="HideoutA:1"

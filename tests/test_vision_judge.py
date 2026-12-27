@@ -68,6 +68,7 @@ def test_live_combat_judge_masks_frames_and_returns_one_bounded_reward(batch):
             assert not image[:, :432].any() and not image[:, 720:].any() and image[300, 500].any()
         state = json.loads((root / "vision_judge.json").read_text())
         assert list(state["days"].values()) == [1]
+        assert next(iter(state["review_outcomes"].values()))["live"]["score_ready"]==1
         assert list(state["live_token_usage"].values()) == [dict(input_tokens=500, output_tokens=20, cached_input_tokens=0)]
     finally:
         release.set()
@@ -190,6 +191,69 @@ def test_live_combat_judge_falls_back_without_unnecessary_upload(batch, reason):
         live.close()
 
 
+def test_saved_response_audit_distinguishes_model_abstention_and_local_rejection(batch,monkeypatch):
+    root,_,request=batch
+    monkeypatch.setattr(judge,"_TOTAL_DAILY",3)
+    request.side_effect=[("unknown",1,"none"),("success",1,"none"),("success",1,"walk")]
+    counts=run(root)
+    assert counts["judged"]==3 and counts["accepted"]==1
+    ledger=root/"vision_judge.json"
+    state=json.loads(ledger.read_bytes())
+    day=next(iter(state["review_outcomes"]))
+    results=state["review_outcomes"][day]["saved"]
+    assert results["model_unknown"]==results["validation_rejected"]==results["score_ready"]==1
+    assert results["last_response_at"]>0 and "live" not in state["review_outcomes"][day]
+    assert not run(root)["judged"] and request.call_count==3
+    assert json.loads(ledger.read_bytes())["review_outcomes"]==state["review_outcomes"]
+
+
+@pytest.mark.parametrize("result",["model_unknown","validation_rejected","late_or_stopped"])
+def test_live_response_audit_never_counts_a_failed_review_as_a_score(batch,result):
+    root,folder,request=batch
+    def respond(*args):
+        if result=="late_or_stopped":
+            (root/"vision_judge.enabled").unlink()
+        return ("unknown" if result=="model_unknown" else "success",1,"none")
+    request.side_effect=respond
+    before,after=[cv2.imread(str(folder / f"frames/frame_{i:08d}.jpg")) for i in (0,1)]
+    live=judge.LiveCombatJudge(root)
+    try:
+        assert live.submit("sample","attack",before,after)
+        assert wait_result(live)==[("sample",None)]
+        book=json.loads((root/"vision_judge.json").read_bytes())
+        stats=next(iter(book["review_outcomes"].values()))["live"]
+        assert stats[result]==1 and "score_ready" not in stats
+        request.assert_called_once()
+    finally:
+        live.close()
+
+
+def test_corrupt_diagnostic_does_not_interrupt_verification(batch):
+    root,_,request=batch
+    ledger=root/"vision_judge.json"
+    ledger.write_text(json.dumps(dict(days={},done={},seen={},review_outcomes=None)))
+    request.return_value=("unknown",1,"none")
+    assert run(root)["judged"]==5
+    assert request.call_count==5
+    assert next(iter(json.loads(ledger.read_bytes())["review_outcomes"].values()))["saved"]["model_unknown"]==5
+
+
+def test_review_clock_uses_receipt_day_without_moving_the_request_charge(batch,monkeypatch):
+    root,_,request=batch
+    today=judge.datetime.date.today()
+    tomorrow=today+judge.datetime.timedelta(days=1)
+    at=judge.datetime.datetime.combine(tomorrow,judge.datetime.time(0,0,1)).timestamp()
+    monkeypatch.setattr(judge,"_TOTAL_DAILY",1)
+    def reply(*args):
+        monkeypatch.setattr(judge.time,"time",lambda:at)
+        return "unknown",1,"none"
+    request.side_effect=reply
+    assert run(root)["judged"]==1
+    state=json.loads((root/"vision_judge.json").read_bytes())
+    assert state["days"]=={today.isoformat():1}
+    assert state["review_outcomes"]=={tomorrow.isoformat():{"saved":{"model_unknown":1,"last_response_at":at}}}
+
+
 def test_evasion_votes(batch):
     root, folder, request = batch
     path = folder / "manifest.jsonl"
@@ -221,6 +285,7 @@ def test_error_quarantine(batch):
     today = judge.datetime.date.today()
     with patch.object(judge, "datetime") as calendar, patch.object(judge, "time") as clock:
         calendar.date.today.return_value = today
+        calendar.date.fromtimestamp.return_value = today
         clock.time.return_value = 1000
         assert run(root)["failed"] == 1
         assert run(root)["pending"] == 6

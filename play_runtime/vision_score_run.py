@@ -391,7 +391,10 @@ class ScoreRun:
             if self._view and offer.screen==self._view[0] and offer.action.label in ("close","close_atlas_tree"):
                 self._close_at=now
             else:
-                self._visits.clear()
+                if offer.action.kind=="hover" or (offer.screen=="atlas" and offer.action.label=="node"):
+                    self._visits.pop(offer.screen,None)
+                else:
+                    self._visits.clear()
                 self.ui_actions.pop("repeat_view",None)
         if (self.revive_due and offer.screen=="death" and offer.action.kind=="click"
                 and offer.action.label=="revive"):
@@ -496,7 +499,8 @@ class ScoreRun:
             view=(scene.screen,frozenset(scene.signals),tuple(sorted(t.name for t in scene.targets)),
                   self.atlas_progress.points)
             if self._view and view!=self._view:
-                self._visits.clear()
+                self._visits.pop(self._view[0],None)
+                self._visits.pop(scene.screen,None)
                 self.ui_actions.pop("repeat_view",None)
             elif not self._view:
                 self._view=view

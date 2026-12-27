@@ -410,6 +410,18 @@ def _retire(folder, lines):
         return
 
 
+def _note_response(state, received, mode, disposition):
+    day = datetime.date.fromtimestamp(received).isoformat()
+    counts = state
+    for key in ("review_outcomes", day, mode):
+        if not isinstance(counts.get(key), dict):
+            counts[key] = {}
+        counts = counts[key]
+    previous = counts.get(disposition, 0)
+    counts[disposition] = previous + 1 if type(previous) is int and previous >= 0 else 1
+    counts["last_response_at"] = received
+
+
 def _process(root, cancel, counts, budget):
     ledger = root / "vision_judge.json"
     state = {"days": {}, "seen": {}, "done": {}}
@@ -560,6 +572,7 @@ def _process(root, cancel, counts, budget):
         budget["requests"] += 1
         try:
             vote = _request(key, _action_evidence(category, a, b), images)
+            received = time.time()
             outcome, strength = vote[:2]
             expected = ("walk" if category.startswith("move ") else
                         {"dodge": "roll", "escape_shot": "escape_shot"}.get(category, "none"))
@@ -613,7 +626,9 @@ def _process(root, cancel, counts, budget):
                 or reward == 0
                 or (category in _OPPORTUNITIES and reward > 0)):
             counts["unknown"] += 1
+            _note_response(state, received, "saved", "model_unknown" if vote[0]=="unknown" else "validation_rejected")
         else:
+            _note_response(state, received, "saved", "score_ready")
             votes[digest] = [reward, evasion]
             save()
             if not _enabled(root, cancel):
@@ -793,6 +808,7 @@ class LiveCombatJudge:
                 usage = {}
                 try:
                     outcome, strength, evasion = _request(key, _action_evidence(category, *bars), views, usage)
+                    received = time.time()
                 except Exception:
                     state["failures"] = min(6, state.get("failures", 0) + 1)
                     state["retry"] = time.time() + 15 * 2**state["failures"]
@@ -806,10 +822,14 @@ class LiveCombatJudge:
                         totals[metric] = totals.get(metric, 0) + count
                     _atomic(ledger, json.dumps(state).encode())
                 if not _enabled(self.root, self.cancel) or time.monotonic() >= deadline:
+                    _note_response(state, received, "live", "late_or_stopped")
+                    _atomic(ledger, json.dumps(state).encode())
                     return None
                 value = _call_reward_guard(state.setdefault("live_reward_guard", {}),
                                            category=category, outcome=outcome, strength=strength, evasion=evasion,
                                            t=time.time(), before_bar=bars[0], after_bar=bars[1])
+                _note_response(state, received, "live", "model_unknown" if outcome=="unknown" else
+                               "score_ready" if value else "validation_rejected")
                 _atomic(ledger, json.dumps(state).encode())
                 return value
         finally:
