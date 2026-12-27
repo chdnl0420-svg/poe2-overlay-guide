@@ -20,6 +20,46 @@ class DecisionJournal:
         if self.path.exists() and self.path.stat().st_size >= 16 * 1024 * 1024:
             os.replace(self.path, self.path.with_suffix(".previous.jsonl"))
 
+    def history_version(self):
+        versions = []
+        for path in (self.path, self.path.with_suffix(".previous.jsonl")):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                if path == self.path:
+                    raise
+                continue
+            versions.append((path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        return versions
+
+    @staticmethod
+    def _read_snapshot(path):
+        if os.name != "nt":
+            return path.read_bytes()
+        import _winapi
+        import msvcrt
+        share_read_write_delete = 1 | 2 | 4
+        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, share_read_write_delete, 0,
+                                    _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+        with os.fdopen(fd, "rb") as source:
+            return source.read()
+
+    def newest_first(self, versions):
+        for path, _, _, size, _ in versions:
+            data = self._read_snapshot(path)
+            if len(data) != size or (data and not data.endswith(b"\n")):
+                raise ValueError("Incomplete decision journal")
+            end = len(data) - 1
+            while end > 0:
+                start = data.rfind(b"\n", 0, end) + 1
+                yield json.loads(data[start:end])
+                end = start - 1
+
     def _defer(self):
         self.pending = True
         self.retry_at = time.monotonic() + .5

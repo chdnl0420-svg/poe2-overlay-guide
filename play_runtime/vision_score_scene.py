@@ -457,15 +457,25 @@ def map_complete(lines):
                             "".join(text.lower().split())) for text in lines)
 
 
+def _tooltip_level(text):
+    match = re.fullmatch(r"[^\w\d]{0,2}(?:몬스터레벨|monsterlevel)[:：](\d{2})", "".join(text.lower().split()))
+    return int(match[1]) if match else None
+
+
+def _tooltip_tier_hint(text):
+    matches = re.findall(r"(?<!\d)(\d{1,2})등급|tier(\d{1,2})(?!\d)", "".join(text.lower().split()))
+    return int(matches[0][0] or matches[0][1]) if len(matches) == 1 else None
+
+
 def waystone_tier(lines):
     tiers = set()
     levels = set()
     modified = False
     for text in lines:
         text = "".join(text.lower().split())
-        level = re.fullmatch(r"(?:몬스터레벨|monsterlevel)[:：](\d{2})", text)
-        if level:
-            levels.add(int(level[1]))
+        level = _tooltip_level(text)
+        if level is not None:
+            levels.add(level)
         match = re.fullmatch(r"([가-힣a-z]{1,24})?(?:경로석\((\d{1,2})등급\)|waystone\(tier(\d{1,2})\))"
                              r"([-–—][가-힣a-z]{1,32})?", text)
         if match:
@@ -1033,7 +1043,7 @@ class Reader:
         header_box = (center-137,top-3,center+137,min(top+46,y))
         rows = self.region(frame, header_box, 4.)
         title_pattern = re.compile(r"(?:경로석\s*(?:\(|\d+\s*등급)|waystone\s*(?:\(|tier\s*\d+))", re.I)
-        titles = [r for r in rows if title_pattern.search(r["text"])]
+        titles = [r for r in rows if title_pattern.search(r["text"]) or _tooltip_tier_hint(r["text"]) is not None]
         if len(titles)!=1:
             return 0
         lines = [row["text"] for row in rows]
@@ -1041,16 +1051,11 @@ class Reader:
         if tier or frame is not self.frame:
             return tier
         header=titles[0]
-        compact_title = "".join(header["text"].lower().split())
-        one_hint = re.compile(r"(?:경로석\(?1등급|waystone\(?tier1(?!\d))")
-        level_65 = re.compile(r"(?:몬스터레벨|monsterlevel)[:：]65")
-        if (one_hint.search(compact_title)
-                and any(level_65.fullmatch("".join(line.lower().split())) for line in lines)):
+        if _tooltip_tier_hint(header["text"]) == 1 and any(_tooltip_level(line) == 65 for line in lines):
             native = [r["text"] for r in self.region(frame, header_box, 2.)]
-            native_titles = [line for line in native if title_pattern.search(line)]
-            native_levels = [line for line in native if level_65.fullmatch("".join(line.lower().split()))]
-            if (len(native_titles) == 1 and one_hint.search("".join(native_titles[0].lower().split()))
-                    and native_levels):
+            native_titles = [line for line in native if title_pattern.search(line) or _tooltip_tier_hint(line) is not None]
+            native_levels = [line for line in native if _tooltip_level(line) == 65]
+            if len(native_titles) == 1 and _tooltip_tier_hint(native_titles[0]) == 1 and native_levels:
                 if waystone_tier(lines + native) == 1:
                     return 1
                 row_y = header_box[1] + header["y"]

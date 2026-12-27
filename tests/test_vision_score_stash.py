@@ -185,6 +185,31 @@ def test_missing_title_punctuation_only_retries_the_same_row_with_corroborated_l
     assert reader.item_tier(frame, (668, 357)) == 0
 
 
+def test_slot_ocr_can_retry_a_damaged_category_but_never_authorizes_it(monkeypatch):
+    from play_runtime.vision_score_scene import waystone_tier
+    reader = Reader()
+    frame = stash_frame()
+    frame[66, 321:475] = 108
+    frame[72:82, 362:430:2] = 157
+    reader.bind(frame, np.zeros((1351, 2560, 3), np.uint8))
+    bad = {"text":"경로쒸1등급)", "x":110, "y":18, "w":57, "h":12}
+    original = dict(bad, text="경로석 (1등급)")
+    level = {"text": "'몬스터 레벨: 65"}
+    def scan(_, box, scale):
+        if scale == 4.:
+            return [bad, {"text": ",몬스터 레벨: 65"}]
+        return [original] if box[3] - box[1] < 25 else [original, level]
+    monkeypatch.setattr(reader, "region", scan)
+    monkeypatch.setattr(reader, "read_text", lambda *args: [])
+    assert reader.item_tier(frame, (398, 278)) == 1
+    original["text"] = "다른 물건 (1등급)"
+    assert reader.item_tier(frame, (398, 278)) == 0
+    original["text"] = "경로석 (1등급)"
+    level["text"] = "•몬스터 레벨: 66"
+    assert reader.item_tier(frame, (398, 278)) == 0
+    assert not waystone_tier(["경로석 (1등급)", "•몬스터 레벨: 66"])
+
+
 def test_only_the_current_tooltip_header_identifies_a_waystone(monkeypatch):
     r = Reader()
     f = np.zeros((576,960,3),np.uint8)

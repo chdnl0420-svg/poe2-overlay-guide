@@ -1008,6 +1008,161 @@ def test_existing_insertion_can_recover_only_from_confirmed_current_zone_history
     run.close()
 
 
+def test_first_slot_observation_after_return_restores_receipt_without_awarding_stage(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "restore_partial")
+    zone = run.book.zone = run.book.private_hub = "HideoutA:1"
+    run.book.last_clear = "MapTrial:10"
+    run.book.cleared.add(run.book.last_clear)
+    run.book.returned.add(run.book.last_clear)
+    sid = "session_20260101T120000Z_000001_abcd01"
+    folder = tmp_path / "vision_session_history"
+    folder.mkdir()
+    (folder / (sid + ".json")).write_text(json.dumps(dict(session_id=sid, mode="practice", app_version="1.1.425")))
+    run.log_path.parent.mkdir(exist_ok=True)
+    transfer = dict(t=10., session=sid, source="score_policy", event="decision", screen="atlas",
+                    instance=zone, action="transfer/stone", ack=True, labels=["stone"], signals=["atlas", "selected"])
+    occupied = dict(transfer, t=11., action="click/close", signals=["atlas", "selected", "occupied"])
+    run.log_path.write_text(json.dumps(transfer)+"\n"+json.dumps(occupied)+"\n")
+    assert run.restore_insertion(zone, 1.)
+    assert "inserted" not in run.book.stages and not run.totals
+    run.selection = (zone, 15., 1)
+    button = Target("activate", (410, 350))
+    panel = Scene("atlas", (button,), signals=("atlas", "selected", "occupied"))
+    assert button not in run.verify_insertion(panel, zone, 16.).targets
+    verified = Scene("atlas", (button,), signals=panel.signals + ("slot_tier_one",))
+    assert button in run.verify_insertion(verified, zone, 17.).targets
+    run.book.stages.add("inserted")
+    unverified = run.verify_insertion(panel, zone, 18.)
+    assert button not in unverified.targets and "inserted" not in unverified.signals
+    assert button in run.verify_insertion(verified, zone, 19.).targets
+    run.close()
+
+
+def test_unknown_device_zone_cannot_match_an_absent_receipt(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "unbound")
+    button = Target("activate", (410, 350))
+    panel = Scene("atlas", (button,), signals=("atlas", "selected", "occupied", "slot_tier_one"))
+    for missing in (None, ""):
+        run.book.private_hub = missing
+        run.selection = (missing, 4., 1)
+        result = run.verify_insertion(panel, missing, 5.)
+        assert button not in result.targets and "inserted" not in result.signals
+    run.close()
+
+
+def test_incompatible_selected_node_cannot_discard_a_confirmed_device_receipt(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "incompatible")
+    zone = run.book.private_hub = run._device_receipt = "HideoutA:1"
+    run.selection = (zone, 1., 1)
+    incompatible = Scene("atlas", signals=("atlas", "selected", "tier_incompatible"))
+    for t in (2., 3.):
+        run.verify_insertion(incompatible, zone, t)
+    assert run._device_receipt == zone
+    empty = Scene("atlas", signals=("atlas", "selected", "bag_unmarked"))
+    run.verify_insertion(empty, zone, 4.)
+    assert run._device_receipt == zone
+    run.verify_insertion(empty, zone, 5.)
+    assert run._device_receipt is None
+    run.close()
+
+
+def test_insertion_receipt_survives_log_growth_and_rotation_within_one_visit(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "long_visit")
+    zone = run.book.zone = run.book.private_hub = "HideoutA:1"
+    run.book.unfinished = "MapTrial:8"
+    sid = "session_20261227T104713Z_000001_9f32d8"
+    folder = tmp_path / "vision_session_history"
+    folder.mkdir()
+    (folder / (sid + ".json")).write_text(json.dumps(dict(session_id=sid, mode="practice", app_version="1.1.426")))
+    transfer = dict(t=10., session=sid, source="score_policy", event="decision", screen="atlas",
+                    instance=zone, action="transfer/stone", ack=True, labels=["stone"], signals=["atlas", "selected"])
+    occupied = dict(transfer, t=11., action="click/close", signals=["atlas", "selected", "occupied"])
+    record = lambda row: json.dumps(row).encode() + b"\n"
+    later = record(dict(transfer, t=12., screen="hideout", action="wait", signals=[], visual="a"*900)) * 2100
+    assert len(later) > 2_097_152
+    run.log_path.parent.mkdir(exist_ok=True)
+    previous = run.log_path.with_suffix(".previous.jsonl")
+    for rotated in (False, True):
+        run._device_receipt = None
+        if rotated:
+            previous.write_bytes(record(transfer))
+        run.log_path.write_bytes((b"" if rotated else record(transfer)) + record(occupied) + later)
+        assert run.restore_insertion(zone, 1.)
+        assert run._device_receipt == zone and not run.book.stages and not run.totals
+    empty = dict(transfer, t=13., action="wait")
+    for barrier in (record(dict(transfer, t=13., action="click/activate")),
+                    record(dict(transfer, t=13., action="click/activate", ack=False, reason="late_ack")),
+                    record(dict(transfer, t=13., action="click/activate", ack=False, reason="worker_timeout")),
+                    record(dict(transfer, t=13., instance="MapTrial:9")),
+                    record(empty) + record(dict(empty, t=14.)),
+                    b'{"source": "score_policy", "event":\n'):
+        run.log_path.write_bytes(record(occupied) + later + barrier)
+        assert not run.restore_insertion(zone, 1.)
+    run.log_path.write_bytes(record(occupied) + later + record(empty) + record(empty))
+    assert run.restore_insertion(zone, 1.)
+    mismatch = dict(empty, t=14., signals=["atlas", "selected", "tier_incompatible"])
+    run.log_path.write_bytes(record(occupied) + later + record(empty) + record(mismatch))
+    assert run.restore_insertion(zone, 1.)
+    run.log_path.write_bytes(record(occupied) + later)
+    assert not run.restore_insertion(zone, 10.5)
+    run.close()
+
+
+def test_log_can_rotate_during_receipt_verification_without_restoring_old_proof(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "rotation")
+    zone = run.book.zone = run.book.private_hub = "HideoutA:1"
+    run.book.unfinished = "MapTrial:8"
+    sid = "session_20261227T104713Z_000001_9f32d8"
+    folder = tmp_path / "vision_session_history"
+    folder.mkdir()
+    (folder / (sid + ".json")).write_text(json.dumps(dict(session_id=sid, mode="practice", app_version="1.1.426")))
+    transfer = dict(t=10., session=sid, source="score_policy", event="decision", screen="atlas",
+                    instance=zone, action="transfer/stone", ack=True, labels=["stone"], signals=["atlas", "selected"])
+    occupied = dict(transfer, t=11., action="wait", signals=["atlas", "selected", "occupied"])
+    run.journal.append(transfer)
+    run.journal.append(occupied)
+    previous = run.log_path.with_suffix(".previous.jsonl")
+    loads = json.loads
+    def rotate_on_decode(*args, **kwargs):
+        row = loads(*args, **kwargs)
+        if row == occupied and not previous.exists():
+            run.log_path.replace(previous)
+            run.journal.append(dict(occupied, t=12., action="click/activate"))
+        return row
+    monkeypatch.setattr(json, "loads", rotate_on_decode)
+    assert not run.restore_insertion(zone, 1.)
+    assert previous.exists() and not run.journal.pending
+    assert not run.restore_insertion(zone, 1.)
+    assert not run._device_receipt and not run.book.stages and not run.totals
+    run.close()
+
+
+def test_confirmed_transfer_survives_closing_the_panel_after_first_occupied_frame(tmp_path):
+    from play_runtime.vision_score_scene import Option
+    run = ScoreRun(tmp_path, FakeEncoder(), "panel_close")
+    zone = run.book.private_hub = "HideoutA:1"
+    button = Target("activate", (410, 350))
+    empty = Scene("atlas", signals=("atlas", "selected"))
+    occupied = Scene("atlas", (button,), signals=("atlas", "selected", "occupied"))
+    validated = Scene("atlas", (button,), signals=occupied.signals + ("slot_tier_one",))
+    def accepted(kind, label, at):
+        run.arm_verification(SimpleNamespace(screen="atlas", zone=zone, action=Option(kind, label=label)), at)
+    accepted("click", "node", 1.)
+    run.verify_insertion(empty, zone, 1.1)
+    run.verify_insertion(empty, zone, 1.2)
+    accepted("transfer", "stone", 1.3)
+    assert button not in run.verify_insertion(occupied, zone, 1.5).targets
+    accepted("click", "close", 1.6)
+    run.verify_insertion(Scene("hideout"), zone, 1.8)
+    accepted("click", "node", 2.)
+    run.verify_insertion(occupied, zone, 2.1)
+    assert button not in run.verify_insertion(occupied, zone, 2.2).targets
+    restored = run.verify_insertion(validated, zone, 2.3)
+    assert button in restored.targets and "inserted" in restored.signals
+    assert not run.totals
+    run.close()
+
+
 def test_stone_in_reopened_panel_needs_old_receipt_and_current_tier(tmp_path):
     from play_runtime.vision_score_scene import Option
     run=ScoreRun(tmp_path,FakeEncoder(),"reopen")
@@ -1023,6 +1178,7 @@ def test_stone_in_reopened_panel_needs_old_receipt_and_current_tier(tmp_path):
     run.book.stages.add("inserted")
     assert not run.verify_insertion(raw,key,2.3).targets
     assert run.verify_insertion(seen,key,2.5).targets == (item,)
+    assert not run.verify_insertion(raw,key,2.6).targets
     run.close()
 
 

@@ -137,6 +137,8 @@ class ScoreRun:
         self._next_boss_restore = 0.
         self._depleted_streak = 0
         self._empty_device_zone = None
+        self._device_receipt = None
+        self._receipt_empty_frames = 0
         self._dead_ring_zone = ""
         self._dead_ring_at = 0.0
         self._ring_fail_streak = 0
@@ -258,6 +260,8 @@ class ScoreRun:
         if offer.action.label == "ring" and offer.screen == "hideout":
             self.ui_actions["entered"] = (offer,now,None)
         if offer.screen == "atlas" and offer.action.label == "activate":
+            self._device_receipt = None
+            self._receipt_empty_frames = 0
             self.activation = (offer.zone, now, 0)
             self._clear_dead_ring()
             self._bad_atlas_nodes.clear()
@@ -266,6 +270,8 @@ class ScoreRun:
             self.selection = (offer.zone, now, 0) if offer.action.label == "node" else None
         if (offer.screen == "atlas" and offer.action.kind == "transfer"
                 and offer.action.label == "stone"):
+            self._device_receipt = None
+            self._receipt_empty_frames = 0
             self.insertion = (offer.zone, now, 0)
         if offer.screen == "waypoint" and offer.action.label == "hideout":
             self.destination = offer.zone, now
@@ -366,6 +372,9 @@ class ScoreRun:
 
     def verify_insertion(self, scene, zone, captured):
         dead_ring = self._is_dead_ring(zone, captured)
+        if self._device_receipt != zone:
+            self._device_receipt = None
+            self._receipt_empty_frames = 0
         stock_seen = not {"occupied", "bag_marked", "supplied"}.isdisjoint(scene.signals)
         if zone != self._empty_device_zone or stock_seen:
             self._empty_device_zone = None
@@ -391,6 +400,7 @@ class ScoreRun:
         if scene.screen != "atlas":
             self.insertion = None
             self.selection = None
+            self._receipt_empty_frames = 0
             self._bad_atlas_nodes.clear()
             return scene
         if self._bad_atlas_nodes:
@@ -419,19 +429,26 @@ class ScoreRun:
                 ready = seen == 2
         if ready and zone == self.book.private_hub and "bag_unmarked" in scene.signals and not stock_seen:
             self._empty_device_zone = zone
+        if zone and self._device_receipt == zone:
+            empty_slot = ready and self._empty_compatible_slot(scene.signals)
+            self._receipt_empty_frames = self._receipt_empty_frames + 1 if empty_slot else 0
+            if self._receipt_empty_frames >= 2:
+                self._device_receipt = None
         if not ready:
             scene = replace(scene, signals=tuple(t for t in scene.signals if t != "selected"),
                             targets=tuple(t for t in scene.targets if t.name not in ("stone","activate")))
-        elif ("slot_tier_one" in scene.signals and "occupied" in scene.signals
-              and self.book.private_hub == zone and "inserted" in self.book.stages):
-            self.insertion = (zone,captured,2)
-            return self._prune_atlas_close(scene)
+        elif (zone and "slot_tier_one" in scene.signals and "occupied" in scene.signals
+              and self.book.private_hub == zone and ("inserted" in self.book.stages or self._device_receipt == zone)):
+            return self._prune_atlas_close(replace(scene, signals=scene.signals + ("inserted",)))
         if self.insertion:
             source, at, seen = self.insertion
             if source != zone or (captured - at > 10. and seen < 2):
                 self.insertion = None
             elif captured > at:
                 if "selected" in scene.signals and "occupied" in scene.signals:
+                    if zone and zone == self.book.private_hub and self.activation is None and "activated" not in self.book.stages:
+                        self._device_receipt = zone
+                        self._receipt_empty_frames = 0
                     self.insertion = (source, at, min(2, seen+1))
                     if seen >= 1:
                         return self._prune_atlas_close(replace(scene, signals=scene.signals + ("inserted",)))
@@ -480,29 +497,34 @@ class ScoreRun:
 
     def restore_insertion(self, zone, started):
         if (not started or not zone or zone!=self.book.private_hub or zone!=self.book.zone
-                or not self.book.unfinished or self.book.stages.intersection(("inserted","activated"))):
+                or (not self.book.unfinished and self.book.last_clear not in self.book.returned)
+                or self.book.stages.intersection(("inserted","activated")) or self.journal.pending):
             return False
         proof = None
         next_decision = None
+        next_empty_slot = None
         try:
-            with self.log_path.open("rb") as source:
-                source.seek(max(0, self.log_path.stat().st_size-2_097_152))
-                lines=source.read().splitlines()
-            for line in reversed(lines):
-                if b'"decision"' not in line:
+            versions = self.journal.history_version()
+            for row in self.journal.newest_first(versions):
+                if row.get("source")!="score_policy" or row.get("event") != "decision":
                     continue
-                row=json.loads(line)
-                if row.get("source")!="score_policy":
-                    continue
+                if row["t"] < started or row["instance"] != zone:
+                    return False
+                if row["action"] == "click/activate":
+                    return False
                 late_transfer = (row.get("reason") == "late_ack" and row.get("action") == "transfer/stone"
                                  and row.get("screen") == "atlas")
                 if row.get("ack") is not True and not late_transfer:
                     continue
-                if row["t"]<started or row["instance"]!=zone or row["action"]=="click/activate":
-                    return False
                 following = next_decision
                 if row.get("ack") is True:
                     next_decision = row
+                    signals = row.get("signals", ())
+                    empty_slot = (row.get("screen") == "atlas" and self._empty_compatible_slot(signals)
+                                  and row["action"] != "transfer/stone")
+                    if empty_slot and next_empty_slot and row["session"] == next_empty_slot[0] and row["t"] < next_empty_slot[1]:
+                        return False
+                    next_empty_slot = (row["session"], row["t"]) if empty_slot else None
                 if row.get("screen")!="atlas":
                     continue
                 signals=set(row.get("signals",()))
@@ -516,7 +538,8 @@ class ScoreRun:
                     if late_transfer:
                         continue
                     return False
-                if not late_transfer and (not proof or proof["session"]!=sid or not 0<proof["t"]-row["t"]<=10.):
+                fully_confirmed = proof and proof["session"] == sid and 0 < proof["t"] - row["t"] <= 10.
+                if not late_transfer and not fully_confirmed and not self._followed_by_occupied_slot(row, following):
                     return False
                 path=self.log_path.parent.parent/"vision_session_history"/(sid+".json")
                 history=json.loads(path.read_text(encoding="utf8"))
@@ -525,12 +548,22 @@ class ScoreRun:
                     return False
                 if late_transfer and not self._verified_late_transfer(row, following, history):
                     continue
+                if self.journal.pending or versions != self.journal.history_version():
+                    return False
+                if not late_transfer and not fully_confirmed:
+                    self._device_receipt = zone
+                    self._receipt_empty_frames = 0
+                    return True
                 self.book.stages.update(("atlas","selected","inserted"))
                 self.book.save()
                 return True
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return False
         return False
+
+    @staticmethod
+    def _empty_compatible_slot(signals):
+        return "selected" in signals and {"occupied", "travel_only", "tier_incompatible"}.isdisjoint(signals)
 
     def restore_boss_goal(self, zone, now):
         survey = self.survey
@@ -574,11 +607,15 @@ class ScoreRun:
             return
 
     @staticmethod
+    def _followed_by_occupied_slot(row, following):
+        return (following is not None and following.get("ack") is True and following.get("screen") == "atlas"
+                and following.get("session") == row["session"] and following.get("instance") == row["instance"]
+                and 0 < following["t"] - row["t"] <= 2 and "occupied" not in row["signals"]
+                and {"selected", "occupied"}.issubset(following.get("signals", ())))
+
+    @staticmethod
     def _verified_late_transfer(row, following, history):
-        if (not following or following.get("ack") is not True or following.get("screen") != "atlas"
-                or following.get("session") != row["session"] or following.get("instance") != row["instance"]
-                or not 0 < following["t"] - row["t"] <= 2 or "occupied" in row["signals"]
-                or not {"selected", "occupied"}.issubset(following.get("signals", ()))):
+        if not ScoreRun._followed_by_occupied_slot(row, following):
             return False
         dispatch = row.get("stages_ms", {}).get("input", -1)
         elapsed = row.get("capture_to_ack_ms", 0)
