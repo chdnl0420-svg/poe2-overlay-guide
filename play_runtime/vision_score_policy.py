@@ -15,9 +15,11 @@ def _matrix(value, width):
 
 
 class DistanceValue:
-    def __init__(self, movement, duration=None):
+    def __init__(self, movement, duration=None, roll=None):
         self.movement = movement
         self.duration = duration
+        self.roll=roll
+        self.roll_motion=np.zeros((3,2))
         self.gram = np.eye(12) * 3.5
         self.cross = np.zeros(12)
         self.samples = 0
@@ -35,6 +37,10 @@ class DistanceValue:
             keys = keys * np.expand_dims(actions[...,self.duration] / (.29 * lengths),axis=-1)
         return offset, keys
 
+    def _roll_inputs(self,actions):
+        xy=actions[:,self.duration-2:self.duration]*np.array([480.,312.])/100.
+        return np.column_stack((np.ones(len(xy)),xy))
+
     def fit_motion(self,replay,at):
         if self.duration is None or not replay or at-self.fit_at<16:
             return
@@ -42,6 +48,10 @@ class DistanceValue:
         before,chosen,after=np.stack(before),np.stack(chosen),np.stack(after)
         delta=(before[:,-2:]-after[:,-2:])*160.
         valid=(before[:,-3]==1.) & (after[:,-3]==1.) & (np.linalg.norm(delta,axis=1)<=90.)
+        if self.roll is not None:
+            rolling=valid & (chosen[:,self.roll]==1.)
+            inputs=self._roll_inputs(chosen[rolling])
+            self.roll_motion=np.linalg.solve(inputs.T@inputs+np.eye(3)*3.,inputs.T@delta[rolling])
         valid &= chosen[:,self.movement].any(axis=1) & (chosen[:,self.duration]>0)
         _,inputs=self._inputs(before[0],chosen[valid])
         self.motion=np.linalg.solve(inputs.T@inputs+np.eye(4)*2.,inputs.T@delta[valid])
@@ -69,6 +79,10 @@ class DistanceValue:
             unique,inverse=np.unique(keys,axis=0,return_inverse=True)
             scores=np.array([self.surface.gain(move)/160. for move in unique@self.motion])
             predicted=scores[inverse.reshape(-1)]
+            if self.roll is not None:
+                rolling=actions[:,self.roll]==1.
+                offsets=self._roll_inputs(actions[rolling])@self.roll_motion
+                predicted[rolling]=[self.surface.gain(delta)/160. for delta in offsets]
         if recent and self.duration is not None and visual_width:
             before, chosen, _, after, _ = zip(*recent)
             before,chosen,after = np.stack(before),np.stack(chosen),np.stack(after)
@@ -207,7 +221,7 @@ class CombatValue:
 
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
-                 movement=None, duration=None, previous_action_dim=None, targets=None):
+                 movement=None, duration=None, previous_action_dim=None, targets=None, roll=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
@@ -216,7 +230,7 @@ class ScorePolicy:
         self.chosen_probability = 0.
         self.distance_enabled = True
         self.targets = targets
-        self.distance = DistanceValue(movement,duration) if movement is not None else None
+        self.distance = DistanceValue(movement,duration,roll) if movement is not None else None
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
         self.weights = np.zeros((65, action_dim), np.float32)
         self.slow_encoder = self.encoder.copy()

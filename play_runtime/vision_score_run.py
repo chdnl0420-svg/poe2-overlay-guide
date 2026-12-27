@@ -16,7 +16,7 @@ from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
 from .vision_survey import Survey,wall_observation,remaining_distance
-from .vision_score_scene import _overlay_crop
+from .vision_score_scene import _overlay_crop, ROLL_INDEX
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
                                  TARGET_SLICE, Option, Reader, action_groups, features, options, experience_edge, aim_relation)
 
@@ -73,7 +73,7 @@ class ScoreRun:
         self.encoder = encoder
         self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
-                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, targets=TARGET_SLICE,
+                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, targets=TARGET_SLICE, roll=ROLL_INDEX,
                                   duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
         self.book = Expedition(folder)
         self.landmark = Landmark()
@@ -100,6 +100,7 @@ class ScoreRun:
         self.approved = self.rejected = 0
         self.next_banner = 0.
         self.was_open = set()
+        self.portal_attempts=0
         self.activation = None
         self.destination = None
         self.insertion = None
@@ -505,6 +506,8 @@ class ScoreRun:
         return width / 422.
 
     def _observe(self, frame, scene, captured, zone, kind, atlas, deaths):
+        if zone!=self.zone or deaths:
+            self.portal_attempts=0
         if zone != self.zone:
             self.exploration = Exploration()
             self.vitality = Vitality()
@@ -703,10 +706,11 @@ class ScoreRun:
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
             if (not terminal and scene.screen == previous.screen == "field" and atlas
-                    and previous.action.label == "button" and "ring" in previous.targets
+                    and previous.action.label == "button"
                     and zone not in self.book.cleared and not self.rewards.get("clear")
                     and min(previous.life,scene.life) >= .75 and captured-self.last_danger >= 2.
-                    and any(t.name=="ring" for t in scene.targets)):
+                    and (self.portal_attempts>1 or ("ring" in previous.targets
+                         and any(t.name=="ring" for t in scene.targets)))):
                 self.rewards["redundant_portal"] = -.35
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and captured - self.last_danger >= 2. and not self.rewards
@@ -773,6 +777,8 @@ class ScoreRun:
         self.resolved = None
         self.ack_time = at
         self.pending = proposal
+        if proposal.screen=="field" and proposal.action.label=="button":
+            self.portal_attempts+=1
         self.moved = False
         self.start_position = self.exploration.position
         if any(k == "mouse_right" or k.startswith("skill_") for k in proposal.action.keys):

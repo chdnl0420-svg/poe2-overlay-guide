@@ -4094,12 +4094,25 @@ def _config_path(skill_bar):
 
 
 def _require_idle_keyboard():
-    _require(
-        not any(demo._down(vk) for vk in range(8, 255)),
-        "사용자 키 입력이 해제되기를 기다립니다.",
-        code="hands_off",
-        category="guard",
-    )
+    key=next((vk for vk in range(8,255) if demo._down(vk)),None)
+    if key is not None:
+        group=("modifier" if key in _MODIFIER_KEYS else
+               "movement" if key in (65,68,83,87,37,38,39,40) else
+               "function" if 112<=key<=135 else "other")
+        raise _Stop("사용자 키 입력이 해제되기를 기다립니다.",code="hands_off",
+                    category="guard",detail="keyboard_"+group)
+
+
+def _guide_foreground():
+    user=ctypes.windll.user32
+    pid=ctypes.wintypes.DWORD()
+    hwnd=user.GetForegroundWindow()
+    return bool(hwnd and user.GetWindowThreadProcessId(ctypes.wintypes.HWND(hwnd),ctypes.byref(pid))
+                and pid.value==os.getpid())
+
+
+def _can_return_focus():
+    return _desktop_idle_seconds()>=3. and _guide_foreground()
 
 
 def _desktop_idle_seconds():
@@ -4140,7 +4153,8 @@ def _activate_game(controller, target, *, cancel=None, retry=False):
     demo._verify(target)
     demo._guard()
     _hands_off()
-    _require_idle_keyboard()
+    if not (retry and _can_return_focus()):
+        _require_idle_keyboard()
     if cancel is not None and cancel.is_set():
         return False
     try:
@@ -10804,6 +10818,8 @@ def _play(
                     detail = getattr(exc, "detail", "")
                 if score_run is not None:
                     score_run.recover(zone_tracker.instance_key,time.monotonic(),code)
+                if code=="hands_off" and detail in ("keyboard_modifier","keyboard_movement","keyboard_function","keyboard_other"):
+                    diag.record_gate(detail)
 
                 if code in _STICKY_STOP_CODES or code in _FATAL_CODES or sticky_stop[0] is not None:
                     if sticky_stop[0] is not None and code not in _STICKY_STOP_CODES:

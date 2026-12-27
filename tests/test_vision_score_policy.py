@@ -286,6 +286,29 @@ def test_travel_cost_values_learn_which_input_explains_progress_not_a_key_table(
         np.testing.assert_allclose(*p.probabilities(x,a)[:2],atol=.01)
 
 
+def test_roll_gain_is_learnt_from_observed_motion_and_never_adjusts_active_evasion(tmp_path):
+    class Surface:
+        def gain(self,delta):
+            return delta[0]
+    actions=np.array([[0,0,0,0,1,-.2,0.,.3],
+                      [0,0,0,0,1, .2,0.,.3],
+                      [0,0,0,0,0, .2,0.,.3]],np.float32)
+    s=np.array([1.,.94,.11],np.float32)
+    for sign in (-1,1):
+        policy=ScorePolicy(tmp_path,3,8,seed=35,movement=slice(0,4),duration=7,roll=4)
+        policy.set_surface(Surface())
+        np.testing.assert_allclose(policy.values(s,actions),0.)
+        for _ in range(20):
+            for j,d in enumerate((-sign,sign)):
+                policy.update(s,actions[j],0.,s-[0.,d*.24,0.],actions)
+        policy.set_surface(Surface())
+        q=policy.values(s,actions)
+        assert sign*(q[1]-q[0])>.4 and q[2]==0.
+        assert all(row[2]==0 for row in policy.replay)
+        policy.distance_enabled=False
+        np.testing.assert_allclose(policy.values(s,actions),0.)
+
+
 def test_position_head_is_cumulative_without_extra_replay_rewards(tmp_path):
     p=ScorePolicy(tmp_path,3,4,seed=3,movement=slice(0,4))
     actions=np.eye(4,dtype=np.float32)

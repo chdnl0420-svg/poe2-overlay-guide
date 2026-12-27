@@ -266,6 +266,29 @@ def test_repeated_portal_in_healthy_unfinished_map_is_a_cost_not_a_farming_rewar
     run.close()
 
 
+def test_confirmed_portal_attempts_survive_occlusion_but_never_cross_death_or_instance(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"portal_attempts")
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    def press(t,zone="MapC:1",deaths=0):
+        scene=Scene("field",(Target("button",(752,523)),),life=1.)
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=scene,captured=t,zone=zone,
+                         kind="combat",atlas=True,deaths=deaths,bound=("move_down",))
+    run.ack(press(1.),False,1.08)
+    run.ack(press(2.),True,2.08)
+    second=press(3.)
+    assert second.action.label=="button" and run.totals["redundant_portal"]==0.
+    run.ack(second,True,3.08)
+    p=press(4.)
+    assert run.totals["redundant_portal"]==-.35
+    run.ack(p,False,4.05)
+    run.ack(press(5.,deaths=1),True,5.07)
+    press(6.)
+    run.ack(press(7.,"MapC:2"),True,7.08)
+    press(8.,"MapC:2")
+    assert run.totals["redundant_portal"]==-.35
+    run.close()
+
+
 def test_starting_on_death_screen_cannot_penalize_next_revive(tmp_path):
     run = ScoreRun(tmp_path, FakeEncoder(), "old_death")
     dead = Scene("death", targets=(Target("revive",(480,420)),))

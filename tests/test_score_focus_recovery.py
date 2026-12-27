@@ -4,6 +4,31 @@ from unittest.mock import Mock
 from play_runtime.vision_session import FocusRetry
 
 
+def test_key_gate_diagnoses_without_storing_pressed_text(monkeypatch):
+    import pytest
+    from play_runtime import vision_session as session
+    for key,group in ((87,"movement"),(65,"movement"),(67,"other"),(17,"modifier"),(0x72,"function")):
+        monkeypatch.setattr(session.demo,"_down",lambda k:k==key)
+        with pytest.raises(session._Stop) as exc:
+            session._require_idle_keyboard()
+        assert exc.value.code=="hands_off"
+        assert exc.value.detail=="keyboard_"+group
+    monkeypatch.setattr(session.demo,"_down",lambda k:False)
+    session._require_idle_keyboard()
+
+
+def test_idle_guide_may_hand_focus_to_game_without_permitting_input(monkeypatch):
+    from play_runtime import vision_session as session
+    monkeypatch.setattr(session,"_desktop_idle_seconds",lambda:18.)
+    monkeypatch.setattr(session,"_guide_foreground",lambda:True)
+    assert session._can_return_focus()
+    monkeypatch.setattr(session,"_guide_foreground",lambda:False)
+    assert not session._can_return_focus()
+    monkeypatch.setattr(session,"_guide_foreground",lambda:True)
+    monkeypatch.setattr(session,"_desktop_idle_seconds",lambda:.4)
+    assert not session._can_return_focus()
+
+
 def test_current_user_input_and_stop_block_reactivation():
     retry = FocusRetry()
     attempt = Mock()

@@ -410,6 +410,7 @@ def tracked_point(action, before, after, scene):
 PRE_BAR_ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
 ACTION_DIM = PRE_BAR_ACTION_DIM + 1
 MOVEMENT_SLICE = slice(len(_TYPES),len(_TYPES)+4)
+ROLL_INDEX = len(_TYPES)+_KEYS.index("dodge")
 TARGET_SLICE = slice(len(_TYPES)+len(_KEYS),len(_TYPES)+len(_KEYS)+len(_TARGETS))
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
 _SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied")
