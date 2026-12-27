@@ -300,7 +300,7 @@ class ScorePolicy:
         else:
             nx = _matrix([next_state], self.state_dim)[0]
             na = _matrix(next_actions, self.action_dim)
-        transition = x, a, float(np.clip(reward, -5, 5)), nx, na
+        transition = x, a, float(np.clip(reward, -16, 5)), nx, na
         self.replay.append(transition)
         if self.distance is not None:
             self.distance.observe(x,a,nx)
@@ -320,14 +320,16 @@ class ScorePolicy:
             for i, opts in enumerate(next_options)
         ], np.float32)
         h = self._hidden(x, self.encoder)
-        expected = np.clip(np.asarray(rewards, np.float32) + .94 * future, -8, 8)
+        scores = np.asarray(rewards, np.float32)
+        expected = np.clip(scores + .94 * future, -16, 8)
         error = expected - ((h @ self.weights) * a).sum(axis=1)
         credit = a
         if self.targets is not None:
             credit = a.copy()
             credit[:, self.targets] *= 16.
         norm = np.maximum(1., (a * credit).sum(axis=1) * (h * h).sum(axis=1))
-        delta = (.19 / len(rows)) * credit * (np.clip(error, -1., 1.) / norm)[:, None]
+        lower = np.minimum(-1.,scores / 4.)
+        delta = (.19 / len(rows)) * credit * (np.clip(error, lower, 1.) / norm)[:, None]
         hidden_grad = (delta @ self.weights[:-1].T) * .25 * (1. - (h[:, :-1] * 4.) ** 2)
         self.encoder += x.T @ hidden_grad
         self.weights += h.T @ delta
@@ -343,7 +345,7 @@ class ScorePolicy:
         x, a, reward, nx, candidates = self.replay[-1]
         if not len(candidates) or x is not state or a is not action:
             return False
-        corrected = x, a, max(-5., reward + penalty), np.zeros_like(nx), candidates[:0]
+        corrected = x, a, max(-16., reward + penalty), np.zeros_like(nx), candidates[:0]
         self.replay[-1] = corrected
         self._train([corrected])
         return True

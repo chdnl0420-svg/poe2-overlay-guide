@@ -13,7 +13,7 @@ import numpy as np
 
 from . import vision_judge, vision_io_core
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
-from .vision_expedition import Expedition, Exploration, Landmark, Vitality
+from .vision_expedition import DEATH_PENALTY, Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
 from .vision_survey import Survey,wall_observation,remaining_distance
 from .vision_score_scene import _overlay_crop, ROLL_INDEX
@@ -118,6 +118,7 @@ class ScoreRun:
         self.enemy = 0.
         self.killed = False
         self.dead = False
+        self.revive_due = False
         self.deaths = 0
         self.deferred = None
         self.interrupted_death = False
@@ -226,6 +227,9 @@ class ScoreRun:
             self.combat_reward("xp_progress",min(.65,(old-peak)*145),now)
 
     def arm_verification(self, offer, now):
+        if (self.revive_due and offer.screen=="death" and offer.action.kind=="click"
+                and offer.action.label=="revive"):
+            self.ui_actions["revive"]=(offer,now,None)
         stage = {"stone":"inserted", "node":"selected", "activate":"activated",
                  "device":"atlas", "hideout":"hideout", "waypoint":"waypoint"}.get(offer.action.label)
         if stage and (stage != "inserted" or offer.screen == "atlas"):
@@ -638,6 +642,17 @@ class ScoreRun:
         if self.activation_confirmed(scene, zone, captured):
             signals.add("activated")
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
+        if deaths:
+            self.ui_actions.pop("revive",None)
+            self.revive_due=False
+        elif self.revive_due and scene.screen in ("field","town","hideout"):
+            life=scene.life
+            if scene.screen!="field" and self.reader.frame is frame:
+                life=vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0]
+            if life>0:
+                if "revive" in self.ui_actions:
+                    scores["revive"]=1.
+                self.revive_due=False
         return scene,self._credit_milestones(scores,captured)
 
     def offer(self, frame, *, scene, captured, zone, kind, atlas, deaths, bound, encoded=None):
@@ -679,8 +694,9 @@ class ScoreRun:
             last, x, a = self.resolved
             self.resolved = None
             if (last.screen == "field" and last.zone == zone and 0 < captured - last.captured <= 6.
-                    and self.policy.correct_terminal(x, a, -4. * deaths)):
-                penalty = {"death": -4. * deaths}
+                    and self.policy.correct_terminal(x, a, DEATH_PENALTY * deaths)):
+                penalty = {"death": DEATH_PENALTY * deaths}
+                self.revive_due=True
                 self.totals.update(penalty)
                 self.last_rewards = penalty
                 self._log(last, "terminal_correction", True, penalty)
@@ -738,6 +754,8 @@ class ScoreRun:
                 if previous is self.shot and not terminal:
                     self.shot_result = self.policy.replay[-1][:2]
                 self.totals.update(self.rewards)
+                if self.rewards.get("death",0)<0:
+                    self.revive_due=True
                 self.last_rewards = dict(self.rewards)
                 self._log(previous, "result", True, self.last_rewards,
                           decision_interval_ms=round((captured-previous.captured)*1000),

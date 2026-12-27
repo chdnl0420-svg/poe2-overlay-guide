@@ -146,6 +146,42 @@ def test_one_owner_rejected_or_outdated_worker_never_updates(tmp_path):
     run.close()
 
 
+def test_death_and_actual_revival_score_once_with_gap_and_no_respawn_farming(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"respawn")
+    living=Scene("field",life=.95)
+    dead=Scene("death",(Target("revive",(480,420)),))
+    monkeypatch.setattr(run.policy,"choose",lambda *a:0)
+    walk=step(run,1.,living)
+    run.ack(walk,True,1.05)
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    first=step(run,2.,dead,deaths=1)
+    assert run.totals["death"]==-12. and run.policy.replay[-1][2]==-12.
+    run.ack(first,False,2.12)
+    again=step(run,3.,dead)
+    run.ack(again,True,3.1)
+    run.unverified(3.43,again.zone,0)
+    assert not run.totals["revive"]
+    next_offer=step(run,4.,living)
+    assert run.totals["revive"]==1.
+    assert sum(row[2]>0 for row in run.policy.replay)==1
+    assert any(np.array_equal(row[1],again.vector) and row[2]==1. for row in run.policy.replay)
+    run.ack(next_offer,True,4.1)
+    step(run,6.,living)
+    assert run.totals["revive"]==1. and run.totals["death"]==-12.
+    run.close()
+
+
+def test_unconfirmed_revive_or_start_on_death_screen_has_no_bonus(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"already_dead")
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    dead=Scene("death",(Target("revive",(480,420)),))
+    p=step(run,1.,dead)
+    run.ack(p,True,1.1)
+    step(run,2.,Scene("field",life=1.))
+    assert not run.totals["revive"] and not run.totals["death"]
+    run.close()
+
+
 def test_danger_death_penalized_once_and_session_resumes(tmp_path):
     run = ScoreRun(tmp_path, FakeEncoder(), "capture")
     first = step(run, 1.)
@@ -162,7 +198,7 @@ def test_danger_death_penalized_once_and_session_resumes(tmp_path):
 
 
 def test_screen_recovery_keeps_death_credit_without_resuming_a_held_input(tmp_path):
-    for code,penalty in (("frozen_screen",-4.),("capture_no_frame",-4.),("menu_or_edit",-4.),
+    for code,penalty in (("frozen_screen",-12.),("capture_no_frame",-12.),("menu_or_edit",-12.),
                          ("hands_off",0.),("user_input",0.),("focus_lost",0.),("escape",0.)):
         run=ScoreRun(tmp_path/code,FakeEncoder(),code)
         p=step(run,1.,Scene("field",life=.2391))
@@ -175,7 +211,7 @@ def test_screen_recovery_keeps_death_credit_without_resuming_a_held_input(tmp_pa
         assert len(run.policy.replay)==int(bool(penalty))
         if penalty:
             x,a,r,nx,na=run.policy.replay[0]
-            assert np.array_equal(a,p.vector) and r==-4. and not len(na)
+            assert np.array_equal(a,p.vector) and r==-12. and not len(na)
             events=[json.loads(row)for row in run.log_path.read_text().splitlines()]
             assert [r["reason"]for r in events if r["event"]=="frame_gap"]==[code]
         run.close()
@@ -199,10 +235,10 @@ def test_pending_death_survives_bad_frame_and_is_not_doubled_by_delayed_log(tmp_
     run.unverified(1.82, "G6_4:2", 0)
     dead = Scene("death", targets=(Target("revive",(480,420)),))
     decision = step(run, 2., dead)
-    assert run.snapshot()["totals"]["death"] == -4.
+    assert run.snapshot()["totals"]["death"] == -12.
     run.ack(decision, True, 2.12)
     step(run, 5., dead, deaths=1)
-    assert run.snapshot()["totals"]["death"] == -4.
+    assert run.snapshot()["totals"]["death"] == -12.
     assert run.snapshot()["deaths"] == 1
     run.close()
 
@@ -219,8 +255,8 @@ def test_failed_keep_and_rejected_replacement_preserve_only_the_acknowledged_act
     run.ack(next_choice,False,2.3,reason="aim_forbidden_zone")
     dead=Scene("death",(Target("revive",(480,420)),))
     step(run,3.5,dead)
-    assert run.deaths==1 and run.totals["death"]==-4.
-    assert len(run.policy.replay)==1 and run.policy.replay[-1][2]<-4.
+    assert run.deaths==1 and run.totals["death"]==-12.
+    assert len(run.policy.replay)==1 and run.policy.replay[-1][2]<-12.
     events=[json.loads(v)for v in run.log_path.read_text().splitlines()]
     assert [e["captured"]for e in events if e["scores"].get("death")]==[1.]
     assert len([e for e in events if e["event"]=="keep_failed"])==1
@@ -673,12 +709,12 @@ def test_death_after_rejection_revises_last_executed_result_exactly_once(tmp_pat
     run.unverified(3.8, "G6_4:2", 0)
     dead = Scene("death", targets=(Target("revive",(480,420)),))
     step(run,4.2, dead, deaths=1)
-    assert run.snapshot()["totals"]["death"] == -4
+    assert run.snapshot()["totals"]["death"] == -12
     assert len(run.policy.replay) == 1
-    assert run.policy.replay[0][2] == -4
+    assert run.policy.replay[0][2] == -12
     assert not len(run.policy.replay[0][4])
     step(run,5.5,dead, deaths=1)
-    assert run.snapshot()["totals"]["death"] == -4
+    assert run.snapshot()["totals"]["death"] == -12
     run.close()
 
 

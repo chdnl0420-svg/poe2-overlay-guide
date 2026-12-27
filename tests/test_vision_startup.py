@@ -204,6 +204,7 @@ def _setup_harness(
         WORKER_FILE=worker_file,
         OVERLAY_HEARTBEAT_FILE=overlay_hb,
         call_worker=call_worker_mock,
+        load_veto=Mock(return_value=Mock(return_value=False)),
         write_json_safe=Mock(return_value=True),
         build_interaction_zones_bgr=Mock(
             return_value=SimpleNamespace(
@@ -291,6 +292,7 @@ def _setup_harness(
     monkeypatch.setattr(session, "_process_create_time", lambda pid: 1.0)
     monkeypatch.setattr(session.demo, "_verify", Mock())
     monkeypatch.setattr(session.ctypes, "windll", Mock())
+    monkeypatch.setattr(session, "_desktop_idle_seconds", lambda: 0.)
     focus_restore.side_effect = lambda *_: events.append("activate") or True
 
     monkeypatch.setattr(session, "_bridge", lambda: bridge)

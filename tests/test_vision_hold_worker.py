@@ -84,6 +84,15 @@ def _run_ps_function_harness(tmp_path: Path, body_ps: str) -> dict:
     return json.loads(lines[-1])
 
 
+def test_recovery_only_releases_interrupted_directions():
+    body=_extract_cs_code(_read_worker_source()).split("public static bool ReleaseInterruptedMovement(",1)[1].split("public static bool VisionHold(",1)[0]
+    assert "IsGame(" in body and "IsVisionEmergencyStopped()" in body
+    assert "visionActive" in body and "UserInputSeq" in body and "UserMouseTouchSeq" in body
+    assert "DispatchVisionKey(vk, true)" in body and "DispatchVisionKey(vk, false)" not in body
+    assert "DispatchVisionMouseRight" not in body
+    assert "vk != 65" in body and "vk != 68" in body and "vk != 83" in body and "vk != 87" in body
+
+
 def test_worker_ps1_parses_cleanly_and_preserves_legacy_contracts(tmp_path: Path) -> None:
     source = _read_worker_source()
     stats_field = "visionAttackStats = [AgComputerUseNative]::VisionAttackStats"

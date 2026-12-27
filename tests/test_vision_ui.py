@@ -222,8 +222,10 @@ class VisionUiTests(unittest.TestCase):
         self.confirm.assert_called_once()
         self.assertTrue(page.is_recording())
         self.assertFalse(page.record_start.isEnabled())
-        self.assertEqual(page.vision_play.text(), "플레이 중지")
+        self.assertEqual(page.vision_play.text(), "AI 플레이 중 (Esc 종료)")
         page.vision_play.click()
+        self.assertFalse(page._cancel.is_set())
+        page._cancel_vision(reason="escape")
         self.assertTrue(page._cancel.is_set())
         self.finish()
         self.assertEqual(page.vision_play.text(), "AI 플레이")
@@ -288,7 +290,7 @@ class VisionUiTests(unittest.TestCase):
         self.addCleanup(page.close)
         self.app.processEvents()
         visible_buttons = [b.text() for b in page.findChildren(QPushButton) if b.isVisibleTo(page)]
-        self.assertEqual(visible_buttons, ["녹화", "녹화 중지", "AI 학습", "AI 플레이"])
+        self.assertEqual(visible_buttons, ["녹화", "녹화 중지", "AI 학습", "전체 재학습", "AI 플레이", "저장"])
         self.assertTrue(page.vision_play.isEnabled())
         self.assertEqual(page._vision_state_pill.text(), "연습 가능")
         self.assertIn("미달", page._vision_lock_label.text())
@@ -327,7 +329,7 @@ class VisionUiTests(unittest.TestCase):
             cancel.wait(2) and "정지" or "종료")
         page.vision_play.click()
         self.confirm.assert_called_once_with(practice=True)
-        self.assertEqual(page.vision_play.text(), "플레이 중지")
+        self.assertEqual(page.vision_play.text(), "AI 플레이 중 (Esc 종료)")
         self.assertEqual(page._vision_state_pill.text(), "연습 중")
         page.eventFilter(page, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
         self.assertTrue(page._cancel.is_set())
@@ -340,6 +342,8 @@ class VisionUiTests(unittest.TestCase):
         page.vision_play.click()
         self.assertEqual(self.confirm.call_count, 2)
         page.vision_play.click()
+        self.assertFalse(page._cancel.is_set())
+        page.eventFilter(page, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
         self.finish()
 
     def test_confirmation_verifies_same_files_and_mode_and_blocks_auto_practice(self):

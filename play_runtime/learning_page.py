@@ -2175,12 +2175,12 @@ class LearningPage(QtWidgets.QWidget):
         elif self.is_playing():
             if self._play_practice:
                 pill, tone = "연습 중", "warn"
-                msg = "연습 플레이 중입니다 (검증 기준 미달 후보). 플레이 중지 버튼 또는 Esc로 정지합니다."
+                msg = "연습 플레이 중입니다 (검증 기준 미달 후보). Esc로 종료합니다."
             else:
                 pill, tone = "플레이 중", "mint"
-                msg = "AI 플레이 중입니다. 플레이 중지 버튼 또는 Esc로 정지합니다."
+                msg = "AI 플레이 중입니다. Esc로 종료합니다."
             self.vision_train.setToolTip("현재 작업 완료 후 사용 가능")
-            self.vision_play.setToolTip("플레이 중지 (Esc)")
+            self.vision_play.setToolTip("Esc로 종료")
         elif self._job:
             pill, tone = "작업 중", "cyan"
             msg = "현재 작업이 끝난 뒤 사용할 수 있습니다."
@@ -2260,14 +2260,14 @@ class LearningPage(QtWidgets.QWidget):
         playing = self.is_playing()
         self.vision_train.setText("학습 중지" if training else "AI 학습")
         self.vision_train.setEnabled(not self._cancel.is_set() if training else bool(available))
-        self.vision_play.setText("플레이 중지" if playing else "AI 플레이")
-        self.vision_play.setEnabled(not self._cancel.is_set() if playing else bool(ready or practice))
+        self.vision_play.setText("AI 플레이 중 (Esc 종료)" if playing else "AI 플레이")
+        self.vision_play.setEnabled(not playing and bool(ready or practice))
         self._update_vision_lock_notice(available, candidate, ready, practice)
         self._vision_lock_box.setVisible(not training)
         if training:
             self.vision_train.setToolTip("학습 중지")
         if playing:
-            self.vision_play.setToolTip("플레이 중지 (Esc)")
+            self.vision_play.setToolTip("Esc로 종료")
         self._refresh_exam_summary()
         self._refresh_full_retrain_progress()
 
@@ -2459,7 +2459,7 @@ class LearningPage(QtWidgets.QWidget):
                 "공격 빗나감, 오동작, 캐릭터 사망 위험이 있습니다.\n"
                 "실제 플레이 중 화면과 행동 피드백을 수집해 다음 학습에 활용합니다.\n"
                 "드래그, 장비와 아이템 조작, 채팅, 종료, 열린 UI 보호는 그대로 유지합니다.\n"
-                "매번 확인 후 시작하며 플레이 중지 버튼 또는 Esc로 언제든 정지합니다."
+                "매번 확인 후 시작하며 Esc로 종료합니다."
             )
             button_text = "연습 플레이 시작"
             button_name = "ConfirmPractice"
@@ -3729,9 +3729,7 @@ class LearningPage(QtWidgets.QWidget):
             self._vision("vision_train")
 
     def _toggle_play(self):
-        if self.is_playing():
-            self._cancel_vision(reason="manual_stop")
-        else:
+        if not self.is_playing():
             self._vision("vision_play")
 
     def _vision(self, job):

@@ -92,6 +92,17 @@ def test_short_term_advantage_cannot_erase_long_term_policy(tmp_path):
     np.testing.assert_allclose(p.probabilities(state, actions), baseline)
 
 
+def test_larger_death_penalty_has_a_stronger_effect_on_the_policy(tmp_path):
+    state,actions=inputs()
+    values=[]
+    for penalty in (-4.,-12.):
+        policy=ScorePolicy(tmp_path,3,3,seed=33)
+        policy.update(state,actions[0],penalty,None,None)
+        assert policy.replay[-1][2]==penalty
+        values.append(policy.probabilities(state,actions)[0])
+    assert values[1]<values[0]
+
+
 def test_only_outcome_rewards_change_likelihood_in_same_scene(tmp_path):
     s, a = inputs()
     policies = [ScorePolicy(tmp_path / k, 3, 3, seed=8) for k in ['plus', 'minus', 'none']]

@@ -4093,6 +4093,26 @@ def _config_path(skill_bar):
     return config
 
 
+def _interrupted_movement(log,zone,bindings,game_created):
+    if not zone or not game_created:
+        return set()
+    try:
+        with log.open("rb") as src:
+            src.seek(max(0,log.stat().st_size-32768))
+            lines=src.read().splitlines()
+        decision,gap=map(json.loads,lines[-2:])
+        if (decision["event"]!="decision" or decision["ack"] is not True
+                or gap["event"]!="frame_gap" or gap.get("reason")!="focus_lost"
+                or gap["source"]!="score_policy" or gap["screen"]!="field" or gap["instance"]!=zone
+                or not game_created<=decision["t"] or not 0<=gap["t"]-decision["t"]<=3.
+                or any(gap[k]!=decision[k] for k in ("captured","session","instance","screen","source","action"))):
+            return set()
+        roles=decision["action"].split("+")
+        return {k for k,v in bindings.items() if k in (65,68,83,87) and v.startswith("move_") and v in roles}
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+        return set()
+
+
 def _require_idle_keyboard():
     key=next((vk for vk in range(8,255) if demo._down(vk)),None)
     if key is not None:
@@ -4101,6 +4121,20 @@ def _require_idle_keyboard():
                "function" if 112<=key<=135 else "other")
         raise _Stop("사용자 키 입력이 해제되기를 기다립니다.",code="hands_off",
                     category="guard",detail="keyboard_"+group)
+
+
+def _movement_cleanup(run,zone,bindings,created):
+    try:
+        _require_idle_keyboard()
+        return ()
+    except _Stop as exc:
+        if exc.detail!="keyboard_movement" or run is None or _desktop_idle_seconds()<3.:
+            raise
+        owned=_interrupted_movement(run.log_path,zone,bindings,created)
+        held={k for k in range(8,255) if demo._down(k)}
+        if not held or not held.issubset(owned):
+            raise
+        return tuple(sorted(held))
 
 
 def _guide_foreground():
@@ -4130,11 +4164,11 @@ class FocusRetry:
         self.next_try = 0.
         self.attempts = 0
 
-    def recover(self, now, idle, cancel, attempt, check_foreground):
+    def recover(self, now, idle, cancel, attempt, check_foreground, *, immediate=False):
         if cancel.is_set():
             return False
         if not check_foreground():
-            if idle < 3. or now < self.next_try:
+            if not immediate and (idle < 3. or now < self.next_try):
                 return False
             self.attempts += 1
             self.next_try = now + min(15., 2. * self.attempts)
@@ -6628,7 +6662,7 @@ def _play(
                     raise _Stop("POE2 게임 창 전환을 기다립니다.", code="focus_waiting_unrelated", category="focus")
             if not foreground_now or _mouse_down():
                 emitter.emit(f"{mode_label} 게임 창 전환과 마우스 해제를 기다립니다.", kind="system", force=True)
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + (0. if score_run is not None else 10.)
             while True:
                 check(allow_mouse_release=True)
                 reconcile_game_target(allow_initial_no_game=False)
@@ -6636,7 +6670,6 @@ def _play(
                 if is_fg and not _mouse_down():
                     preflight_window_safe(*found)
                     check()
-                    _require_idle_keyboard()
                     return
                 if time.monotonic() >= deadline:
                     if not is_fg:
@@ -6668,7 +6701,8 @@ def _play(
                         diag.record_gate("focus_request_unconfirmed")
 
                 if not focus_retry.recover(time.monotonic(), _desktop_idle_seconds(), cancel,
-                                           request_focus, lambda: check_target_foreground(target)):
+                                           request_focus, lambda: check_target_foreground(target),
+                                           immediate=score_run is not None):
                     raise _Stop("게임 창 포커스 복귀를 기다립니다.", code="focus_lost", category="focus")
             else:
                 fg = demo._foreground_game()
@@ -6684,8 +6718,6 @@ def _play(
                 if demo._down(27):
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                 raise _Stop("메뉴 또는 보호 키가 해제되기를 기다립니다.", code="menu_or_edit", category="guard")
-
-            _require_idle_keyboard()
 
         def ensure_session_and_overlay(hwnd, pid, guard_fn):
             nonlocal session, escape_thread, overlay, user_seq
@@ -6821,6 +6853,7 @@ def _play(
                 hwnd, pid, created = target
                 zone_tracker.bind_target(pid, created)
                 zone_tracker.poll(force=True)
+                cleanup = _movement_cleanup(score_run,zone_tracker.instance_key,bindings,created)
                 if score_run is not None and not had_recovery:
                     score_run.restore_arrival(zone_tracker.instance_key, zone_tracker.instance_started_at)
                     score_run.restore_insertion(zone_tracker.instance_key, zone_tracker.instance_started_at)
@@ -7082,6 +7115,15 @@ def _play(
                             diag.record_drop(rejection)
 
                 ensure_session_and_overlay(hwnd, pid, guard)
+                if cleanup:
+                    guard()
+                    seq=verify_worker_and_read_seq(require_unchanged=True)
+                    if (_desktop_idle_seconds()>=3. and
+                            _movement_cleanup(score_run,zone_tracker.instance_key,bindings,created)==cleanup):
+                        result=bot.call_worker("release_interrupted_movement",
+                                               dict(keys=list(cleanup),inputSeq=seq[0],mouseSeq=seq[1]))
+                        diag.record_gate("movement_released" if result.get("ok") else "movement_release_failed")
+                    _require_idle_keyboard()
                 if had_recovery:
                     predictor.reset()
                     clicks.reset_pair()
@@ -10857,6 +10899,8 @@ def _play(
                         kind="system",
                         force=True,
                     )
+                if score_run is not None and code in ("focus_lost","focus_failed","focus_waiting_unrelated","hands_off","mouse_held"):
+                    delay=.10
                 wait_cancellable(delay)
 
         if cancel.is_set():

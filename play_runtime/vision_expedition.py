@@ -7,6 +7,9 @@ import cv2
 import numpy as np
 
 
+DEATH_PENALTY = -12.
+
+
 class Landmark:
     def __init__(self):
         self.previous = None
@@ -164,7 +167,7 @@ class Expedition:
     def observe(self, zone, kind, atlas, deaths, signals):
         reward = {}
         if deaths:
-            reward["death"] = -4. * deaths
+            reward["death"] = DEATH_PENALTY * deaths
         if not zone or kind == "unknown":
             self.streak = 0
             return reward

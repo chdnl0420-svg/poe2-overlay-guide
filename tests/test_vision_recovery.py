@@ -852,6 +852,8 @@ def test_learning_page_passes_expected_hash_for_regular_play_and_shows_waiting_r
                     page._progress("가이드 AI  ['move_up']  [0.5, 0.4]  92%")
                     assert page._vision_state_pill.text() == "플레이 중"
                     page.vision_play.click()
+                    assert not page._cancel.is_set()
+                    page._cancel_vision(reason="escape")
                     if page._worker:
                         page._worker.join(2)
                     app.processEvents()

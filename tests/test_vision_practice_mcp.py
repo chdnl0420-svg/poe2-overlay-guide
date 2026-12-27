@@ -500,8 +500,10 @@ class VisionPracticeMcpTests(unittest.TestCase):
         obs3 = start_practice()
         self.assertFalse(obs3["initial_has_attr"])
         self.page.vision_play.click()
+        self.assertFalse(self.page._cancel.is_set())
+        self.page.eventFilter(self.page,QKeyEvent(QEvent.Type.KeyPress,Qt.Key.Key_Escape,Qt.KeyboardModifier.NoModifier))
         self._finish_worker()
-        self.assertEqual(obs3["after_wait_reason"], "manual_stop")
+        self.assertEqual(obs3["after_wait_reason"], "escape")
 
         obs4 = start_practice()
         self.assertFalse(obs4["initial_has_attr"])

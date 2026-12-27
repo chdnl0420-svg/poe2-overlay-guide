@@ -2304,6 +2304,27 @@ public static class AgComputerUseNative
         }
     }
 
+    public static bool ReleaseInterruptedMovement(long hwnd, uint pid, ushort[] keys, int inputSeq, int mouseSeq)
+    {
+        lock (visionLock)
+        {
+            if (visionActive || keys == null || keys.Length < 1 || keys.Length > 2)
+                return false;
+            foreach (var vk in keys)
+                if (vk != 65 && vk != 68 && vk != 83 && vk != 87)
+                    return false;
+            foreach (var vk in keys)
+            {
+                if (IsVisionEmergencyStopped() || !IsGame(hwnd, pid)
+                    || UserInputSeq != inputSeq || UserMouseTouchSeq != mouseSeq)
+                    return false;
+                if (IsVisionPhysicallyDown(vk) && !DispatchVisionKey(vk, true))
+                    return false;
+            }
+            return true;
+        }
+    }
+
     public static bool VisionHold(
         string owner,
         long seq,
@@ -3002,7 +3023,7 @@ function Handle-Action([string]$action, $p) {
     }
   }
 
-  if ($action -in $MUTATING_ACTIONS) {
+  if ($action -in $MUTATING_ACTIONS -or $action -eq 'release_interrupted_movement') {
     if (-not [AgComputerUseNative]::IsGame($GameHwnd, $GamePid)) { [AgComputerUseNative]::ReleaseVisionHold(); throw 'GAME_NOT_FOREGROUND' }
     foreach ($stop in 'reflex_stop.flag','reflex_pause.flag','continuous_stream_stop.flag','debug_overlay_stop.flag') {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { [AgComputerUseNative]::ReleaseVisionHold(); throw 'STOPPED' }
@@ -3017,6 +3038,11 @@ function Handle-Action([string]$action, $p) {
     }
   }
   switch ($action) {
+    'release_interrupted_movement' {
+      if (-not (Test-StrictInt $p.inputSeq) -or -not (Test-StrictInt $p.mouseSeq)) { throw 'INVALID_SEQ' }
+      $ok = [AgComputerUseNative]::ReleaseInterruptedMovement($GameHwnd, $GamePid, [ushort[]]$p.keys, [int]$p.inputSeq, [int]$p.mouseSeq)
+      return @{ ok = $ok }
+    }
     'focus_window' {
       return @{ ok = [AgComputerUseNative]::ActivateGame($GameHwnd, $GamePid) }
     }
