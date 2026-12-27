@@ -161,6 +161,30 @@ def test_unread_tier_one_title_requires_native_title_and_level_corroboration(mon
     assert reader.item_tier(frame, (31, 325)) == 0
 
 
+def test_missing_title_punctuation_only_retries_the_same_row_with_corroborated_level(monkeypatch):
+    reader = Reader()
+    frame = stash_frame()
+    frame[66, 585:755] = 108
+    frame[72:82, 630:688:2] = 157
+    reader.bind(frame, np.zeros((1351, 2560, 3), np.uint8))
+    coarse = {"text": "경로석 1등급)", "x": 109, "y": 19, "w": 56, "h": 11}
+    level = {"text": "몬스터 레벨: 65"}
+    precise = {"text": "경로석 (1등급)"}
+    def scan(_, box, scale):
+        return [precise] if box[3] - box[1] < 25 else [coarse, level]
+    monkeypatch.setattr(reader, "region", scan)
+    monkeypatch.setattr(reader, "read_text", lambda *args: [])
+    assert reader.item_tier(frame, (668, 357)) == 1
+    precise["text"] = "경로석 (1등급) - 화염"
+    assert reader.item_tier(frame, (668, 357)) == 1
+    coarse["text"] = "Waystone Tier 1)"
+    precise["text"] = "Waystone (Tier 1)"
+    level["text"] = "Monster Level: 65"
+    assert reader.item_tier(frame, (668, 357)) == 1
+    coarse["text"] = "Waystone Tier 11)"
+    assert reader.item_tier(frame, (668, 357)) == 0
+
+
 def test_only_the_current_tooltip_header_identifies_a_waystone(monkeypatch):
     r = Reader()
     f = np.zeros((576,960,3),np.uint8)

@@ -969,7 +969,7 @@ class Reader:
         top = max(ranked)[1]+8
         header_box = (center-137,top-3,center+137,min(top+46,y))
         rows = self.region(frame, header_box, 4.)
-        title_pattern = re.compile(r"(경로석|waystone)\s*\(", re.I)
+        title_pattern = re.compile(r"(?:경로석\s*(?:\(|\d+\s*등급)|waystone\s*(?:\(|tier\s*\d+))", re.I)
         titles = [r for r in rows if title_pattern.search(r["text"])]
         if len(titles)!=1:
             return 0
@@ -979,15 +979,24 @@ class Reader:
             return tier
         header=titles[0]
         compact_title = "".join(header["text"].lower().split())
-        if (re.search(r"(?:경로석\(1등급|waystone\(tier1(?!\d))", compact_title)
-                and any(re.fullmatch(r"(?:몬스터레벨|monsterlevel)[:：]65", "".join(line.lower().split()))
-                        for line in lines)):
+        one_hint = re.compile(r"(?:경로석\(?1등급|waystone\(?tier1(?!\d))")
+        level_65 = re.compile(r"(?:몬스터레벨|monsterlevel)[:：]65")
+        if (one_hint.search(compact_title)
+                and any(level_65.fullmatch("".join(line.lower().split())) for line in lines)):
             native = [r["text"] for r in self.region(frame, header_box, 2.)]
-            if (sum(bool(title_pattern.search(line)) for line in native) == 1
-                    and waystone_tier(lines + native) == 1
-                    and any(re.fullmatch(r"(?:몬스터레벨|monsterlevel)[:：]65", "".join(line.lower().split()))
-                            for line in native)):
-                return 1
+            native_titles = [line for line in native if title_pattern.search(line)]
+            native_levels = [line for line in native if level_65.fullmatch("".join(line.lower().split()))]
+            if (len(native_titles) == 1 and one_hint.search("".join(native_titles[0].lower().split()))
+                    and native_levels):
+                if waystone_tier(lines + native) == 1:
+                    return 1
+                row_y = header_box[1] + header["y"]
+                row_box = (header_box[0], max(header_box[1], row_y - 3), header_box[2],
+                           min(header_box[3], row_y + header["h"] + 3))
+                row = [r["text"] for r in self.region(frame, row_box, 2.)]
+                if (len(row) == 1 and waystone_tier(row + native_levels) == 1
+                        and waystone_tier(lines + native + row) == 1):
+                    return 1
         cx=center-137+header["x"]+round(header["w"]/2)
         cy=top-3+header["y"]+round(header["h"]/2)
         raw=self.original
