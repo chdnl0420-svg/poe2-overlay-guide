@@ -22,6 +22,12 @@ from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_B
 
 
 def health_bar(frame):
+    try:
+        wide = vision_judge._bar(frame)
+    except ValueError:
+        wide = None
+    if wide is not None:
+        return wide
     pixels = frame[13:24, 395:565].astype(np.int16)
     blue, green, red = pixels.transpose(2, 0, 1)
     text = (pixels.min(axis=2) >= 84) & (pixels.max(axis=2) - pixels.min(axis=2) < 72)
@@ -38,10 +44,7 @@ def health_bar(frame):
             width = int(start[0] + end[0]) if end.size else pixels.shape[1]
             if width >= 2 and filled[:, :width].sum() >= 4 * width:
                 return (395,13,11), text[:,22:148], width
-    try:
-        return vision_judge._bar(frame)
-    except ValueError:
-        return None
+    return None
 
 
 @dataclass(frozen=True)

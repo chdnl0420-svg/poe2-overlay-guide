@@ -209,7 +209,6 @@ def _category(row, frame=None):
 
 
 def _bar(frame):
-    # Require one anchored, solid HUD bar and a distinctive stable name above it.
     hsv = cv2.cvtColor(frame[:81, 269:691], cv2.COLOR_BGR2HSV)
     red = cv2.inRange(hsv, (0, 110, 45), (10, 255, 255))
     red |= cv2.inRange(hsv, (166, 110, 45), (180, 255, 255))
@@ -217,14 +216,28 @@ def _bar(frame):
     bars = [(x, y, w, h) for x, y, w, h, area in stats
             if y >= 17 and w >= 77 and 3 <= h <= 23 and area >= .8*w*h]
     if not bars:
-        return None
+        boss_bars = [(x, y, w, h) for x, y, w, h, area in stats
+                     if 8 <= y < 17 and x < 80 and w >= 20 and 10 <= h <= 20 and area >= .8*w*h]
+        if not boss_bars:
+            return None
+        if len(boss_bars) != 1:
+            raise ValueError("ambiguous bars")
+        x, y, w, h = boss_bars[0]
+        band = frame[y:y+h, 395:565].astype(np.int16)
+        blue, green, rch = band.transpose(2, 0, 1)
+        inside = (band.min(axis=2) >= 84) & (band.max(axis=2) - band.min(axis=2) < 72)
+        inside |= (rch >= 130) & (green >= 75) & (rch > blue + 50) & (green > blue + 20)
+        name = inside[:, 22:148]
+        if not 12 <= name.sum() <= 580 or (band.mean(axis=2) < 92).mean() <= .55:
+            raise ValueError("unknown target")
+        return (int(x), int(y), int(h)), name, int(w)
     if len(bars) != 1:
         raise ValueError("ambiguous bars")
     x, y, w, h = bars[0]
     name = hsv[y-17:y-1, 90:332, 2] > 175
     if not 50 <= name.sum() <= 1100 or x >= 200:
         raise ValueError("unknown target")
-    return (x, y, h), name, int(w)
+    return (int(x), int(y), int(h)), name, int(w)
 
 
 def _credited_actions(category, row):
