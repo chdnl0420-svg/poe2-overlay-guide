@@ -428,12 +428,42 @@ def _bag_gold(reader,frame):
     return int(m[1].replace(",","")) if m else None
 
 
-def _vendor_stock(reader,frame,desired=1):
+_DORYANI_PORTRAIT = np.frombuffer(bytes.fromhex(
+    "b7e413d0320dd8051192584cf9ccb87b9a61e039fa363716fe5e6ed3638e17b3"
+    "d534b375af987d6ce3489bfe525ab9380fad4e7d3260cb48c2aa89eef30025b7"
+    "dde620fb2ca2fe0364caa67379681dc52ac260b113a0d382f9105103ab0b2776"
+),dtype=np.uint8)
+
+
+def _combined_shop(reader,frame):
+    from .skill_bar import fingerprints
+    from .panels import close_point
+    if (reader.frame is not frame or frame.shape!=(576,960,3)
+            or not close_point(frame,475,105) or not close_point(frame,944,36)):
+        return False
+    face=fingerprints([frame[32:52,197:217]])[0]
+    if cv2.norm(face,_DORYANI_PORTRAIT,cv2.NORM_HAMMING)>10:
+        return False
+    for scale in (3.,4.):
+        title=reader.region(frame,(295,104,354,117),scale)
+        if len(title)!=1 or "".join(title[0]["text"].split())!="구매또는판매":
+            return False
+    return True
+
+
+def _vendor_stock(reader,frame,desired=1,*,combined=False):
     from .vision_score_scene import _grid_axis, _tier_marks
     raw = reader.original
     h,w = raw.shape[:2]
     pitch = h * .0486
     g = cv2.cvtColor(raw,cv2.COLOR_BGR2GRAY)
+    if combined:
+        xs=_grid_axis(g[round(h*.263):round(h*.785)].mean(0),w*.183, pitch,12)
+        ys=_grid_axis(g[:,round(w*.1875):round(w*.488)].mean(1),h*.255, pitch,11)
+        if (xs is None or ys is None or abs(xs[0]/w-.183)>.005 or abs(ys[0]/h-.255)>.006
+                or xs[-1]>w*.50 or ys[-1]>h*.81):
+            return ()
+        return _tier_marks(raw,xs,ys,pitch,12) or ()
     xs = _grid_axis(g[round(h*.23):round(h*.55)].mean(0),w*.02,pitch,12)
     if xs is None or xs[-1] > w*.49:
         return ()
@@ -531,10 +561,11 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
     if captured <= supply.last_frame:
         return scene
     def purchased():
-        return Scene("vendor",(Target("close",inventory.vendor_close(frame)),),
+        close=(475,105) if _combined_shop(reader,frame) else inventory.vendor_close(frame)
+        return Scene("vendor",(Target("close",close),),
                      signals=("supplied","purchase_verified",f"purchased_tier_{supply.tier}"))
     if supply.closing_shop:
-        if supply.zone == zone and inventory.vendor_open(frame,{"inventory"}):
+        if supply.zone == zone and (_combined_shop(reader,frame) or inventory.vendor_open(frame,{"inventory"})):
             supply.last_frame = captured
             return purchased()
         if screen == "hideout" and scene.inventory_closed and not detail or zone != supply.zone:
@@ -592,14 +623,18 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         supply.observe(screen,zone,captured)
         return scene
     recent_shop = 0 <= captured-supply.shop_at <= 6.
-    vendor = inventory.vendor_open(frame,{"inventory"}) if recent_shop or supply.pending else False
-    labeled_shop = (vendor and any("".join(r["text"].split()).casefold() in ("도리아니","doryani")
-                                   for r in reader.region(frame,(10,14,370,110),4.)))
+    combined = (recent_shop or supply.pending) and _combined_shop(reader,frame)
+    vendor = combined or ((recent_shop or supply.pending) and inventory.vendor_open(frame,{"inventory"}))
     if vendor:
-        header = [r["text"].strip().lower() for r in reader.region(frame,(56,25,280,108),4.)]
-        purchase = (labeled_shop and sum(bool(re.fullmatch(r"아이템\s*구매|구매|purchase items|buy items",text))
-                                        for text in header)==1
-                    and not any(re.fullmatch(r"(?:아이템\s*)?판매|sell(?: items)?",text) for text in header))
+        header=[]
+        purchase=combined
+        if not combined:
+            labeled_shop = any("".join(r["text"].split()).casefold() in ("도리아니","doryani")
+                               for r in reader.region(frame,(10,14,370,110),4.))
+            header = [r["text"].strip().lower() for r in reader.region(frame,(56,25,280,108),4.)]
+            purchase = (labeled_shop and sum(bool(re.fullmatch(r"아이템\s*구매|구매|purchase items|buy items",text))
+                                            for text in header)==1
+                        and not any(re.fullmatch(r"(?:아이템\s*)?판매|sell(?: items)?",text) for text in header))
         if not purchase:
             supply.shop_at = supply.dialog_at = -math.inf
             supply.observe("vendor",zone,captured)
@@ -614,7 +649,8 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         bag,free,bag_marks = _bag_stock(reader,frame,cursor,count_tier,supply)
         fields = dict(merchant_confirmed=True,purchase_tab=purchase,bag_target_count=bag,bag_free=free,
                       count_tier=count_tier,gold=_bag_gold(reader,frame))
-        items = _vendor_stock(reader,frame,supply.tier) if purchase and not supply.pending else ()
+        items = () if supply.pending else (_vendor_stock(reader,frame,supply.tier,combined=True) if combined
+                                          else _vendor_stock(reader,frame,supply.tier))
         hovered = next((p for p in items if cursor and max(abs(a-b) for a,b in zip(cursor,p))<=5),None)
         observed_tier = None
         if hovered:

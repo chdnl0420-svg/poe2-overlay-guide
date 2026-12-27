@@ -236,6 +236,53 @@ def test_overhead_title_without_dialog_edges_does_not_mask_hideout(monkeypatch):
     assert mod._dialog_rows(SimpleNamespace(region=lambda *a:[]),frame) is None
 
 
+def test_combined_doryani_store_replaces_inventory_close_with_verified_hover_only(tmp_path,monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import inventory,vision_waystone_supply as mod,vision_score_scene as scene
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=SimpleNamespace(frame=frame,original=frame)
+    s=WaystoneSupply(tmp_path)
+    prepare(s)
+    s.shop_at=5.
+    item=(188,161)
+    inventory_only=scene.Scene("stash",(scene.Target("close",(944,35)),),signals=("inventory_only",))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:False)
+    monkeypatch.setattr(mod,"_combined_shop",lambda *a:True)
+    monkeypatch.setattr(mod,"_vendor_stock",lambda *a,**kw:(item,))
+    monkeypatch.setattr(mod,"_bag_gold",lambda *a:188178)
+    monkeypatch.setattr(mod,"_bag_stock",lambda *a:(0,41,()))
+    monkeypatch.setattr(mod,"_vendor_quote",lambda *a:{})
+    for t in (5.1,5.4):
+        observed=mod.observe_supply_scene(s,reader,frame,inventory_only,item,"메뉴 또는 패널",True,ZONE,t)
+        assert observed.screen=="vendor" and observed.targets==(scene.Target("unread",item),)
+        assert {c.kind for c in scene.options(observed,())}=={"wait","hover"}
+        assert not s.begin_purchase(ZONE,t+.01,item)
+
+
+def test_combined_shop_needs_current_portrait_both_close_buttons_and_two_titles(monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod,panels,skill_bar
+    f=np.zeros((576,960,3),np.uint8)
+    shown={3.:"구매 또는 판매",4.:"구매 또는 판매"}
+    reader=SimpleNamespace(frame=f,region=lambda frame,box,scale:[dict(text=shown[scale])])
+    closes={(475,105),(944,36)}
+    face=mod._DORYANI_PORTRAIT.copy()
+    monkeypatch.setattr(panels,"close_point",lambda _,x,y:(x,y) in closes)
+    monkeypatch.setattr(skill_bar,"fingerprints",lambda tiles:[face])
+    assert mod._combined_shop(reader,f)
+    assert not mod._combined_shop(reader,f.copy())
+    shown[3.]="판매"
+    assert not mod._combined_shop(reader,f)
+    shown[3.]=shown[4.]
+    closes.remove((475,105))
+    assert not mod._combined_shop(reader,f)
+    closes.add((475,105))
+    face[:3]^=255
+    assert not mod._combined_shop(reader,f)
+
+
 def test_available_activated_portal_invalidates_purchase_before_dispatch(tmp_path):
     supply = WaystoneSupply(tmp_path)
     prepare(supply)
