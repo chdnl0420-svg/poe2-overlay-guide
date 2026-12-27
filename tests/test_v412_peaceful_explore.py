@@ -183,6 +183,66 @@ class TestV412PeacefulExplore(unittest.TestCase):
             finally:
                 run.close()
 
+    def test_walk_wire_uses_perf_zone_name_so_observe_zone_state_does_not_interrupt_route_rl(self) -> None:
+        from play_runtime.vision_performance_events import VisionPerformanceEventCollector
+        from play_runtime.vision_performance_walk import WalkExam
+        from play_runtime.vision_session import _VISION_HOLD_LEASE_MS, _WalkWire, _score_walk_zone_key
+
+        self.assertEqual(_score_walk_zone_key("칼데라", "MapCaldera:2068450017"), "칼데라")
+        self.assertEqual(_score_walk_zone_key("", "MapCaldera:2068450017"), "MapCaldera:2068450017")
+
+        with tempfile.TemporaryDirectory() as td:
+            collector = VisionPerformanceEventCollector(
+                Path(td),
+                session_id="v412_route_test",
+                model_id="a" * 64,
+                mono_clock=lambda: 100.2,
+            )
+            exam = WalkExam(collector)
+            wire = _WalkWire(exam)
+            frame = np.random.default_rng(7).integers(20, 220, (576, 960, 3), dtype=np.uint8)
+            zone_key = _score_walk_zone_key("칼데라", "MapCaldera:2068450017")
+            pred = {"keys": ["move_right"]}
+            owner = "0123456789abcdef0123456789abcdef"
+            actions = SimpleNamespace(last_hold_was_keep=False, owner=owner)
+            params = {
+                "owner": owner,
+                "seq": 1,
+                "direction": "right",
+                "attack": "",
+                "leaseMs": _VISION_HOLD_LEASE_MS,
+            }
+            result = {"ok": True, "owner": owner, "seq": 1, "direction": "right", "attack": ""}
+
+            wire.begin(frame, zone_key, "combat", 100.0, pred, source="score_policy")
+            wire.record("vision_hold", params, result, 100.05)
+            wire.finish(actions, pred, None, True)
+
+            self.assertIsNotNone(collector._active_move_trial_id)
+            emitted = collector.observe_zone_state(
+                zone_key="칼데라",
+                zone_kind="combat",
+                trusted_transition=False,
+                deaths_delta=0,
+                transition_seq=1,
+            )
+            self.assertEqual(emitted, [])
+            self.assertIsNotNone(collector._active_move_trial_id)
+
+            final_row = collector.observe_move_outcome(
+                zone_key="칼데라",
+                zone_kind="combat",
+                outcome_observed=True,
+                reward_reason="verified_progress",
+                interrupted=False,
+                novelty_discoveries=1,
+                mono=104.2,
+            )
+            self.assertIsNotNone(final_row)
+            self.assertEqual(final_row["axis"], "route_rl")
+            self.assertIn(final_row["outcome"], ("success", "failure"))
+            self.assertNotEqual(final_row["evidence"], "interrupted")
+
 
 if __name__ == "__main__":
     unittest.main()

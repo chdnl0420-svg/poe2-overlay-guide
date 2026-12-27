@@ -5276,6 +5276,10 @@ def _build_combat_exam_ack_metrics(scene):
     return ack_bars, bool(ack_bars > 0), max(1, ack_bars)
 
 
+def _score_walk_zone_key(perf_zone_name, instance_key):
+    return perf_zone_name or instance_key
+
+
 def _score_decision(run,frame,**context):
     import cv2
     try:
@@ -7115,7 +7119,14 @@ def _play(
                                     rejection = result.reason or "right_exec_veto"
                                     return
                             if wire is not None:
-                                wire.begin(frame, zone_id, pre_kind, start, prediction, source="score_policy")
+                                wire.begin(
+                                    frame,
+                                    _score_walk_zone_key(_perf_z_name, zone_id),
+                                    pre_kind,
+                                    start,
+                                    prediction,
+                                    source="score_policy",
+                                )
                             roles = _verify_attacks(frame, prediction["keys"], slots)
                             success = actions.step_sustained(
                                 prediction, shot=shot, frame=frame, bindings=bindings, sampled=choice,
