@@ -173,6 +173,13 @@ class Expedition:
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 
+    def mark_depleted(self):
+        if not self.supplied:
+            return False
+        self.supplied = False
+        self.save()
+        return True
+
     def observe(self, zone, kind, atlas, deaths, signals):
         reward = {}
         if deaths:

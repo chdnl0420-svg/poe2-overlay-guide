@@ -132,6 +132,10 @@ class ScoreRun:
         self.target_trace = self.observed_hit = None
         self._survey_hold = None
         self._landmark_rebased = set()
+        self._depleted_streak = 0
+        self._dead_ring_zone = ""
+        self._ring_fail_streak = 0
+        self._bad_atlas_nodes = {}
 
     def hold_failed(self,captured,zone,reason):
         if self.pending:
@@ -332,12 +336,30 @@ class ScoreRun:
                 and not self.book.unfinished
                 and any(t.name == "ring" for t in scene.targets)):
             scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("device", "stash", "waypoint")))
+        elif (scene.screen == "hideout" and self._dead_ring_zone == zone
+                and not ("activated" in self.book.stages and not self.book.unfinished)):
+            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name != "ring"))
         if (scene.screen == "stash" and "inserted" in self.book.stages and "activated" not in self.book.stages):
             scene = replace(scene,targets=tuple(t for t in scene.targets if t.name == "close"))
         if scene.screen != "atlas":
             self.insertion = None
             self.selection = None
             return scene
+        if self._bad_atlas_nodes:
+            node_targets = [t for t in scene.targets if t.name == "node"]
+            if len(node_targets) > 1:
+                bad_pts = [pt for (bz, pt), ttl in self._bad_atlas_nodes.items() if bz == zone and ttl > 0]
+                if bad_pts:
+                    good_nodes = [
+                        t for t in node_targets
+                        if not any((t.point[0] - bx) ** 2 + (t.point[1] - by) ** 2 <= 784 for bx, by in bad_pts)
+                    ]
+                    if good_nodes:
+                        good_set = set(good_nodes)
+                        scene = replace(
+                            scene,
+                            targets=tuple(t for t in scene.targets if t.name != "node" or t in good_set),
+                        )
         ready = False
         if self.selection:
             source, at, seen = self.selection
@@ -457,6 +479,9 @@ class ScoreRun:
         has_ring = scene.screen == "hideout" and any(t.name == "ring" for t in scene.targets)
         count = count + 1 if has_ring else 0
         self.activation = (source, start, count) if count < 2 else None
+        if count == 2:
+            self._dead_ring_zone = ""
+            self._ring_fail_streak = 0
         return count == 2
 
     def read_parallel(self,frame,captured,read):
@@ -542,12 +567,25 @@ class ScoreRun:
             self.enemy_seen = -10.
             self.was_open.clear()
             self._survey_hold = None
+            self._depleted_streak = 0
+            self._dead_ring_zone = ""
+            self._ring_fail_streak = 0
+        if self._bad_atlas_nodes:
+            self._bad_atlas_nodes = {k: v - 1 for k, v in self._bad_atlas_nodes.items() if v > 1}
+        if (scene.screen == "atlas" and zone == self.book.private_hub
+                and "bag_unmarked" in scene.signals and "occupied" not in scene.signals):
+            self._depleted_streak += 1
+            if self._depleted_streak >= 2:
+                self.book.mark_depleted()
+        elif "occupied" in scene.signals or "bag_marked" in scene.signals or "supplied" in scene.signals:
+            self._depleted_streak = 0
         self.policy.set_surface(None)
         dt = captured - self.last_frame
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
+        dead_ring = self._dead_ring_zone == zone
         supply = (scene.screen=="hideout" and zone==self.book.private_hub and "bag_unmarked" in scene.signals
-                  and "ring" not in visible)
+                  and ("ring" not in visible or dead_ring))
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
         key = zone+"/supply" if supply else zone
@@ -790,6 +828,20 @@ class ScoreRun:
         self.cut_short = False
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
+            if (not terminal and previous.screen == "hideout" and scene.screen == "hideout"
+                    and previous.action.label == "ring" and previous.zone == zone):
+                self._ring_fail_streak += 1
+                if self._ring_fail_streak >= 2:
+                    self._dead_ring_zone = zone
+            elif previous.zone != zone:
+                self._ring_fail_streak = 0
+                self._dead_ring_zone = ""
+            if (not terminal and previous.screen == "atlas" and scene.screen == "atlas"
+                    and previous.action.label == "node"
+                    and isinstance(previous.action.point, (tuple, list)) and len(previous.action.point) >= 2
+                    and {"travel_only", "tier_incompatible"}.intersection(scene.signals)):
+                bx, by = int(previous.action.point[0]), int(previous.action.point[1])
+                self._bad_atlas_nodes[(zone, (bx, by))] = 40
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and previous.action.label == "button"
                     and zone not in self.book.cleared and not self.rewards.get("clear")):
