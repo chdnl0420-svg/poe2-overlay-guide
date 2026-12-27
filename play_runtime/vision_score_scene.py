@@ -914,11 +914,14 @@ class Reader:
             return None
         scan=map_pool.submit(frontier_offsets,self.original) if atlas and map_pool and frame is self.frame else None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
+        previous_life = self.last_life
         if frame is self.frame:
             hp = self.life_ratio(frame,hp)
         field = self.field(frame, atlas, poll_banner)
         flask = self.life_flask_hud.read(self.original, self.captured) if frame is self.frame else None
         signals = field.signals + (flask,) if flask else field.signals
+        if self.last_life is not previous_life:
+            signals += ("life_confirmed",)
         bars=overhead_bars(self.original) if frame is self.frame else ()
         if bars and scan is None:
             return Scene("field", field.targets, life=hp, mana=mp, signals=signals,bars=bars)

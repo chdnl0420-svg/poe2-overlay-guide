@@ -100,6 +100,7 @@ class ScoreRun:
         self.captures = {}
         self.last_enemy = None
         self.last_danger = -100.
+        self.last_flask = -100.
         self.moved = False
         self.start_position = 0j
         self.approved = self.rejected = 0
@@ -1100,6 +1101,8 @@ class ScoreRun:
                                                  (t.name for t in scene.targets),
                                                  (self._name(c) for c in choices))
         allowed_mask = None
+        recent_flask = 0 <= captured - self.last_flask < 1.25
+        verified_life = {"life_confirmed","flask_liquid"}.issubset(scene.signals)
         if (scene.screen == "atlas" and zone and zone == self.book.private_hub
                 and self.activation is None and "activated" not in self.book.stages
                 and {"travel_only","tier_incompatible","bag_unmarked"}.isdisjoint(scene.signals)
@@ -1136,6 +1139,16 @@ class ScoreRun:
                 mask = [c.kind != "wait" for c in choices]
                 if any(mask):
                     allowed_mask = mask
+        elif (scene.screen == "field" and atlas and not deaths and self.enemy > 0
+                and 0 < scene.life <= .66 and verified_life and not recent_flask
+                and any(c.keys == ("flask",) for c in choices)):
+            survival = [
+                c.keys in (("flask",), ("dodge",))
+                or (bool(c.keys) and all(k.startswith("move_") for k in c.keys))
+                for c in choices
+            ]
+            if sum(survival) > 1:
+                allowed_mask = survival
         elif (scene.screen == "field" and atlas and not deaths
                 and not scene.bars and self.enemy <= 0 and captured - self.last_danger >= 2.0):
             has_move = any(
@@ -1143,7 +1156,7 @@ class ScoreRun:
                 for c in choices
             )
             if has_move:
-                allow_flask = scene.life < .90
+                allow_flask = scene.life < .90 and not recent_flask
                 allow_attack = bool(scene.motion)
                 mask = [
                     c.kind == "click"
@@ -1160,6 +1173,9 @@ class ScoreRun:
                 ]
                 if any(mask):
                     allowed_mask = mask
+        if (scene.screen == "field" and atlas and allowed_mask is None
+                and (recent_flask or (verified_life and scene.life >= .90))):
+            allowed_mask = [c.keys != ("flask",) for c in choices]
         self.policy.action_mask = allowed_mask
         try:
             index = self.policy.choose(state, vectors, *adjustment, *bow_aim)
@@ -1180,11 +1196,15 @@ class ScoreRun:
         age = at - proposal.captured
         timings = stages_ms or {}
         dispatch = timings.get("input", -1)
-        timely_transfer = (approved and .85 <= age <= 2. and proposal.screen in ("stash", "atlas")
-                           and proposal.action.kind == "transfer" and proposal.action.label == "stone"
+        transfer = (proposal.screen in ("stash", "atlas") and proposal.action.kind == "transfer"
+                    and proposal.action.label == "stone")
+        activation = (proposal.screen == "atlas" and proposal.zone and proposal.zone == self.book.private_hub
+                      and proposal.action.kind == "click" and proposal.action.label == "activate"
+                      and "activate" in proposal.targets and {"selected","occupied","inserted"}.issubset(proposal.signals))
+        timely_dispatch = (approved and .85 <= age <= 2. and (transfer or activation)
                            and 0 <= dispatch < 800 and 0 < timings.get("worker", 0)
                            and 0 <= age * 1000 - dispatch <= timings["worker"] + 10)
-        if not (0 <= age < .85 or timely_transfer):
+        if not (0 <= age < .85 or timely_dispatch):
             approved, reason = False, "late_ack"
         self._log(proposal, "decision", approved, {}, reason="" if approved else reason,
                   capture_to_ack_ms=round((at-proposal.captured)*1000),stages_ms=stages_ms or {})
@@ -1195,6 +1215,8 @@ class ScoreRun:
         self.resolved = None
         self.ack_time = at
         self.pending = proposal
+        if proposal.action.keys == ("flask",):
+            self.last_flask = at
         if proposal.screen=="field" and proposal.action.label=="button":
             self.portal_attempts+=1
         self.moved = False

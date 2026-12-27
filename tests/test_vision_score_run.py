@@ -948,6 +948,81 @@ def test_stone_transfer_keeps_confirmed_worker_receipt_after_ui_aim_delay(tmp_pa
     run.close()
 
 
+def test_device_open_dispatched_in_time_still_needs_worker_and_two_portal_frames(tmp_path):
+    from dataclasses import replace
+    from play_runtime.vision_score_scene import Option
+    run = ScoreRun(tmp_path,FakeEncoder(),"device_ack")
+    zone = run.book.private_hub = "HideoutShrine:1"
+    offer = replace(step(run,1.), screen="atlas",zone=zone,targets=("unread","activate"),
+                    signals=("atlas","selected","occupied","slot_tier_one","inserted"),
+                    action=Option("click",label="activate",point=(412,373)))
+    for candidate,ok,dispatch,worker,at in (
+        (offer,False,789,168,1.893), (offer,True,800,168,1.893), (offer,True,789,64,1.893),
+        (offer,True,789,168,3.1), (replace(offer,zone="HideoutOther:2"),True,789,168,1.893),
+        (replace(offer,signals=("atlas","selected","occupied")),True,789,168,1.893),
+        (replace(offer,action=Option("click",label="node")),True,789,168,1.893),
+    ):
+        run.proposal = candidate
+        run.ack(candidate,ok,at,stages_ms={"input":dispatch,"worker":worker})
+        assert run.pending is None and run.activation is None
+    run.proposal = offer
+    run.ack(offer,True,1.893,stages_ms={"input":789,"worker":168})
+    assert run.pending is offer and run.activation is not None
+    assert "activated" not in run.book.stages and not run.book.cycles
+    portal = Scene("hideout",(Target("ring",(420,210)),))
+    assert not run.activation_confirmed(portal,zone,2.)
+    assert run.activation_confirmed(portal,zone,2.5)
+    run.close()
+
+
+def test_combat_policy_preserves_recovery_and_evasion_without_spending_full_life_flasks(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path,FakeEncoder(),"caldera")
+    frame = np.zeros((576,960,3),np.uint8)
+    controls = ("flask","move_up","move_left","mouse_right","dodge","skill_6")
+    captured = []
+    probabilities = run.policy.probabilities
+    def record(*args):
+        p = probabilities(*args)
+        assert np.isfinite(p).all() and np.isclose(p.sum(),1.)
+        captured.append(p)
+        return p
+    monkeypatch.setattr(run.policy,"probabilities",record)
+    def choices(life,signals=("flask_liquid","life_confirmed"),bound=controls):
+        scene = Scene("field",life=life,signals=signals,bars=((440,210,48),))
+        run.offer(frame,scene=scene,captured=1.+len(captured),zone="MapCaldera:1",kind="combat",
+                  atlas=True,deaths=0,bound=bound)
+        assert run.policy.action_mask is None
+        return {c.keys for c,p in zip(options(scene,bound),captured[-1]) if p>0}
+    assert ("flask",) not in choices(.99)
+    assert ("flask",) not in choices(.90)
+    assert ("flask",) in choices(.99,())
+    assert ("mouse_right",) in choices(.85)
+    for life in (.66,.45,.30):
+        allowed = choices(life)
+        assert {("flask",),("dodge",),("move_up",)} <= allowed
+        assert all(keys and (keys in (("flask",),("dodge",)) or
+                             all(k.startswith("move_") for k in keys)) for keys in allowed)
+    assert ("flask",) not in choices(.30,("flask_empty",))
+    assert ("mouse_right",) in choices(.30,(),("mouse_right",))
+    assert ("mouse_right",) in choices(.30,("flask_liquid",))
+    assert () in choices(.30,bound=("flask","mouse_right"))
+    from dataclasses import replace
+    from play_runtime.vision_score_scene import Option
+    base = run.proposal
+    def accept(keys, t):
+        offer = replace(base, captured=t-.1, action=Option("play",keys=keys))
+        run.proposal = offer
+        run.ack(offer,True,t)
+        run.interrupt()
+    accept(("flask",),len(captured)+.10)
+    accept(("move_up",),len(captured)+.4)
+    following = choices(.30)
+    assert ("flask",) not in following and ("dodge",) in following
+    assert ("flask",) in choices(.30)
+    run.close()
+
+
 def test_late_transfer_restores_only_with_matching_worker_click_and_empty_to_occupied_slot(tmp_path):
     from datetime import datetime, timezone
     run = ScoreRun(tmp_path, FakeEncoder(), "restore")

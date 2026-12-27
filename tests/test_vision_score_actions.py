@@ -365,6 +365,23 @@ def test_life_text_beats_orb_area_and_single_ocr_failure_is_not_healing(monkeypa
     assert r.life_ratio(f,.043)==pytest.approx(300/1426)
 
 
+def test_only_a_current_life_reading_confirms_the_combat_threshold(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    reader = sc.Reader()
+    frame = np.zeros((576,960,3),np.uint8)
+    reader.bind(frame,frame,1.)
+    lines = [{"text":"생명력 300/1,426"}]
+    monkeypatch.setattr(reader,"region",lambda *args:lines)
+    monkeypatch.setattr(reader,"field",lambda *args:sc.Scene("field"))
+    monkeypatch.setattr(sc.vision_io_core,"estimate_hp_mp_ratio_bgr",lambda _: (.22,.67))
+    fresh = reader.read(frame,"combat","",None,False,False)
+    assert "life_confirmed" in fresh.signals
+    lines.clear()
+    cached = reader.read(frame,"combat","",None,False,False)
+    assert cached.life == fresh.life and "life_confirmed" not in cached.signals
+    reader.close()
+
+
 def test_atlas_requires_compatible_tier_and_never_aims_behind_a_travel_only_panel(monkeypatch):
     from play_runtime import vision_score_scene as sc
     from play_runtime.vision_atlas_mapping import AtlasObservation,AtlasNodeCandidate
