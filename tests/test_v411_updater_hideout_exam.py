@@ -135,6 +135,158 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
         self.assertNotIn("xp_fill=score_run.xp if score_run.killed else None", src)
         self.assertNotIn("target_xy=None,", src.split("observe_combat_state(")[1].split(")")[0])
 
+    def test_field_blocks_portal_when_unfinished_atlas_or_in_danger_and_allows_when_cleared_safe(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            enc = SimpleNamespace(encode=lambda frame: [0.02] * 96)
+            run = ScoreRun(Path(td), enc, "v411_portal_gate")
+            frame = np.full((576, 960, 3), 25, np.uint8)
+            try:
+                unfinished_scene = Scene(
+                    "field",
+                    (Target("button", (752, 523)), Target("ring", (512, 226))),
+                    life=1.0,
+                )
+                d1 = run.offer(
+                    frame,
+                    scene=unfinished_scene,
+                    captured=10.0,
+                    zone="MapCaldera:1",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertNotIn("button", d1.targets)
+                self.assertNotIn("ring", d1.targets)
+
+                run.book.cleared.add("MapCaldera:1")
+                danger_scene = Scene(
+                    "field",
+                    (Target("button", (752, 523)), Target("ring", (512, 226))),
+                    life=0.9,
+                    bars=((420, 260, 40),),
+                )
+                d2 = run.offer(
+                    frame,
+                    scene=danger_scene,
+                    captured=11.0,
+                    zone="MapCaldera:1",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right", "mouse_right"),
+                )
+                self.assertNotIn("button", d2.targets)
+                self.assertNotIn("ring", d2.targets)
+
+                safe_cleared_scene = Scene(
+                    "field",
+                    (Target("button", (752, 523)), Target("ring", (512, 226))),
+                    life=1.0,
+                )
+                d3 = run.offer(
+                    frame,
+                    scene=safe_cleared_scene,
+                    captured=15.0,
+                    zone="MapCaldera:1",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertIn("button", d3.targets)
+                self.assertIn("ring", d3.targets)
+
+                d4 = run.offer(
+                    frame,
+                    scene=safe_cleared_scene,
+                    captured=18.0,
+                    zone="CampaignArea:1",
+                    kind="combat",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertIn("button", d4.targets)
+                self.assertIn("ring", d4.targets)
+            finally:
+                run.close()
+
+    def test_redundant_portal_penalized_even_on_low_life_and_first_attempt(self) -> None:
+        from types import SimpleNamespace
+        from play_runtime.vision_score_run import Offer
+
+        with tempfile.TemporaryDirectory() as td:
+            enc = SimpleNamespace(encode=lambda frame: [0.02] * 96)
+            run = ScoreRun(Path(td), enc, "v411_redundant")
+            frame = np.full((576, 960, 3), 25, np.uint8)
+            try:
+                run.portal_attempts = 1
+                run.last_danger = 10.0
+                run.ack_time = 10.0
+                run.pending = SimpleNamespace(
+                    captured=10.0,
+                    zone="MapCaldera:9",
+                    screen="field",
+                    action=SimpleNamespace(kind="click", label="button", point=(752, 523), keys=(), duration=0.2),
+                    probability=0.5,
+                    state=np.zeros(run.policy.state_dim, np.float32),
+                    vector=np.zeros(run.policy.action_dim, np.float32),
+                    life=0.45,
+                    mana=0.8,
+                    bars=(),
+                    signals=(),
+                    targets=("button",),
+                    offered=2,
+                    portal_attempts=1,
+                    xp=None,
+                    remaining=None,
+                    goal_id=None,
+                    combat_value=None,
+                    context_weight=0.0,
+                )
+                run.policy.save = lambda *a, **kw: None
+                run.offer(
+                    frame,
+                    scene=Scene("field", (), life=0.45),
+                    captured=10.8,
+                    zone="MapCaldera:9",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertLess(run.totals["redundant_portal"], 0.0)
+            finally:
+                run.close()
+
+    def test_short_combat_aftermath_preserves_existing_survey_goal_id(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            enc = SimpleNamespace(encode=lambda frame: [0.02] * 96)
+            run = ScoreRun(Path(td), enc, "v411_goal_keep")
+            frame = np.full((576, 960, 3), 25, np.uint8)
+            try:
+                run.survey.zone = "MapCaldera:7"
+                run.survey.goal = 42
+                run.last_danger = 10.0
+                run.offer(
+                    frame,
+                    scene=Scene("field", (), life=0.95),
+                    captured=11.0,
+                    zone="MapCaldera:7",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertEqual(run.landmark_key, "MapCaldera:7/frontier/42")
+            finally:
+                run.close()
+
 
 if __name__ == "__main__":
     unittest.main()

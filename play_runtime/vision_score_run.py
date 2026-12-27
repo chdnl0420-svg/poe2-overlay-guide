@@ -586,6 +586,8 @@ class ScoreRun:
                     elif observed is not None:
                         scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal,
                                       signals=scene.signals+("registered_frontier",))
+            elif atlas and scene.goal_id is None and self.survey.zone == zone and self.survey.goal is not None:
+                scene = replace(scene, goal_id=self.survey.goal)
         else:
             self.exploration.interrupt()
             self.target_trace = None
@@ -611,6 +613,15 @@ class ScoreRun:
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
         evading = field and captured-self.last_danger<2.
         self.policy.distance_enabled = not evading
+        if scene.screen == "field":
+            in_danger = bool(scene.bars or evading or (captured - self.last_danger < 2.0))
+            unfinished_atlas = bool(
+                atlas
+                and zone not in self.book.cleared
+                and not {"complete", "clear_verified"}.intersection(signals)
+            )
+            if in_danger or unfinished_atlas:
+                scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("button", "ring")))
         if field and scene.goal_id is not None:
             key=f"{zone}/frontier/{scene.goal_id}"
         elif field and self.landmark_key.startswith(zone+"/frontier/"):
@@ -748,10 +759,7 @@ class ScoreRun:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and previous.action.label == "button"
-                    and zone not in self.book.cleared and not self.rewards.get("clear")
-                    and min(previous.life,scene.life) >= .75 and captured-self.last_danger >= 2.
-                    and (self.portal_attempts>1 or ("ring" in previous.targets
-                         and any(t.name=="ring" for t in scene.targets)))):
+                    and zone not in self.book.cleared and not self.rewards.get("clear")):
                 self.rewards["redundant_portal"] = -.35
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and captured - self.last_danger >= 2. and not self.rewards

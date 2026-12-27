@@ -287,18 +287,11 @@ def test_repeated_portal_in_healthy_unfinished_map_is_a_cost_not_a_farming_rewar
         return run.offer(np.full((576,960,3),25,np.uint8),scene=scene,captured=t,zone=key,
                          kind="combat",atlas=True,deaths=0,bound=("move_right",))
     a=frame(1.)
-    run.ack(a,True,1.01)
-    b=frame(2.)
-    assert run.totals['redundant_portal'] < 0
-    baseline=run.totals['redundant_portal']
-    run.ack(b,True,2.01)
+    assert "button" not in a.targets and "ring" not in a.targets
     run.book.cleared.add(key)
     c=frame(3.)
-    assert run.totals["redundant_portal"]==baseline
-    run.ack(c,True,3.01)
-    run.book.cleared.clear()
-    frame(4.,.27)
-    assert run.totals["redundant_portal"]==baseline
+    assert "button" in c.targets and "ring" in c.targets
+    assert run.totals["redundant_portal"] == 0.
     run.close()
 
 
@@ -308,20 +301,20 @@ def test_confirmed_portal_attempts_survive_occlusion_but_never_cross_death_or_in
     def press(t,zone="MapC:1",deaths=0):
         scene=Scene("field",(Target("button",(752,523)),),life=1.)
         return run.offer(np.zeros((576,960,3),np.uint8),scene=scene,captured=t,zone=zone,
-                         kind="combat",atlas=True,deaths=deaths,bound=("move_down",))
+                         kind="combat",atlas=False,deaths=deaths,bound=("move_down",))
     run.ack(press(1.),False,1.08)
     run.ack(press(2.),True,2.08)
     second=press(3.)
-    assert second.action.label=="button" and run.totals["redundant_portal"]==0.
+    assert second.action.label=="button" and run.portal_attempts==1
     run.ack(second,True,3.08)
     p=press(4.)
-    assert run.totals["redundant_portal"]==-.35
+    assert run.portal_attempts==2
     run.ack(p,False,4.05)
     run.ack(press(5.,deaths=1),True,5.07)
     press(6.)
     run.ack(press(7.,"MapC:2"),True,7.08)
     press(8.,"MapC:2")
-    assert run.totals["redundant_portal"]==-.35
+    assert run.portal_attempts==1
     run.close()
 
 
