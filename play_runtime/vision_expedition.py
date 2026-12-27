@@ -308,24 +308,6 @@ class Expedition:
                 stage_changed = self.slot_tier is not None or "inserted" in self.stages
                 self.slot_tier = None
                 self.stages.discard("inserted")
-            if hub and not invalid_slot and "inserted" in signals and (
-                    f"slot_tier_{self.desired_tier}" in signals or
-                    (self.desired_tier == 1 and "slot_tier_one" in signals)):
-                stage_changed = self.slot_tier != self.desired_tier
-                self.slot_tier = self.desired_tier
-            if (zone == self.private_hub and not self.supplied and not self.slot_tier
-                    and self.stages.isdisjoint(("inserted","activated"))):
-                for tier in range(self.desired_tier-1,0,-1):
-                    if f"supply_lower_tier_{tier}" in signals:
-                        self.desired_tier = tier
-                        stage_changed = True
-                        break
-            if zone==self.private_hub and not self.supplied and "supplied" in signals:
-                if (not self.unfinished or self.unfinished==self.overtime_return) and "supplied" not in self.paid_stages:
-                    reward["supplied"]=1.
-                    self.paid_stages.add("supplied")
-                self.supplied=True
-                stage_changed = True
             if changed and not deaths:
                 if (self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear
                         and "voluntary_return" in signals):
@@ -346,14 +328,36 @@ class Expedition:
                             reward["overtime_return"] = .3
                     else:
                         reward["early_exit"] = -2.25
+            replacement=bool(self.overtime_return and self.overtime_return==self.unfinished)
+            verified_slot=(not replacement or ("occupied" in signals and not deaths))
+            if hub and verified_slot and not invalid_slot and "inserted" in signals and (
+                    f"slot_tier_{self.desired_tier}" in signals or
+                    (self.desired_tier == 1 and "slot_tier_one" in signals)):
+                stage_changed = self.slot_tier != self.desired_tier
+                self.slot_tier = self.desired_tier
+            if (zone == self.private_hub and not self.supplied and not self.slot_tier
+                    and self.stages.isdisjoint(("inserted","activated"))):
+                for tier in range(self.desired_tier-1,0,-1):
+                    if f"supply_lower_tier_{tier}" in signals:
+                        self.desired_tier = tier
+                        stage_changed = True
+                        break
+            if zone==self.private_hub and not self.supplied and "supplied" in signals:
+                if (not self.unfinished or self.unfinished==self.overtime_return) and "supplied" not in self.paid_stages:
+                    reward["supplied"]=1.
+                    self.paid_stages.add("supplied")
+                self.supplied=True
+                stage_changed = True
             for index, name in enumerate(self.hub_events):
-                if (name in signals and name not in self.stages
+                reopened=replacement and name in ("inserted","activated")
+                if reopened and (not hub or deaths or self.slot_tier!=self.desired_tier
+                                 or (name=="inserted" and not verified_slot)):
+                    continue
+                if (name in signals and (name not in self.stages or (reopened and name not in self.paid_stages))
                         and not (invalid_slot and name in ("inserted","activated"))
                         and (not index or self.hub_events[index - 1] in self.stages)):
                     self.stages.add(name)
                     stage_changed = True
-                    reopened = (hub and name=="activated" and self.overtime_return
-                                and self.overtime_return==self.unfinished and self.slot_tier==self.desired_tier)
                     if (not self.unfinished or reopened) and name not in self.paid_stages:
                         reward[name] = self.points[name]
                         self.paid_stages.add(name)

@@ -113,7 +113,16 @@ def test_average_overtime_returns_to_fresh_map_without_fake_completion(tmp_path)
     assert rewards["overtime_return"]>0 and "early_exit" not in rewards
     assert not book.cleared and not book.returned and not book.cycles
     for name in book.hub_events:
-        rewards=book.observe(book.private_hub,"hideout",False,0,{name,"slot_tier_one"})
+        observed={name,"slot_tier_one"}
+        if name=="inserted":
+            for death,partial in ((0,observed),(0,{"inserted","occupied"}),(1,observed|{"occupied"})):
+                assert "inserted" not in book.observe(book.private_hub,"hideout",False,death,partial)
+                assert "inserted" not in book.stages and book.slot_tier is None
+            observed.add("occupied")
+        rewards=book.observe(book.private_hub,"hideout",False,0,observed)
+        if name=="inserted":
+            assert rewards["inserted"]>0
+            assert not book.observe(book.private_hub,"hideout",False,0,observed)
     assert rewards["activated"]>0
     assert not book.observe(book.private_hub,"hideout",False,0,{"activated"})
     assert book.observe("MapTrial:4","combat",True,0,{"portal_entry"})["entered"]>0
@@ -153,6 +162,22 @@ def test_first_finished_attempts_update_the_reference_before_restart(tmp_path):
     b.observe("MapTest:new","combat",True,0,set())
     assert b.mean_duration()==150.
     assert Expedition(tmp_path).mean_duration()==150.
+
+
+def test_first_overdue_hub_observation_considers_fresh_proof_in_the_same_frame(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book=Expedition(tmp_path)
+    book.private_hub="HideoutHome:1"
+    book.zone=book.unfinished="MapOld:2"
+    book.kind="combat"
+    book.seen.update({"MapOld:2","MapFull:1"})
+    book.cleared.add("MapFull:1")
+    book.play_seconds={"MapOld:2":700.,"MapFull:1":600.}
+    signals={"voluntary_return","atlas","selected","slot_tier_1","inserted","occupied"}
+    first=book.observe(book.private_hub,"hideout",False,0,signals)
+    assert first=={"overtime_return":.3,"inserted":1.25}
+    assert not book.observe(book.private_hub,"hideout",False,0,signals)
+    assert not book.returned and book.cycles==0
 
 
 def test_reentering_same_overdue_map_only_reverses_the_exit_score_once(tmp_path):

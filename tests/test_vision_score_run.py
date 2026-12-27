@@ -670,6 +670,34 @@ def test_verified_progress_in_hideout_does_not_cost_delay_or_reward_retracing(tm
     run.close()
 
 
+@pytest.mark.parametrize("state",["usable","prolonged","not_ready","unconfirmed","wrong_tier","paid","still_visible"])
+def test_loss_of_verified_empty_map_setup_is_distinct_from_any_close_button(tmp_path,monkeypatch,state):
+    run=ScoreRun(tmp_path,FakeEncoder(),"setup")
+    zone=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.supplied=state!="not_ready"
+    run.book.stages.update(("atlas","selected"))
+    signals=("atlas","slot_empty")+(("selected",) if state!="unconfirmed" else ())
+    if state=="wrong_tier":
+        signals+=("tier_incompatible",)
+    if state=="paid":
+        run.book.stages.add("activated")
+    ready=Scene("atlas",(Target("close",(600,16)),Target("unread",(675,358))),signals=signals)
+    frame=np.zeros((576,960,3),np.uint8)
+    def take(t,view,index):
+        monkeypatch.setattr(run.policy,"choose",lambda *args:index)
+        p=run.offer(frame,scene=view,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
+        run.ack(p,True,t+.05)
+        return p
+    run.selection=(zone,1.,2)
+    at=31. if state=="prolonged" else 3.
+    d=take(at,ready,1)
+    assert d.action.label=="close"
+    take(at+1.,ready if state=="still_visible" else Scene("stash",signals=("inventory_only",)),0)
+    assert (run.totals["setup_lost"]<0)==(state in ("usable","prolonged"))
+    run.close()
+
+
 def test_empty_panel_round_trip_has_cost_no_rewards_for_reopening(tmp_path):
     run = ScoreRun(tmp_path,FakeEncoder(),"round_trip")
     run.book.private_hub = "HideoutA:1"

@@ -108,7 +108,7 @@ class ScoreRun:
         self.last_rewards = {}
         self.last_action = ""
         self._previous_ui = None
-        self._start_landmark = None
+        self._start_landmark = self._ready_since = None
         self._timed_frame = None
         self.captures = {}
         self.last_enemy = None
@@ -1227,6 +1227,12 @@ class ScoreRun:
                 used = previous.mana - scene.mana
                 if .04 <= used <= .5:
                     self.rewards["mana"] = -.24 * used
+            if (not terminal and self._ready_since is not None and previous.action.kind=="click" and previous.offered>1
+                    and not self.rewards and previous.zone==self.book.private_hub and self.book.supplied
+                    and self.book.stages.isdisjoint(("inserted","activated")) and not self._device_receipt
+                    and (scene.screen=="hideout" or (scene.screen=="stash" and "inventory_only" in scene.signals))
+                    and 0<captured-self.ack_time<=2.8 and self.ack_time>self._ready_since):
+                self.rewards["setup_lost"]=-.035*min(3.,self.ack_time-self._ready_since)
             if (not terminal and previous.screen in self.interface.screens and scene.screen in self.interface.screens
                     and not self.rewards and previous.offered > 1):
                 before = previous.screen, frozenset(previous.signals), sorted(previous.targets)
@@ -1332,6 +1338,14 @@ class ScoreRun:
         self.resolved = None
         self.ack_time = at
         self._start_landmark = self.landmark_key
+        self._ready_since = None
+        if (proposal.screen=="atlas" and proposal.zone and proposal.zone==self.book.private_hub
+                and self.selection and self.selection[0]==proposal.zone and self.selection[2]>=2
+                and self.book.supplied and "slot_empty" in proposal.signals
+                and self._empty_compatible_slot(proposal.signals)
+                and {"bag_tier_mismatch","bag_unmarked"}.isdisjoint(proposal.signals)
+                and {"stone","unread"}.intersection(proposal.targets)):
+            self._ready_since=self.selection[1]
         self.pending = proposal
         if proposal.action.label == "open_atlas_tree":
             self.atlas_progress.requested = self.atlas_progress.checked = True
