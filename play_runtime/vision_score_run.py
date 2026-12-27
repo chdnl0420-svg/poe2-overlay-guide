@@ -72,7 +72,7 @@ class ScoreRun:
         self.session = session
         self.encoder = encoder
         self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
-        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
+        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,aim_index=-1,
                                   previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, targets=TARGET_SLICE, roll=ROLL_INDEX,
                                   duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
         self.book = Expedition(folder)

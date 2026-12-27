@@ -221,12 +221,13 @@ class CombatValue:
 
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
-                 movement=None, duration=None, previous_action_dim=None, targets=None, roll=None):
+                 movement=None, duration=None, previous_action_dim=None, targets=None, roll=None, aim_index=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.group_by = group_by
+        self.aim_index=aim_index
         self.chosen_probability = 0.
         self.distance_enabled = True
         self.targets = targets
@@ -281,7 +282,15 @@ class ScorePolicy:
         elif advantage is not None:
             adjusted = learned * np.exp(advantage / .24)
             learned = .5 * (learned + adjusted / adjusted.sum())
-        return .96 * learned + .04 * prior / prior.sum()
+        probabilities=.96 * learned + .04 * prior / prior.sum()
+        if self.group_by and self.aim_index is not None and advantage is not None and not context_weight:
+            groups=ids.reshape(-1)
+            aligned=np.asarray(actions)[:,self.aim_index]>0
+            classes=groups*2+aligned.astype(int)
+            relative=probabilities/np.bincount(classes)[classes]
+            mass=np.bincount(groups,weights=probabilities)
+            probabilities=relative*(mass/np.bincount(groups,weights=relative))[groups]
+        return probabilities
 
     def choose(self, state, actions, advantage=None, context_weight=0.):
         p = self.probabilities(state, actions, advantage, context_weight)

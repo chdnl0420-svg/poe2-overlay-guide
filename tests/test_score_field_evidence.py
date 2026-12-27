@@ -194,6 +194,17 @@ def test_enemy_observation_does_not_scan_or_forget_a_tracked_gate(monkeypatch):
     assert r.read(f,"combat","",None,True,False).offset==(67,19) and len(called)==1
 
 
+def test_tiny_fill_requires_horizontal_bar_structure_not_a_spark_on_dark_floor():
+    raw=sample()
+    raw[465:540,900:1350]=(24,31,40)
+    raw[499:502,1010:1012]=(34,39,195)
+    assert not overhead_bars(raw)
+    raw[496:505,1008:1082]=(12,13,19)
+    raw[497:504,1010:1080]=(15,21,42)
+    raw[499:502,1010]=(30,37,180)
+    assert overhead_bars(raw)==((392,213,1),)
+
+
 def test_bars_require_structured_background_and_have_no_power_to_choose_actions():
     raw=sample()
     raw[390:394,1200:1242]=(30,37,180)

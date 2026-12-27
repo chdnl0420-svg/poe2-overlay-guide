@@ -297,6 +297,30 @@ def test_travel_cost_values_learn_which_input_explains_progress_not_a_key_table(
         np.testing.assert_allclose(*p.probabilities(x,a)[:2],atol=.01)
 
 
+def test_alternative_aim_counts_do_not_dilute_learned_direction_or_other_actions(tmp_path):
+    from play_runtime.vision_score_scene import ACTION_DIM,action_groups,Scene,features,options
+    def distribution(extra,sign):
+        scene=Scene("field",bars=((515,175,50),),motion=extra)
+        choices=options(scene,("dodge","mouse_right","flask","move_up"))
+        x,a=features(np.zeros((576,960,3),np.uint8),scene,choices,[0.]*96,None)
+        policy=ScorePolicy(tmp_path,len(x),ACTION_DIM,group_by=action_groups,seed=4,aim_index=-1)
+        scores=np.where(a[:,-1],sign*.22,0.)
+        p=policy.probabilities(x,a,scores)
+        policy.aim_index=None
+        baseline=policy.probabilities(x,a,scores)
+        assert np.isclose(p.sum(),1.) and np.all(p>0)
+        for keys in {o.keys for o in choices}:
+            selection=[o.keys==keys for o in choices]
+            np.testing.assert_allclose(p[selection].sum(),baseline[selection].sum(),atol=1.e-6)
+        targeted=a[:,-1]>0
+        shots=["mouse_right"in c.keys for c in choices]
+        return p[targeted].sum()/p[shots].sum()
+    extra=((540,141),(545,210),(552,168),(467,234))
+    for direction in (-1,1):
+        np.testing.assert_allclose(distribution((),direction),distribution(extra,direction),atol=.002)
+    assert distribution(extra,1)>.5>distribution(extra,-1)
+
+
 def test_roll_gain_is_learnt_from_observed_motion_and_never_adjusts_active_evasion(tmp_path):
     class Surface:
         def gain(self,delta):

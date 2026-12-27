@@ -141,6 +141,13 @@ def overhead_bars(raw):
         border = np.mean(bounds.max(axis=-1)<78,axis=1)
         if min(border[:2].max(),border[-2:].max())<.85:
             continue
+        if dx<width*.2:
+            tail=bounds[:,int(dx)+1:end-1].astype(np.int16)
+            mid=len(tail)//2
+            contrast=np.max(np.abs(tail-tail[mid]),axis=2)
+            horizontal=np.mean(contrast>=8,axis=1)
+            if min(horizontal[:mid-1].max(),horizontal[mid+2:].max())<.72:
+                continue
         bars.append((round(cx*960/w),round(cy*576/h),round(min(dx,width)*70/width)))
     return tuple(bars)
 
