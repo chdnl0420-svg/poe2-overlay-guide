@@ -4,6 +4,54 @@ import numpy as np
 from play_runtime.vision_survey import Survey, registration
 
 
+def test_boss_return_requires_two_consistent_map_views_and_is_scoped_to_instance(tmp_path, monkeypatch):
+    from play_runtime import vision_survey as module
+    survey = Survey(tmp_path)
+    zone = "MapTrial:23"
+    mask = np.zeros((338, 640), np.uint8)
+    photo = np.zeros((576, 960, 3), np.uint8)
+    survey._open(zone, mask.shape)
+    survey.pair = ((mask.copy(), (80, 40)), (mask.copy(), (124, 40)))
+    survey.goals = [[300, 140]]
+    survey.pair_id = 0
+    for shifts in (((15, 30), None), ((15, 30), (159, 30)), ((15, 30), (59, 30))):
+        results = iter(shifts)
+        monkeypatch.setattr(module, "registration", lambda *a, **kw: next(results))
+        saved = survey.remember_boss_death(zone, photo, 10.)
+        assert saved == (shifts[-1] == (59, 30))
+    monkeypatch.setattr(Survey, "_locate", lambda self, m: (120, 60))
+    assert survey.boss_offset(zone, mask) == (55, 50)
+    restored = Survey(tmp_path)
+    restored._open(zone, mask.shape)
+    assert restored.boss_offset(zone, mask) == (55, 50)
+    restored.finish_boss_return()
+    assert restored.boss_offset(zone, mask) is None
+    assert not restored.remember_boss_death(zone, photo, 10.)
+    restored._open("MapTrial:24", mask.shape)
+    assert restored.boss_offset("MapTrial:24", mask) is None
+
+
+def test_nearby_boss_room_across_a_wall_is_not_an_arrival(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import vision_survey as module
+    s = Survey(tmp_path)
+    zone = "MapTrial:7"
+    mask = np.zeros((338, 640), np.uint8)
+    s._open(zone, mask.shape)
+    s.pair = ((mask, (20, 0)), (mask.copy(), (60, 0)))
+    s.pair_id = 0
+    s.goals = [[0, 0]]
+    s.boss_world = (10., 0.)
+    monkeypatch.setattr(s, "_locate", lambda pixels: (0, 0))
+    monkeypatch.setattr(module, "cost_surface", lambda *args: SimpleNamespace(distance=132.))
+    assert s.observe(zone, mask, None) == (10, 0)
+    assert s.goal == "boss_retry"
+    assert s.boss_world == (10., 0.)
+    monkeypatch.setattr(module, "cost_surface", lambda *args: SimpleNamespace(distance=12.))
+    assert s.observe(zone, mask, None) is None
+    assert s.cost is None and s.boss_world is None
+
+
 def test_tab_wall_path_survives_lower_left_bend_and_bottom_gate(tmp_path):
     from play_runtime.vision_survey import wall_observation
     raw=np.zeros((1351,2560,3),np.uint8)

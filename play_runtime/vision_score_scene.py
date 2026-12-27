@@ -32,7 +32,7 @@ class Scene:
     supply_offset: tuple | None = None
     remaining: float | None = None
     frontiers: tuple = ()
-    goal_id: int | None = None
+    goal_id: int | str | None = None
     zones: object = field(default=None,repr=False,compare=False)
 
 

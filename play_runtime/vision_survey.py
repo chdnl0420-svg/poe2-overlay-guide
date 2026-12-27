@@ -49,6 +49,15 @@ def registration(before,after,*,extended=False):
     return (x-dx)*4,(y-dy)*4
 
 
+def death_map_walls(frame):
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    lines = cv2.inRange(hsv, (104, 14, 65), (148, 124, 235))
+    lines -= cv2.morphologyEx(lines, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    lines[:50] = lines[460:] = 0
+    lines[245:, :435] = lines[:, 800:] = 0
+    return (cv2.resize(lines, (640, 338), interpolation=cv2.INTER_AREA) > 45).astype(np.uint8)
+
+
 def remaining_surface(hsv,offset):
     walls=cv2.inRange(hsv,(107,14,70),(149,103,225))
     fog=cv2.inRange(hsv,(94,80,108),(106,216,245))
@@ -153,6 +162,8 @@ class Survey:
         self.pair=()
         self.goals=[]
         self.pair_id=self.goal=None
+        self.boss_world = None
+        self.boss_death_stamp = 0.
         self._switch_cand=None
         self._stall_goal=None
         self._stall_best=None
@@ -169,6 +180,8 @@ class Survey:
         self.pair=()
         self.goals=[]
         self.pair_id=self.goal=None
+        self.boss_world = None
+        self.boss_death_stamp = 0.
         self._switch_cand=None
         self._stall_goal=None
         self._stall_best=None
@@ -194,6 +207,12 @@ class Survey:
                         and 0<=index<len(goals)):
                     self.goals=goals.tolist()
                     self.pair_id=index
+                    boss = saved.get("boss_world", np.empty(0))
+                    stamp = np.asarray(saved.get("boss_death_stamp", 0.))
+                    if stamp.shape == () and np.isfinite(stamp) and stamp >= 0:
+                        self.boss_death_stamp = float(stamp)
+                        if self.boss_death_stamp and boss.shape == (2,) and np.isfinite(boss).all():
+                            self.boss_world = tuple(map(float, boss))
                     if "links" in saved:
                         offsets=saved["offsets"]
                         refs=np.unpackbits(saved["links"],axis=2)
@@ -214,8 +233,44 @@ class Survey:
             extra=dict(links=np.packbits(refs,axis=2),offsets=offsets)
         with temp.open("wb") as out:
             np.savez_compressed(out,zone=self.zone,masks=np.packbits(masks,axis=2),points=points,
-                                goals=self.goals,pair_id=self.pair_id,**extra)
+                                goals=self.goals,pair_id=self.pair_id,boss_world=self.boss_world or (),
+                                boss_death_stamp=self.boss_death_stamp,**extra)
         temp.replace(self.path)
+
+    def remember_boss_death(self, zone, frame, stamp):
+        if (zone != self.zone or self.pair_id is None or frame.shape != (576, 960, 3)
+                or stamp <= self.boss_death_stamp):
+            return False
+        template = death_map_walls(frame)
+        cross = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+        matches = []
+        for reference, point in (*self.links, *self.pair):
+            shift = registration(template, cv2.dilate(reference, cross), extended=True)
+            if shift is None:
+                continue
+            position = np.subtract(self.goals[self.pair_id], point) + shift
+            for other, origin in matches:
+                if math.dist(point, origin) >= 18 and math.dist(position, other) <= 16:
+                    self.boss_world = tuple(map(float, (position + other) / 2.))
+                    self.boss_death_stamp = stamp
+                    self._save()
+                    return True
+            matches.append((position, point))
+        return False
+
+    def boss_offset(self, zone, mask):
+        if zone != self.zone or self.boss_world is None or self.pair_id is None or mask is None:
+            return None
+        current = self._locate(mask)
+        if current is not None:
+            offset = np.subtract(self.boss_world, self.goals[self.pair_id]) + current
+            return tuple(map(int, np.rint(offset)))
+
+    def finish_boss_return(self):
+        if self.boss_world is not None:
+            self.boss_world = None
+            self.cost = None
+            self._save()
 
     def _remember(self,mask,point):
         if any(math.dist(point,old)<64 for _,old in self.links):
@@ -273,6 +328,14 @@ class Survey:
         if self._cooldowns:
             self._cooldowns={k:v-1 for k,v in self._cooldowns.items() if v>1}
         origin=(320,164 if mask.shape[0]==338 else 139)
+        retry = self.boss_offset(zone, mask)
+        if retry is not None:
+            if abs(retry[0]) < 1200 and abs(retry[1]) < 625:
+                self.cost = cost_surface(mask, origin, (origin[0]+retry[0]/4, origin[1]+retry[1]/4))
+            if math.hypot(*retry) > 24. or self.cost is None or self.cost.distance > 24.:
+                self.goal = "boss_retry"
+                return retry
+            self.finish_boss_return()
         shift=None
         matched_pending=False
         if self.pending is not None and (visible is None and candidates or

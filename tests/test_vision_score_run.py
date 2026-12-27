@@ -903,6 +903,83 @@ def test_late_transfer_restores_only_with_matching_worker_click_and_empty_to_occ
     run.close()
 
 
+def test_distinct_confirmed_boss_deaths_start_distinct_distance_baselines(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "retry")
+    frame = np.zeros((576, 960, 3), np.uint8)
+    zone = "MapA:42"
+    run.survey.boss_death_stamp = 100.
+    first = Scene("field", life=1., goal_id="boss_retry", offset=(200, 20), remaining=200.)
+    run._observe(frame, first, 10., zone, "combat", True, 0)
+    old_key = run.landmark_key
+    run.survey.boss_world = (40., 50.)
+    run._observe(frame, Scene("field", life=1., offset=(30, 40)), 10.5, zone, "combat", True, 0)
+    assert run.landmark_key == old_key
+    assert run.landmark.previous is None
+    run.survey.boss_death_stamp = 110.
+    new = Scene("field", life=1., goal_id="boss_retry", offset=(70, 20), remaining=70.)
+    run._observe(frame, new, 11., zone, "combat", True, 0)
+    assert run.landmark_key != old_key
+    assert run.landmark.best == 70.
+    assert not run.rewards.get("approach")
+    run.close()
+
+
+def test_boss_registration_gap_preserves_key_without_replaying_distance(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "gap")
+    zone = "MapA:42"
+    frame = np.full((576, 960, 3), 25, np.uint8)
+    mask = np.zeros((338, 640), np.uint8)
+    run.reader.bind(frame, frame)
+    run.survey.zone = run.book.unfinished = zone
+    run.survey.boss_world = (95., 0.)
+    run.survey.boss_death_stamp = 100.
+    run.survey.pair = ((mask, (20, 0)), (mask.copy(), (60, 0)))
+    results = iter(((95, 0), None))
+    def observe(*args):
+        offset = next(results)
+        run.survey.goal = "boss_retry" if offset is not None else None
+        run.survey.cost = SimpleNamespace(distance=95.) if offset is not None else None
+        return offset
+    monkeypatch.setattr(run.survey, "observe", observe)
+    monkeypatch.setattr("play_runtime.vision_score_run._overlay_crop", lambda *args: (None, mask))
+    monkeypatch.setattr("play_runtime.vision_score_run.wall_observation", lambda *args: mask)
+    scene = Scene("field", life=1.)
+    run._observe(frame, scene, 1., zone, "combat", True, 0)
+    key = run.landmark_key
+    assert run.landmark.previous == (95, 0)
+    run._observe(frame, scene, 2., zone, "combat", True, 0)
+    assert run.landmark_key == key and run.landmark.previous is None
+    assert run.policy.distance.surface is None and not run.rewards.get("approach")
+    run.close()
+
+
+def test_boss_retry_photo_requires_matching_confirmed_revive_and_boss_header(tmp_path, monkeypatch):
+    import cv2
+    run = ScoreRun(tmp_path, FakeEncoder(), "retry")
+    zone = "MapA:42"
+    run.survey.zone = run.book.unfinished = zone
+    run.survey.pair_id = 0
+    folder = run.log_path.parent / "evidence"
+    folder.mkdir(parents=True)
+    photo = folder / "death.jpg"
+    assert cv2.imwrite(str(photo), np.zeros((576, 960, 3), np.uint8))
+    stamp = photo.stat().st_mtime
+    row = dict(instance=zone, source="score_policy", event="decision", screen="death",
+               action="click/revive", ack=True, t=stamp + .2)
+    monkeypatch.setattr("play_runtime.vision_score_run.health_bar", lambda _: ((40, 12, 15), None, 91))
+    accepted = []
+    monkeypatch.setattr(run.survey, "remember_boss_death", lambda z, f, t: accepted.append((z,t)))
+    for i, modified in enumerate((dict(row, instance="MapA:41"), dict(row, ack=False),
+                                  dict(row, t=stamp + 30), row)):
+        run.log_path.write_text(json.dumps(modified)+"\n", encoding="utf8")
+        run.restore_boss_goal(zone, 100. + 30*i)
+    assert accepted == [(zone, stamp)]
+    monkeypatch.setattr("play_runtime.vision_score_run.health_bar", lambda _: ((395, 13, 11), None, 91))
+    run.restore_boss_goal(zone, 250.)
+    assert len(accepted) == 1
+    run.close()
+
+
 def test_existing_insertion_can_recover_only_from_confirmed_current_zone_history(tmp_path):
     run=ScoreRun(tmp_path,FakeEncoder(),"next")
     key="HideoutA:1"

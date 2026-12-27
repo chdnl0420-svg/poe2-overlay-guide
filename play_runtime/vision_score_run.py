@@ -67,7 +67,7 @@ class Offer:
     remaining: float | None = None
     combat_value: float | None = None
     context_weight: float = 0.
-    goal_id: int | None = None
+    goal_id: int | str | None = None
 
 
 class ScoreRun:
@@ -133,6 +133,7 @@ class ScoreRun:
         self.target_trace = self.observed_hit = None
         self._survey_hold = None
         self._landmark_rebased = set()
+        self._next_boss_restore = 0.
         self._depleted_streak = 0
         self._empty_device_zone = None
         self._dead_ring_zone = ""
@@ -530,6 +531,47 @@ class ScoreRun:
             return False
         return False
 
+    def restore_boss_goal(self, zone, now):
+        survey = self.survey
+        if (not zone or zone != survey.zone or self.book.unfinished != zone or zone in self.book.cleared
+                or survey.pair_id is None or now < self._next_boss_restore):
+            return
+        self._next_boss_restore = now + 10.
+        photo = self.log_path.parent / "evidence" / "death.jpg"
+        try:
+            stamp = photo.stat().st_mtime
+            if stamp <= survey.boss_death_stamp:
+                return
+            frame = cv2.imread(str(photo))
+            if frame is None or frame.shape != (576, 960, 3) or photo.stat().st_mtime != stamp:
+                return
+            bar = health_bar(frame)
+            if bar is None:
+                return
+            x, y, h = bar[0]
+            if not (0 <= x < 80 and 8 <= y < 17 and 10 <= h <= 20):
+                return
+            for path in (self.log_path, self.log_path.with_suffix(".previous.jsonl")):
+                if not path.is_file():
+                    continue
+                with path.open("rb") as stream:
+                    stream.seek(max(0, path.stat().st_size - 4_194_304))
+                    for line in reversed(stream.read().splitlines()):
+                        if b'"click/revive"' not in line:
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if (row.get("source") == "score_policy" and row.get("event") == "decision"
+                                and row.get("ack") is True and row.get("screen") == "death"
+                                and row.get("action") == "click/revive" and row.get("instance") == zone
+                                and -1. <= row.get("t", 0.) - stamp <= 5.):
+                            survey.remember_boss_death(zone, frame, stamp)
+                            return
+        except (OSError, TypeError, ValueError):
+            return
+
     @staticmethod
     def _verified_late_transfer(row, following, history):
         if (not following or following.get("ack") is not True or following.get("screen") != "atlas"
@@ -701,22 +743,26 @@ class ScoreRun:
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
             if self.book.last_clear == zone:
+                if self.survey.zone == zone:
+                    self.survey.finish_boss_return()
                 self._survey_hold = None
                 scene = replace(scene,offset=None,remaining=None)
             elif atlas and frame is self.reader.frame and captured-self.last_danger>=2.:
                 raw=self.reader.original
                 overlay=_overlay_crop(raw,760,652)
                 if overlay is not None:
+                    self.restore_boss_goal(zone, captured)
                     observed=self.survey.observe(zone,wall_observation(raw),scene.offset,scene.frontiers)
                     goal=self.survey.goal
                     cost=self.survey.cost
                     if cost is None and observed is not None and observed in scene.frontiers:
                         cost=remaining_surface(overlay[1],observed)
-                    if observed is not None and goal is not None:
+                    if observed is not None and goal is not None and goal != "boss_retry":
                         self._survey_hold=(zone,goal,observed,cost,0)
                     elif (observed is None and self._survey_hold is not None
                             and self._survey_hold[0]==zone and self._survey_hold[4]<4
                             and self.survey.zone==zone and self.survey.pair
+                            and self.survey.boss_world is None
                             and not self.survey.is_cooled_down(self._survey_hold[1])):
                         h_zone,h_goal,h_off,h_cost,h_miss=self._survey_hold
                         self._survey_hold=(h_zone,h_goal,h_off,h_cost,h_miss+1)
@@ -727,7 +773,10 @@ class ScoreRun:
                         self._survey_hold=None
                     self.policy.set_surface(cost)
                     remaining=cost.distance if cost is not None else None
-                    if observed is not None and (observed == scene.offset or observed in scene.frontiers):
+                    if observed is not None and goal == "boss_retry":
+                        scene = replace(scene, offset=observed, remaining=remaining, goal_id=goal,
+                                        signals=scene.signals + ("boss_retry",))
+                    elif observed is not None and (observed == scene.offset or observed in scene.frontiers):
                         self.reader.frontier=observed
                         self.reader.frontier_misses=0
                         scene=replace(scene,offset=observed,remaining=remaining,goal_id=goal)
@@ -765,10 +814,14 @@ class ScoreRun:
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
         evading = field and captured-self.last_danger<2.
         self.policy.distance_enabled = not evading
-        if field and scene.goal_id is not None:
+        if field and scene.goal_id == "boss_retry":
+            key = f"{zone}/boss_retry/{round(self.survey.boss_death_stamp * 1000)}"
+        elif field and scene.goal_id is not None:
             key=f"{zone}/frontier/{scene.goal_id}"
         elif field and self.landmark_key.startswith(zone+"/frontier/"):
             key=self.landmark_key
+        elif field and self.survey.boss_world is not None and self.landmark_key.startswith(zone + "/boss_retry/"):
+            key = self.landmark_key
         if key != self.landmark_key:
             if not self.landmark_key or self.landmark_key.split("/")[0]!=zone:
                 self.policy.begin_area(96 if atlas else 0)
