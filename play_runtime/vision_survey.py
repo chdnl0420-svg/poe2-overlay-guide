@@ -34,7 +34,9 @@ def wall_observation(raw):
     return good[labels].astype(np.uint8)
 
 
-def registration(before,after,*,extended=False):
+def registration(before,after,*,extended=False,partial_reference=False):
+    if partial_reference and before.shape != after.shape:
+        return None
     h,w=before.shape
     dx,dy=(w-1,h-1) if extended else (w//2,h//2)
     pad=cv2.copyMakeBorder(after,dy,dy,dx,dx,cv2.BORDER_CONSTANT)
@@ -43,7 +45,11 @@ def registration(before,after,*,extended=False):
     corr[max(0,y-4):y+5,max(0,x-4):x+5]=0
     overlap=before&pad[y:y+h,x:x+w]
     v,u=np.nonzero(overlap)
-    if (len(u)<210 or len(u)<.40*min(cv2.countNonZero(before),cv2.countNonZero(after)) or
+    reference = before
+    if partial_reference:
+        sx, sy = x-dx, y-dy
+        reference = before[max(0,-sy):min(h,h-sy), max(0,-sx):min(w,w-sx)]
+    if (len(u)<210 or len(u)<.40*min(cv2.countNonZero(reference),cv2.countNonZero(after)) or
             peak<1.28*corr.max() or np.ptp(u)<68 or np.ptp(v)<24):
         return None
     return (x-dx)*4,(y-dy)*4
@@ -245,7 +251,7 @@ class Survey:
         cross = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
         matches = []
         for reference, point in (*self.links, *self.pair):
-            shift = registration(template, cv2.dilate(reference, cross), extended=True)
+            shift = registration(template, cv2.dilate(reference, cross), extended=True, partial_reference=True)
             if shift is None:
                 continue
             position = np.subtract(self.goals[self.pair_id], point) + shift

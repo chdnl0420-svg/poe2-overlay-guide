@@ -4,6 +4,18 @@ import numpy as np
 from play_runtime.vision_survey import Survey, registration
 
 
+def test_partial_death_photo_coverage_keeps_unique_overlap_evidence_at_viewport_edge():
+    rng = np.random.default_rng(421)
+    a = (rng.random((338, 640)) < .019).astype(np.uint8)
+    b = (rng.random(a.shape) < .019).astype(np.uint8)
+    b[:, 450:] = a[:, :190]
+    assert registration(a, b, extended=True) is None
+    assert registration(a, b, extended=True, partial_reference=True) == (1800, 0)
+    unrelated = (rng.random(a.shape) < .019).astype(np.uint8)
+    assert registration(a, unrelated, extended=True, partial_reference=True) is None
+    assert registration(a, b[:-8], extended=True, partial_reference=True) is None
+
+
 def test_boss_return_requires_two_consistent_map_views_and_is_scoped_to_instance(tmp_path, monkeypatch):
     from play_runtime import vision_survey as module
     survey = Survey(tmp_path)
