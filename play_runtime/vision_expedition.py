@@ -363,9 +363,11 @@ class Expedition:
             reward["waypoint"] = .6
             self.stages.add("waypoint")
         if ("new_portal" in signals and kind in ("field", "combat") and not deaths
-                and (not atlas or zone in self.cleared) and zone not in self.portals):
-            reward["portal_visible"] = .35
-            self.portals.add(zone)
+                and zone not in self.portals):
+            mean = self.mean_duration()
+            if not atlas or zone in self.cleared or (mean is not None and self.play_seconds.get(zone,0.)>mean):
+                reward["portal_visible"] = .35
+                self.portals.add(zone)
         self.zone, self.kind = zone, kind
         if self.desired_tier != prior_tier:
             self.slot_tier = None

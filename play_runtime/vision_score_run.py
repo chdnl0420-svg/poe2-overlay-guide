@@ -118,6 +118,7 @@ class ScoreRun:
         self.next_banner = 0.
         self.was_open = set()
         self.portal_attempts=0
+        self._last_opener=None
         self.activation = None
         self.destination = None
         self.insertion = None
@@ -335,6 +336,14 @@ class ScoreRun:
                 and {"personal","bag_unmarked","stock"}.issubset(offer.signals)):
             self.ui_actions["supplied"] = (offer,now,None)
             self.refill_seen = 0
+        if (offer.screen=="field" and offer.action.kind=="click" and offer.action.label=="button"
+                and "button" in offer.targets and "ring" not in offer.targets and offer.zone not in self.book.portals):
+            previous,self._last_opener=self._last_opener,(offer.zone,now)
+            if previous and previous[0]==offer.zone and now-previous[1]<=8.:
+                self.ui_actions.pop("portal_visible",None)
+            else:
+                self.ui_actions["portal_visible"]=(offer,now,None)
+                self._portal_button_missing=False
         if offer.action.label == "ring" and offer.screen == "field":
             self.ui_actions["early_exit"] = (offer,now,None)
         if offer.action.label == "ring" and offer.screen == "hideout":
@@ -758,6 +767,7 @@ class ScoreRun:
 
     def interrupt(self):
         self._previous_ui = self._map_walls = self._timed_frame = None
+        self.ui_actions.pop("portal_visible",None)
         self.focus = EnemyFocus()
         self.ranger.observe_motion(None,self.last_frame)
         self.pending = self.proposal = None
@@ -1008,9 +1018,18 @@ class ScoreRun:
         if deaths:
             self.ui_actions.pop("early_exit",None)
             self.ui_actions.pop("entered",None)
-        if (scene.screen == "field" and self.pending and self.pending.zone == zone
-                and self.pending.action.label == "button" and "ring" in visible - self.was_open):
-            signals.add("new_portal")
+        opener=self.ui_actions.get("portal_visible")
+        if opener:
+            if (deaths or not zone or zone!=opener[0].zone or scene.screen!="field"
+                    or not 0<captured-opener[1]<=8.):
+                self.ui_actions.pop("portal_visible",None)
+            else:
+                if "button" not in visible:
+                    self._portal_button_missing=True
+                repeated="ring" in self.was_open and 0<dt<=2.8
+                restored=self._portal_button_missing and "button" in visible
+                if "ring" in visible and (repeated or restored):
+                    signals.add("new_portal")
         if (atlas and not deaths and self.pending and self.pending.zone == zone
                 and self.pending.screen == scene.screen == "field" and self.pending.action.label == "open_tab_map"
                 and "tab_map_closed" in self.pending.signals and "tab_map_visible" in signals):
@@ -1027,6 +1046,8 @@ class ScoreRun:
                 self.rewards["map_overtime"]+=cost
         self._timed_frame=active
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
+        if "new_portal" in signals and "portal_visible" not in scores:
+            self.ui_actions.pop("portal_visible",None)
         if "overtime_return" in scores and transit:
             self.ui_actions["overtime_return"]=transit
             self.ui_actions.pop("early_exit",None)
@@ -1179,10 +1200,10 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = vectors[:, -1]
             adjustment = (self.combat.values(names, aligned=aligned),)
-        elif scene.screen in self.interface.screens:
-            adjustment = self.interface.estimate(scene.screen,scene.signals,
-                                                 (t.name for t in scene.targets),
-                                                 (self._name(c) for c in choices))
+        elif (scene.screen in self.interface.screens or
+              (scene.screen=="field" and scene.targets and not scene.bars and "boss_visible" not in scene.signals)):
+            ids = ((self._name(c),c.duration) if scene.screen=="field" else self._name(c) for c in choices)
+            adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids)
         profile = scene.screen=="field" and isinstance(controls,dict)
         index = self.policy.choose(state, vectors, *adjustment)
         action = choices[index]

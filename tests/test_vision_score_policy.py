@@ -24,6 +24,23 @@ def inputs():
     return np.array([.45, -.3, .1], np.float32), np.eye(3, dtype=np.float32)
 
 
+def test_observed_field_scores_keep_distinct_durations_and_reverse_without_changing_options(tmp_path):
+    from play_runtime.vision_score_policy import InterfaceValue
+    for sign in (-1,1):
+        memory=InterfaceValue(None)
+        for i,duration in enumerate((.58,2.2)):
+            row=dict(source="score_policy",screen="field",signals=["tab_map_visible"],labels=["button"],
+                     event="decision",session="map",action="click/button",ack=True,captured=i,
+                     bars=[],duration=duration)
+            memory.observe(row)
+            memory.observe(dict(row,event="result",scores={"delay":-.05}))
+            memory.observe(dict(row,event="delayed_result",scores={"portal_visible":sign*(2*i-1)*.35}))
+        ids=[("click/button",.58),("click/button",2.2),("wait",.58)]
+        values,_=memory.estimate("field",["tab_map_visible"],["button"],ids)
+        assert values[2]==0 and sign*(values[1]-values[0])>0
+        assert memory.estimate("field",["tab_map_visible"],["ring"],ids)==()
+
+
 def test_ui_outcome_memory_only_matches_confirmed_choices_in_same_context(tmp_path):
     from play_runtime.vision_score_policy import InterfaceValue
     import json

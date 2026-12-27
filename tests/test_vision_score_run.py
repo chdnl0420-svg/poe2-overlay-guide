@@ -478,6 +478,47 @@ def test_repeated_portal_in_healthy_unfinished_map_is_a_cost_not_a_farming_rewar
     run.close()
 
 
+@pytest.mark.parametrize("case",["timed","cleared","early","already_open","rejected","death","stale","different","interrupted","occluded","single_frame","reclick","long","overlap","simultaneous"])
+def test_late_visible_portal_only_rewards_approved_opener_once(tmp_path,monkeypatch,case):
+    run=ScoreRun(tmp_path,FakeEncoder(),case)
+    zone=run.book.zone=run.book.unfinished="MapTrial:9"
+    run.book.kind="combat"
+    run.book.seen.update({zone,"MapPrev:4"})
+    run.book.cleared.add("MapPrev:4")
+    run.book.play_seconds[zone]=10. if case=="early" else 900.
+    run.book.play_seconds["MapPrev:4"]=600.
+    if case=="cleared":
+        run.book.cleared.add(zone)
+        run.book.play_seconds[zone]=10.
+    def take(t,visible=False,opener=False,current=zone,dead=0):
+        missing=(case=="occluded" and t==2.) or (case=="simultaneous" and t==6.)
+        button=() if missing else (Target("button",(753,523)),)
+        targets=button+((Target("ring",(491,210)),) if visible else ())
+        scene=Scene("field",targets=targets,life=1.)
+        monkeypatch.setattr(run.policy,"choose",lambda *a:1 if opener else 0)
+        p=run.offer(np.zeros((576,960,3),np.uint8),scene=scene,captured=t,zone=current,
+                    kind="combat",atlas=True,deaths=dead,bound=("move_left",))
+        if p:run.ack(p,not (opener and case=="rejected"),t+.05)
+    take(1.,case=="already_open",True)
+    take(2.)
+    if case=="interrupted":
+        run.interrupt()
+    take(3.,dead=int(case=="death"),opener=case=="overlap")
+    current="MapOther:2" if case=="different" else zone
+    t=18. if case=="stale" else 6.
+    take(t,True,opener=case=="reclick",current=current)
+    if case=="simultaneous":
+        take(t+1.,False)
+    intervals=(2.2,3.1) if case in ("long","simultaneous") else (.25,1.,2.)
+    for delta in intervals:
+        take(t+delta,case not in ("occluded","single_frame"),current=current)
+    run.close()
+    entries=[json.loads(line) for line in run.log_path.read_bytes().splitlines()]
+    points=[(r["action"],r["captured"]) for r in entries if "portal_visible" in r["scores"]]
+    assert points==([("click/button",1.)] if case in ("timed","cleared","occluded","reclick","long","simultaneous") else [])
+    assert not run.book.returned and not run.book.cycles
+
+
 def test_confirmed_portal_attempts_survive_occlusion_but_never_cross_death_or_instance(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"portal_attempts")
     monkeypatch.setattr(run.policy,"choose",lambda *a:1)

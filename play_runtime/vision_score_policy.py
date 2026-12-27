@@ -22,7 +22,7 @@ class InterfaceValue:
         self.values = {}
         if path is None:
             return
-        tokens = tuple(f'"{screen}"'.encode() for screen in self.screens)
+        tokens = tuple(f'"{screen}"'.encode() for screen in (*self.screens,"field"))
         for file in (path.with_suffix(".previous.jsonl"),path):
             if not file.is_file():
                 continue
@@ -36,12 +36,18 @@ class InterfaceValue:
                         continue
 
     def observe(self,row):
-        if (row.get("screen") not in self.screens or row.get("source")!="score_policy"
+        field=row.get("screen")=="field"
+        if field and (not row.get("labels") or row.get("bars") or "boss_visible" in row.get("signals",())):
+            return
+        if ((not field and row.get("screen") not in self.screens) or row.get("source")!="score_policy"
                 or row.get("ack") is not True):
             return
         key = row["session"],row["captured"]
         state = row["screen"],frozenset(row.get("signals",())),frozenset(row["labels"])
-        action = row["action"]
+        duration=row.get("duration")
+        if field and (type(duration) not in (int,float) or not np.isfinite(duration) or duration<=0):
+            return
+        action = (row["action"],duration) if field else row["action"]
         event = row["event"]
         if event=="decision":
             if len(self.pending)>=64:
