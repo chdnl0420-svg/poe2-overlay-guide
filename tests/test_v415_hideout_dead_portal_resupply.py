@@ -87,6 +87,13 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                 self.assertTrue(run.book.supplied)
                 run.offer(frame, scene=atlas_empty, captured=15.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=())
                 self.assertFalse(run.book.supplied)
+
+                # private_hub == "" 이고 zone == "" 일 때는 고갈 판정이 발동하지 않는다.
+                run.book.supplied = True
+                run.book.private_hub = ""
+                run.offer(frame, scene=atlas_empty, captured=16.0, zone="", kind="hideout", atlas=False, deaths=0, bound=())
+                run.offer(frame, scene=atlas_empty, captured=17.0, zone="", kind="hideout", atlas=False, deaths=0, bound=())
+                self.assertTrue(run.book.supplied)
             finally:
                 run.close()
 
@@ -184,31 +191,48 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                 self.assertIn("ring", [t.name for t in expired.targets])
                 self.assertEqual(run._dead_ring_zone, "")
 
-                # device 클릭 시 즉시 초기화
+                # 실전 흐름 검증: dead_ring 상태 -> stash 보급 완료 후에도 dead_ring 유지 ->
+                # device 클릭 시점에도 dead_ring 유지(device 숨김 없음) -> atlas -> activate 시점에만 해제
                 run._dead_ring_zone = "HideoutShrine:1"
                 run._dead_ring_at = 70.0
+                run.book.unfinished = ""
+                run.book.stages.add("activated")
+
+                stash_supplied = Scene("stash", (Target("close", (294, 33)),), signals=("personal", "bag_marked", "supplied"))
+                run.offer(frame, scene=stash_supplied, captured=71.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=())
+                self.assertEqual(run._dead_ring_zone, "HideoutShrine:1")
+
+                # 1프레임 빈 zone("")에서는 _dead_ring_zone이 초기화되지 않아야 한다.
+                run.offer(frame, scene=hideout_scene, captured=71.5, zone="", kind="hideout", atlas=False, deaths=0, bound=())
+                self.assertEqual(run._dead_ring_zone, "HideoutShrine:1")
+
+                # device 클릭 직후에도 dead_ring은 계속 차단되고, device 타깃은 숨겨지지 않아야 한다.
                 device_offer = SimpleNamespace(
                     screen="hideout",
                     zone="HideoutShrine:1",
                     action=Option("click", point=(460, 220), label="device", duration=0.4),
                     signals=(),
                 )
-                run.arm_verification(device_offer, 71.0)
-                self.assertEqual(run._dead_ring_zone, "")
-                self.assertIn("ring", [t.name for t in run.verify_insertion(hideout_scene, "HideoutShrine:1", 72.0).targets])
+                run.arm_verification(device_offer, 72.0)
+                self.assertEqual(run._dead_ring_zone, "HideoutShrine:1")
+                after_device = run.verify_insertion(hideout_scene, "HideoutShrine:1", 72.5)
+                self.assertNotIn("ring", [t.name for t in after_device.targets])
+                self.assertIn("device", [t.name for t in after_device.targets])
 
-                # stash 보급 완료 시 초기화
-                run._dead_ring_zone = "HideoutShrine:1"
-                run._dead_ring_at = 75.0
-                stash_supplied = Scene("stash", (Target("close", (294, 33)),), signals=("personal", "bag_marked", "supplied"))
-                run.offer(frame, scene=stash_supplied, captured=76.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=())
+                # atlas에서 click/activate 시점에만 _clear_dead_ring()이 동작한다.
+                act_offer = SimpleNamespace(
+                    screen="atlas",
+                    zone="HideoutShrine:1",
+                    action=Option("click", point=(410, 429), label="activate", duration=0.4),
+                    signals=("atlas", "selected", "occupied"),
+                )
+                run.arm_verification(act_offer, 73.0)
                 self.assertEqual(run._dead_ring_zone, "")
+                self.assertIn("ring", [t.name for t in run.verify_insertion(hideout_scene, "HideoutShrine:1", 73.5).targets])
 
-                run.book.unfinished = ""
-                run.book.stages.add("activated")
-                run.activation = ("HideoutShrine:1", 77.0, 1)
-                self.assertTrue(run.activation_confirmed(hideout_scene, "HideoutShrine:1", 78.0))
-                live_filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", 78.5)
+                run.activation = ("HideoutShrine:1", 74.0, 1)
+                self.assertTrue(run.activation_confirmed(hideout_scene, "HideoutShrine:1", 75.0))
+                live_filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", 75.5)
                 self.assertEqual([t.name for t in live_filtered.targets], ["ring"])
             finally:
                 run.close()
@@ -402,7 +426,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                 for a, b in zip(tab_boxes, tab_boxes[1:]):
                     self.assertGreaterEqual(a[1] - b[0], 24)
 
-    @unittest.skipUnless(LIVE_V415_IMG.is_file(), "v415_live_now.jpg not present")
+    @unittest.skipUnless(LIVE_V415_IMG.exists(), "v415_live_now.jpg not present")
     def test_live_v415_screenshot_detects_map_tab_in_top_bar(self) -> None:
         img = cv2.imread(str(LIVE_V415_IMG))
         self.assertIsNotNone(img)
@@ -412,13 +436,13 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
         try:
             reader.original = crop
             reader.frame = frame
-            import re
-            matched = []
-            for x0, x1 in ((0, 95), (70, 165), (140, 235), (210, 295)):
-                rows = reader.region(frame, (x0, 48, x1, 72), 4.0)
-                if any(re.fullmatch(r"\W*(?:지도|경로석)\W*", row["text"]) for row in rows):
-                    matched.append((x0, x1))
-            self.assertTrue(matched)
+            scene = reader.stash(frame, None)
+            self.assertIsNotNone(scene)
+            self.assertEqual(scene.screen, "stash")
+            self.assertIn("bag_unmarked", scene.signals)
+            tabs = [t for t in scene.targets if t.name == "tab"]
+            self.assertTrue(tabs)
+            self.assertLess(tabs[0].point[0], 100)
         finally:
             reader.close()
 
