@@ -933,8 +933,7 @@ class Reader:
                 y = 46 + round(row["y"] + row["h"]/2)
                 targets.append(Target("tab",(x,y)))
         if not any(t.name == "tab" for t in targets):
-            for x0 in range(15, 250, 45):
-                x1 = min(295, x0 + 55)
+            for x0, x1 in ((0, 95), (70, 165), (140, 235), (210, 295)):
                 for row in self.region(frame, (x0, 48, x1, 72), 4.):
                     if re.fullmatch(r"\W*(?:지도|경로석)\W*", row["text"]):
                         x = x0 + round(row["x"] + row["w"] / 2)

@@ -177,7 +177,11 @@ class Expedition:
         if not self.supplied:
             return False
         self.supplied = False
-        self.save()
+        try:
+            self.save()
+        except OSError:
+            self.supplied = True
+            return False
         return True
 
     def observe(self, zone, kind, atlas, deaths, signals):
