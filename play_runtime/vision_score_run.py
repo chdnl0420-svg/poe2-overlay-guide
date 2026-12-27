@@ -901,7 +901,12 @@ class ScoreRun:
                                                  (t.name for t in scene.targets),
                                                  (self._name(c) for c in choices))
         allowed_mask = None
-        if (scene.screen == "field" and atlas and not deaths
+        if (scene.screen == "stash" and "bag_unmarked" in scene.signals
+                and any(c.label in ("tab", "stone", "unread") for c in choices)):
+            mask = [c.kind != "wait" and c.label != "close" for c in choices]
+            if any(mask):
+                allowed_mask = mask
+        elif (scene.screen == "field" and atlas and not deaths
                 and not scene.bars and self.enemy <= 0 and captured - self.last_danger >= 2.0):
             has_move = any(
                 c.kind == "play" and c.keys and all(k.startswith("move_") for k in c.keys)

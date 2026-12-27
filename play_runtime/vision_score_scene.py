@@ -897,9 +897,11 @@ class Reader:
             bag = self.region(frame,area,4.)
             if bag and "".join(bag[0]["text"].split()) == "소지품창":
                 break
-            if (bag and not close and re.fullmatch(r"\W*소지품상\W*",bag[0]["text"])
+            if (bag and re.fullmatch(r"\W*소지품상\W*",bag[0]["text"])
                     and _detect_inventory_panel_header(frame,576,960,client_y=True)):
-                return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
+                if not close:
+                    return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
+                break
         else:
             return None
         if not close:
@@ -930,6 +932,17 @@ class Reader:
                 x = left + round(row["x"] + row["w"]/2)
                 y = 46 + round(row["y"] + row["h"]/2)
                 targets.append(Target("tab",(x,y)))
+        if not any(t.name == "tab" for t in targets):
+            for x0 in range(15, 250, 45):
+                x1 = min(295, x0 + 55)
+                for row in self.region(frame, (x0, 48, x1, 72), 4.):
+                    if re.fullmatch(r"\W*(?:지도|경로석)\W*", row["text"]):
+                        x = x0 + round(row["x"] + row["w"] / 2)
+                        y = 48 + round(row["y"] + row["h"] / 2)
+                        targets.append(Target("tab", (x, y)))
+                        break
+                if any(t.name == "tab" for t in targets):
+                    break
         return Scene("stash",tuple(targets),signals=("personal","bag_unmarked"))
 
     def item_tier(self, frame, cursor):

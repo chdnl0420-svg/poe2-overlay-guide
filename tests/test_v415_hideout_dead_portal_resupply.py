@@ -227,6 +227,99 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
             finally:
                 run.close()
 
+    def test_stash_accepts_inventory_typo_with_verified_stash_title_and_detects_top_horizontal_map_tab(self) -> None:
+        from unittest import mock
+        from play_runtime import vision_atlas_mapping as atlas
+        from play_runtime.vision_score_scene import Reader
+
+        frame = np.zeros((576, 960, 3), np.uint8)
+        reader = Reader()
+
+        def fake_region(_frame, box, _scale):
+            x0, y0, x1, y1 = box
+            if x0 >= 700:
+                return [{"text": "-소지품상", "x": 30, "y": 11, "w": 37, "h": 12}]
+            if (x0, y0, x1, y1) == (98, 18, 248, 53):
+                return [{"text": "보관함", "x": 45, "y": 13, "w": 26, "h": 11}]
+            if x0 >= 300:
+                return []
+            if y0 == 48 and x0 <= 70 < x1:
+                return [{"text": "지도", "x": 5, "y": 4, "w": 14, "h": 8}]
+            return []
+
+        with mock.patch("play_runtime.vision_score_scene._stash_close", return_value=(294, 33)), \
+             mock.patch("play_runtime.vision_score_scene._close_button", return_value=(943, 35)), \
+             mock.patch.object(atlas, "_detect_inventory_panel_header", return_value=True), \
+             mock.patch.object(reader, "region", side_effect=fake_region):
+            scene = reader.stash(frame, None)
+            self.assertIsNotNone(scene)
+            self.assertEqual(scene.screen, "stash")
+            self.assertIn("tab", [t.name for t in scene.targets])
+
+    def test_stash_unmarked_masks_close_and_wait_until_bag_marked(self) -> None:
+        from play_runtime.vision_score_scene import options
+
+        frame = np.full((576, 960, 3), 25, np.uint8)
+        with tempfile.TemporaryDirectory() as td:
+            run = self._make_run(td)
+            try:
+                probs_log = []
+                orig_probs = run.policy.probabilities
+
+                def wrapped(state, actions, advantage=None, context_weight=0.0):
+                    p = orig_probs(state, actions, advantage, context_weight)
+                    probs_log.append(p.copy())
+                    return p
+
+                run.policy.probabilities = wrapped
+                stash_unmarked = Scene(
+                    "stash",
+                    (Target("close", (294, 33)), Target("tab", (77, 56))),
+                    signals=("personal", "bag_unmarked"),
+                )
+                raw = options(stash_unmarked, ())
+                d1 = run.offer(
+                    frame,
+                    scene=stash_unmarked,
+                    captured=10.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=(),
+                )
+                self.assertIsNotNone(d1)
+                self.assertEqual(d1.action.label, "tab")
+                p1 = probs_log[-1]
+                for i, c in enumerate(raw):
+                    if c.kind == "wait" or c.label == "close":
+                        self.assertEqual(float(p1[i]), 0.0)
+                    elif c.label == "tab":
+                        self.assertGreater(float(p1[i]), 0.0)
+
+                stash_marked = Scene(
+                    "stash",
+                    (Target("close", (294, 33)),),
+                    signals=("personal", "bag_marked"),
+                )
+                raw_marked = options(stash_marked, ())
+                d2 = run.offer(
+                    frame,
+                    scene=stash_marked,
+                    captured=11.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=(),
+                )
+                self.assertIsNotNone(d2)
+                p2 = probs_log[-1]
+                close_indices = [i for i, c in enumerate(raw_marked) if c.label == "close"]
+                self.assertTrue(all(float(p2[i]) > 0.0 for i in close_indices))
+            finally:
+                run.close()
+
 
 if __name__ == "__main__":
     unittest.main()
