@@ -581,7 +581,8 @@ class ScoreRun:
                     self.policy.set_surface(cost)
                     remaining=cost.distance if cost is not None else None
                     if scene.offset is not None or (observed is not None and observed in scene.frontiers):
-                        self.reader.frontier=observed
+                        if observed is not None:
+                            self.reader.frontier=observed
                         self.reader.frontier_misses=0
                         scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal)
                     elif observed is not None:

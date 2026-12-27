@@ -427,6 +427,77 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
             finally:
                 run.close()
 
+    def test_survey_hysteresis_recovers_existing_goal_and_holds_against_transient_opposite_jump(self) -> None:
+        from play_runtime.vision_survey import Survey
+
+        with tempfile.TemporaryDirectory() as td:
+            survey = Survey(Path(td))
+            mask = np.zeros((338, 640), np.uint8)
+            survey.zone = "MapCaldera:3"
+            anchor_a = (mask.copy(), (200, 120))
+            anchor_b = (mask.copy(), (160, 100))
+            survey.pair = (anchor_a, anchor_b)
+            survey.pending = anchor_b
+            survey.goals = [[0.0, 0.0]]
+            survey.pair_id = 0
+
+            with mock.patch.object(survey, "_locate", return_value=(162, 102)), \
+                 mock.patch("play_runtime.vision_survey.registration", return_value=None):
+                recovered = survey.observe(
+                    "MapCaldera:3",
+                    mask,
+                    (-320, -200),
+                    candidates=((-320, -200), (170, 108)),
+                )
+                self.assertEqual(recovered, (170, 108))
+                self.assertEqual(survey.goal, 0)
+                self.assertIs(survey.pending, anchor_b)
+
+                for _ in range(3):
+                    held = survey.observe(
+                        "MapCaldera:3",
+                        mask,
+                        (-320, -200),
+                        candidates=((-320, -200),),
+                    )
+                    self.assertEqual(held, (162, 102))
+                    self.assertEqual(survey.goal, 0)
+                    self.assertIs(survey.pending, anchor_b)
+
+                switched = survey.observe(
+                    "MapCaldera:3",
+                    mask,
+                    (-320, -200),
+                    candidates=((-320, -200),),
+                )
+                self.assertEqual(switched, (-320, -200))
+                self.assertEqual(survey.pending[1], (-320, -200))
+
+    def test_survey_hysteresis_switches_immediately_when_existing_goal_cannot_be_located(self) -> None:
+        from play_runtime.vision_survey import Survey
+
+        with tempfile.TemporaryDirectory() as td:
+            survey = Survey(Path(td))
+            mask = np.zeros((338, 640), np.uint8)
+            survey.zone = "MapCaldera:4"
+            anchor_a = (mask.copy(), (200, 120))
+            anchor_b = (mask.copy(), (160, 100))
+            survey.pair = (anchor_a, anchor_b)
+            survey.pending = anchor_b
+            survey.goals = [[0.0, 0.0]]
+            survey.pair_id = 0
+
+            with mock.patch.object(survey, "_locate", return_value=None), \
+                 mock.patch("play_runtime.vision_survey.registration", return_value=None):
+                switched = survey.observe(
+                    "MapCaldera:4",
+                    mask,
+                    (-320, -200),
+                    candidates=((-320, -200),),
+                )
+                self.assertEqual(switched, (-320, -200))
+                self.assertEqual(survey.pending[1], (-320, -200))
+
     def test_field_blocks_portal_when_unfinished_atlas_or_in_danger_and_allows_when_cleared_safe(self) -> None:
         from types import SimpleNamespace
 

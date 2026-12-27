@@ -140,6 +140,8 @@ def _surface(reach,origin,target,radius):
 
 
 class Survey:
+    SWITCH_STREAK = 4
+
     def __init__(self, folder):
         self.path=Path(folder)/"survey_v1.npz"
         self.cost=None
@@ -149,6 +151,7 @@ class Survey:
         self.pair=()
         self.goals=[]
         self.pair_id=self.goal=None
+        self._switch_cand=None
 
     def _open(self, zone, shape):
         self.zone=zone
@@ -157,6 +160,7 @@ class Survey:
         self.pair=()
         self.goals=[]
         self.pair_id=self.goal=None
+        self._switch_cand=None
         if not self.path.exists():
             return
         try:
@@ -255,6 +259,7 @@ class Survey:
             self._open(zone,mask.shape)
         origin=(320,164 if mask.shape[0]==338 else 139)
         shift=None
+        matched_pending=False
         if self.pending is not None and (visible is None and candidates or
                                          visible is not None and math.dist(self.pending[1],visible)>=24):
             shift=registration(self.pending[0],mask)
@@ -263,13 +268,33 @@ class Survey:
                 nearest=min(candidates,key=lambda pt:math.dist(expected,pt))
                 if math.dist(nearest,expected)<=12:
                     visible=nearest
+                    matched_pending=True
+        restored_anchor=False
+        if visible is not None and candidates and self.pair and not matched_pending:
+            anchor_expected=self._locate(mask)
+            if anchor_expected is None:
+                anchor_mask,anchor_pt=self.pair[-1]
+                anchor_shift=registration(anchor_mask,mask,extended=True)
+                if anchor_shift is not None:
+                    anchor_expected=tuple(map(int,np.rint(np.add(anchor_pt,anchor_shift))))
+            if anchor_expected is not None:
+                nearest_anchor=min(candidates,key=lambda pt:math.dist(anchor_expected,pt))
+                if math.dist(nearest_anchor,anchor_expected)<=28.0:
+                    visible=nearest_anchor
+                    self._switch_cand=None
+                    restored_anchor=True
         if visible is not None:
             if self.pending is None:
+                self._switch_cand=None
                 self.pending=mask,visible
             elif math.dist(self.pending[1],visible)>=24:
                 current=mask,visible
-                if (shift and math.hypot(*shift)>=20 and
-                        math.dist(np.add(self.pending[1],shift),visible)<=12):
+                continuous=bool(
+                    shift and math.hypot(*shift)>=20
+                    and math.dist(np.add(self.pending[1],shift),visible)<=12
+                )
+                if continuous:
+                    self._switch_cand=None
                     index=self._identify(mask,visible)
                     if index is not None:
                         if self.pair and self.pair_id is not None:
@@ -280,7 +305,28 @@ class Survey:
                         self.pair_id=index
                         self.pair=self.pending,current
                         self._save()
-                self.pending=current
+                    self.pending=current
+                elif restored_anchor:
+                    self._switch_cand=None
+                elif self.pair and candidates:
+                    if self._switch_cand is not None and math.dist(self._switch_cand[0],visible)<=64.0:
+                        streak=self._switch_cand[1]+1
+                    else:
+                        streak=1
+                    self._switch_cand=(visible,streak)
+                    if streak<self.SWITCH_STREAK:
+                        located=self._locate(mask)
+                        if located is not None:
+                            self.goal=self.pair_id
+                            self.cost=cost_surface(mask,origin,(origin[0]+located[0]/4,origin[1]+located[1]/4))
+                            return located
+                    self._switch_cand=None
+                    self.pending=current
+                else:
+                    self._switch_cand=None
+                    self.pending=current
+            else:
+                self._switch_cand=None
             if self.pair and self.pending is self.pair[-1]:
                 self.goal=self.pair_id
             self.cost=cost_surface(mask,origin,(origin[0]+visible[0]/4,origin[1]+visible[1]/4))
