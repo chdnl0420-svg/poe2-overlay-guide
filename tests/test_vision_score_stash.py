@@ -134,6 +134,33 @@ def test_waystone_secondary_text_is_read_from_title_and_rejects_ambiguous_tiers(
     assert reader.item_tier(frame,(54,247))==0
 
 
+def test_unread_tier_one_title_requires_native_title_and_level_corroboration(monkeypatch):
+    reader = Reader()
+    frame = stash_frame()
+    frame[66, 12:265] = 108
+    frame[72:82, 98:155:2] = 157
+    reader.bind(frame, np.zeros((1351, 2560, 3), np.uint8))
+    title = {"text": "경로석(1등급Y", "x": 59, "y": 24, "w": 129, "h": 11}
+    level = {"text": "몬스터 레벨: 65"}
+    native = [dict(title, text="경로석 (1등급)"), level]
+    def scan(pixels, box, scale):
+        return [title, level] if scale == 4. else native
+    monkeypatch.setattr(reader, "region", scan)
+    monkeypatch.setattr(reader, "read_text", lambda *args: [])
+    assert reader.item_tier(frame, (31, 325)) == 1
+    native[1] = {"text": "몬스터 레벨: 66"}
+    assert reader.item_tier(frame, (31, 325)) == 0
+    native[1] = level
+    native[0] = dict(title, text="경로석 (11등급)")
+    assert reader.item_tier(frame, (31, 325)) == 0
+    native[0] = dict(title, text="경로석 (1등급)")
+    native.append(dict(title, text="경로석 (1등급)"))
+    assert reader.item_tier(frame, (31, 325)) == 0
+    native.pop()
+    title["text"] = "경로석(11등급Y"
+    assert reader.item_tier(frame, (31, 325)) == 0
+
+
 def test_only_the_current_tooltip_header_identifies_a_waystone(monkeypatch):
     r = Reader()
     f = np.zeros((576,960,3),np.uint8)

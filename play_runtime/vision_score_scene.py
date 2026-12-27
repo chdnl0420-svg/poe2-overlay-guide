@@ -967,8 +967,10 @@ class Reader:
         if not ranked:
             return 0
         top = max(ranked)[1]+8
-        rows = self.region(frame, (center-137,top-3,center+137,min(top+46,y)),4.)
-        titles = [r for r in rows if re.search(r"(경로석|waystone)\s*\(",r["text"],re.I)]
+        header_box = (center-137,top-3,center+137,min(top+46,y))
+        rows = self.region(frame, header_box, 4.)
+        title_pattern = re.compile(r"(경로석|waystone)\s*\(", re.I)
+        titles = [r for r in rows if title_pattern.search(r["text"])]
         if len(titles)!=1:
             return 0
         lines = [row["text"] for row in rows]
@@ -976,6 +978,16 @@ class Reader:
         if tier or frame is not self.frame:
             return tier
         header=titles[0]
+        compact_title = "".join(header["text"].lower().split())
+        if (re.search(r"(?:경로석\(1등급|waystone\(tier1(?!\d))", compact_title)
+                and any(re.fullmatch(r"(?:몬스터레벨|monsterlevel)[:：]65", "".join(line.lower().split()))
+                        for line in lines)):
+            native = [r["text"] for r in self.region(frame, header_box, 2.)]
+            if (sum(bool(title_pattern.search(line)) for line in native) == 1
+                    and waystone_tier(lines + native) == 1
+                    and any(re.fullmatch(r"(?:몬스터레벨|monsterlevel)[:：]65", "".join(line.lower().split()))
+                            for line in native)):
+                return 1
         cx=center-137+header["x"]+round(header["w"]/2)
         cy=top-3+header["y"]+round(header["h"]/2)
         raw=self.original
