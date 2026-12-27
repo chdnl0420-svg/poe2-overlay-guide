@@ -1,9 +1,11 @@
+import math
 import re
 import time
 from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
+from .vision_ranger import COMBAT_SIGNALS, PREPARATIONS
 
 from . import panels, vision_io_core
 from .vision_atlas_mapping import build_atlas_observation_from_frame, validate_click_point_safety
@@ -34,6 +36,10 @@ class Scene:
     frontiers: tuple = ()
     goal_id: int | str | None = None
     zones: object = field(default=None,repr=False,compare=False)
+    focus: tuple | None = None
+    cursor: tuple | None = None
+    boss_point: tuple | None = None
+    vortex: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -292,7 +298,10 @@ _DIRECTIONS = ((), ("move_up",), ("move_down",), ("move_left",), ("move_right",)
 _ALLOWED = {
     "field": {"button", "ring", "ladder", "loot"},
     "town": {"waypoint", "ring", "hideout"},
-    "hideout": {"device", "ring", "stash", "waypoint"},
+    "hideout": {"device", "ring", "stash", "waypoint", "supply_vendor"},
+    "vendor_dialog": {"supply_shop", "close"},
+    "vendor": {"buy_t1", "unread", "close"},
+    "atlas_tree": {"atlas_allocate","unread"},
     "atlas": {"node", "activate", "unread", "stone", "close", "inventory"},
     "death": {"revive"},
     "waypoint": {"hideout", "unread", "close"},
@@ -319,11 +328,17 @@ def aim_relation(option,bars):
         return "direct"
     if any(aim_point(x,y+24)==option.point for x,y,_ in bars):
         return "projected"
+    if px == 580 and any(595<=x<=755 and py==round(245+(y+24-245)*100./(x-480)) for x,y,_ in bars):
+        return "projected"
     return ""
 
 
 def options(scene, bound):
     choices = [Option("wait")]
+    if scene.screen=="hideout" and "atlas_check_available" in scene.signals:
+        choices.append(Option("panel",label="open_atlas_tree"))
+    if scene.screen=="atlas_tree" and "atlas_close_ready" in scene.signals:
+        choices.append(Option("panel",label="close_atlas_tree"))
     for t in scene.targets:
         x, y = t.point
         if t.name not in _ALLOWED.get(scene.screen, ()):
@@ -336,7 +351,7 @@ def options(scene, bound):
         inventory_close = scene.screen == "stash" and t.name == "close" and 929 <= x < 953 and 23 <= y < 54
         if not (sidebar or landmark or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
-        kind = {"stone": "transfer", "unread": "hover"}.get(t.name, "click")
+        kind = {"stone": "transfer", "buy_t1": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
         if kind == "click":
             choices.append(Option(kind, point=(x, y), label=t.name, duration=2.2))
@@ -346,6 +361,11 @@ def options(scene, bound):
     choices.extend(Option("play", m) for m in moves if m)
     if scene.screen == "field":
         choices.extend(Option("play", m, duration=1.6) for m in moves if m)
+        target = (scene.focus[0],scene.focus[1]+24) if scene.focus else scene.boss_point
+        if isinstance(bound,dict) and bound.get("mouse_left")=="Freezing_Mark" and target:
+            x,y=target
+            if 110<=x<595 and 90<=y<=442 and (x>=440 or y<240):
+                choices.append(Option("play",("mouse_left",),target))
         aim = []
         visible = tuple(aim_point(x,y+24) for x,y,_ in scene.bars)
         moving = tuple(aim_point(x,y) for x,y in scene.motion if 80<x<775 and 70<y<510)
@@ -356,6 +376,36 @@ def options(scene, bound):
                                             (672, 267), (638, 361), (441,290)]))
         for key in _KEYS[4:]:
             if key not in bound:
+                continue
+            skill = bound.get(key) if isinstance(bound,dict) else None
+            if skill == "weapon_q":
+                for x,y in ([target] if target else visible[:6]):
+                    if x>=595:
+                        x,y=580,round(245+(y-245)*100./(x-480))
+                    if 110<=x<595 and 90<=y<=442:
+                        choices.append(Option("play",(key,),(x,y)))
+                continue
+            if skill in PREPARATIONS:
+                choices.append(Option("play",(key,)))
+                continue
+            if skill in ("Ice_Shot","Snipe"):
+                targets = (scene.focus,) if scene.focus is not None else scene.bars[:6]
+                points = [aim_point(x,y+24) for x,y,_ in targets]
+                if scene.boss_point:
+                    points.insert(0,aim_point(*scene.boss_point))
+                if (scene.vortex and points and skill=="Ice_Shot"
+                        and not {"frozen_focus","boss_frozen"}.intersection(scene.signals)
+                        and any(math.dist(aim_point(*scene.vortex),p)<13 for p in points)):
+                    points.insert(0,aim_point(*scene.vortex))
+                durations = (.95,1.45) if skill=="Snipe" else (.58,1.25)
+                for point in dict.fromkeys(points):
+                    if not (110 <= point[0] <= 755 and 90 <= point[1] <= 442):
+                        continue
+                    if skill=="Snipe" and point[0]>=595:
+                        point = (580,round(245+(point[1]-245)*100./(point[0]-480)))
+                    for move in moves:
+                        for duration in durations:
+                            choices.append(Option("play",move+(key,),point,duration=duration))
                 continue
             if key == "mouse_right":
                 for move in moves:
@@ -386,7 +436,7 @@ def _action_vector(frame, option):
     x, y = option.point or (480, 264)
     patch = frame[y-9:y+10, x-10:x+11]
     return [*(float(option.kind == k) for k in _TYPES),
-            *(float(k in option.keys) for k in _KEYS),
+            *(float(k in option.keys or (k=="skill_1" and option.keys==("mouse_left",))) for k in _KEYS),
             *(float(option.label == t) for t in _TARGETS),
             (x - 480) / 480., (y - 264) / 312., option.duration / 2.,
             *(patch.mean(axis=(0, 1)) / 510. if option.point else (0., 0., 0.))]
@@ -426,7 +476,7 @@ ROLL_INDEX = len(_TYPES)+_KEYS.index("dodge")
 TARGET_SLICE = slice(len(_TYPES)+len(_KEYS),len(_TYPES)+len(_KEYS)+len(_TARGETS))
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
 _SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied")
-STATE_DIM = PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + 3
+STATE_DIM = PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS) + 3
 
 
 def action_groups(vectors):
@@ -445,6 +495,7 @@ def features(frame, scene, choices, embedding, previous):
                       float("map_cleared" in scene.signals), min(1., len(scene.motion) / 16.),
                       *(previous[:PRE_BAR_ACTION_DIM] if previous is not None else np.zeros(PRE_BAR_ACTION_DIM)),
                       *(float(flag in scene.signals) for flag in _SUPPLY_SIGNALS),
+                      *(float(flag in scene.signals) for flag in COMBAT_SIGNALS),
                       float(scene.offset is not None),
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
     actions = np.array([_action_vector(frame, opt) + [float(bool(aim_relation(opt,scene.bars)))]
@@ -736,6 +787,9 @@ class LifeFlaskHud:
 class Reader:
     def __init__(self):
         self.ocr = None
+        self.desired_tier = 1
+        self._bag_tier_layout = None
+        self._bag_tiers = {}
         self.frame = self.original = None
         self.captured = None
         self.frontier = None
@@ -924,10 +978,10 @@ class Reader:
             signals += ("life_confirmed",)
         bars=overhead_bars(self.original) if frame is self.frame else ()
         if bars and scan is None:
-            return Scene("field", field.targets, life=hp, mana=mp, signals=signals,bars=bars)
+            return Scene("field", field.targets, life=hp, mana=mp, signals=signals,bars=bars,cursor=cursor)
         points = scan.result() if scan else frontier_offsets(self.original) if atlas and frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
-                     offset=self.track_frontier(points),bars=bars,frontiers=points)
+                     offset=self.track_frontier(points),bars=bars,frontiers=points,cursor=cursor)
 
     def waypoint(self, frame, cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header
@@ -1004,14 +1058,20 @@ class Reader:
             if bag_stones is None:
                 return Scene("stash",tuple(targets))
             if bag_stones:
-                return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
+                if self.desired_tier == 1 and not self._bag_tiers:
+                    return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
+                bag = self._bag_candidates(frame,bag_stones,cursor)
+                if any(t.name == "stone" for t in bag):
+                    return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
+                if bag:
+                    return Scene("stash",tuple(targets+bag),signals=("personal",))
             stock = stock_cells(self.original)
             if stock:
                 for x,y in stock:
                     tier = 0
                     if cursor and abs(cursor[0]-x) < 8 and abs(cursor[1]-y) < 8:
                         tier = self.item_tier(frame,(x,y))
-                    targets.append(Target("stone" if tier == 1 else "unread",(x,y)))
+                    targets.append(Target("stone" if self._matches_desired_tier(tier) else "unread",(x,y)))
                 return Scene("stash",tuple(targets),signals=("personal","bag_unmarked","stock"))
         left = close[0]+25
         tabs = self.region(frame,(left,46,left+63,124),4.)
@@ -1059,6 +1119,17 @@ class Reader:
             return 0
         lines = [row["text"] for row in rows]
         tier = waystone_tier(lines)
+        if tier > 1:
+            from .vision_waystone_supply import strict_waystone_level
+            level = strict_waystone_level(lines,tier)
+            if not level or self.frame is not frame:
+                return 0
+            native = self.region(frame, header_box, 2.)
+            native_titles = [r for r in native if title_pattern.search(r["text"])
+                             or _tooltip_tier_hint(r["text"]) is not None]
+            if len(native_titles) != 1 or strict_waystone_level(native,tier) != level:
+                return 0
+            return tier
         if tier or frame is not self.frame:
             return tier
         header=titles[0]
@@ -1085,10 +1156,46 @@ class Reader:
         level=raw[round((cy+8)*sy):round((cy+30)*sy),round((cx-77)*sx):round((cx+77)*sx)]
         mask=cv2.inRange(level,(83,83,83),(255,255,255))
         text=self.read_text(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),1.)
-        return waystone_tier(lines+[row["text"] for row in text])
+        return 1 if waystone_tier(lines+[row["text"] for row in text]) == 1 else 0
+
+    def _matches_desired_tier(self, tier):
+        return type(self.desired_tier) is int and 1 <= self.desired_tier <= 16 and tier == self.desired_tier
+
+    def _bag_candidates(self, frame, points, cursor):
+        points = tuple(dict.fromkeys(points))
+        layout = self.desired_tier, points
+        if layout != self._bag_tier_layout:
+            self._bag_tiers.clear()
+            self._bag_tier_layout = layout
+        now = time.monotonic()
+        targets = []
+        for x, y in points:
+            tile = frame[y-8:y+11, x-7:x+11]
+            mark = tile.tobytes()
+            known = self._bag_tiers.get((x,y))
+            if cursor and abs(cursor[0]-x)<8 and abs(cursor[1]-y)<8:
+                tier = self.item_tier(frame,(x,y))
+                if self._matches_desired_tier(tier):
+                    self._bag_tiers.pop((x,y),None)
+                    targets.append(Target("stone",(x,y)))
+                    continue
+                if tier:
+                    self._bag_tiers[(x,y)] = now, mark
+                    continue
+                self._bag_tiers.pop((x,y),None)
+            elif known and now-known[0] <= 6. and known[1] == mark:
+                continue
+            targets.append(Target("unread",(x,y)))
+        return targets
 
     def recheck_activation(self, frame, detail, approved):
-        if approved.screen != "atlas" or "inserted" not in approved.signals:
+        if (approved.screen != "atlas" or "inserted" not in approved.signals
+                or not self._matches_desired_tier(self.desired_tier)):
+            return None
+        confirmed = {str(s) for s in approved.signals if re.fullmatch(r"slot_tier_\d+",str(s))}
+        if ("slot_tier_one" in approved.signals and not self._matches_desired_tier(1)
+                or confirmed and confirmed != {f"slot_tier_{self.desired_tier}"}
+                or self.desired_tier != 1 and not confirmed):
             return None
         current = self.read(frame,"hideout",detail,None,False,False,private_hub=True)
         if current is None or current.screen != "atlas" or not {"selected","occupied"}.issubset(current.signals):
@@ -1119,9 +1226,19 @@ class Reader:
                 x,y=_pixel(obs.waystone_slot_point)
                 lines=self.region(frame,(x-99,y-85,x+123,y+7),3.)
                 for line in lines:
-                    text="".join(line["text"].split())
-                    limit=re.search(r"경로석\((\d{1,2})등급\)이상",text)
-                    if limit and 1<int(limit[1])<=16:
+                    text="".join(line["text"].lower().split())
+                    limit=re.search(r"(?:경로석\((\d{1,2})등급\)|waystone\(tier(\d{1,2})\))(이상|이하|orhigher|orlower)?",text)
+                    if not limit:
+                        continue
+                    minimum_or_maximum = limit[3]
+                    if not minimum_or_maximum and not re.search(r"입장조건|필요|요구|requires?",text):
+                        continue
+                    value = int(limit[1] or limit[2])
+                    goal = self.desired_tier
+                    if (not self._matches_desired_tier(goal) or not 1 <= value <= 16
+                            or (minimum_or_maximum in ("이상","orhigher") and goal<value)
+                            or (minimum_or_maximum in ("이하","orlower") and goal>value)
+                            or (not minimum_or_maximum and goal!=value)):
                         close=_close_button(frame,(592,8,616,26))
                         return Scene("atlas",(Target("close",close),) if close else (),
                                      signals=("atlas","selected","tier_incompatible"))
@@ -1133,22 +1250,34 @@ class Reader:
                     x,y = _pixel(obs.waystone_slot_point)
                     targets.append(Target("unread",(x,y)))
                     if cursor and abs(cursor[0]-x) <= 8 and abs(cursor[1]-y) <= 8:
-                        if self.item_tier(frame,(x,y)) == 1:
-                            signals.append("slot_tier_one")
+                        tier = self.item_tier(frame,(x,y))
+                        if self._matches_desired_tier(tier):
+                            signals.append(f"slot_tier_{tier}")
+                            if tier == 1:
+                                signals.append("slot_tier_one")
+                        elif tier:
+                            close = _close_button(frame,(592,8,616,26))
+                            return Scene("atlas",(Target("close",close),) if close else (),
+                                         signals=tuple(signals)+("tier_incompatible",))
                     button = activation_point(frame,(x,y))
                     if button:
                         targets.append(Target("activate", button))
             elif obs.inventory_open:
+                if getattr(obs,"waystone_slot_point",None) and obs.waystone_inserted is False:
+                    signals.append("slot_empty")
                 stamps = stamped_cells(self.original) if self.frame is frame else ()
                 self.observe_marks(frame,stamps)
-                points = stamps or tuple(_pixel(p) for p in obs.unidentified_slots)
-                for x,y in points:
-                    if not 650 <= x < 906 or not 316 <= y < 463:
-                        continue
-                    tier = 0
-                    if cursor and abs(cursor[0] - x) < 8 and abs(cursor[1] - y) < 8:
-                        tier = self.item_tier(frame,(x,y))
-                    targets.append(Target("stone" if tier == 1 else "unread", (x, y)))
+                points = list(stamps or ())
+                for candidate in map(_pixel,obs.unidentified_slots):
+                    x,y = candidate
+                    if (650 <= x < 906 and 316 <= y < 463
+                            and all(abs(x-u)>=8 or abs(y-v)>=8 for u,v in points)):
+                        points.append(candidate)
+                points = tuple((x,y) for x,y in points if 650 <= x < 906 and 316 <= y < 463)
+                bag = self._bag_candidates(frame,points,cursor)
+                targets.extend(bag)
+                if stamps and points and not bag and set(stamps).issubset(points):
+                    signals.append("bag_tier_mismatch")
         else:
             targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes
                            if n.reachable and not n.completed and .12 < n.y < .79)

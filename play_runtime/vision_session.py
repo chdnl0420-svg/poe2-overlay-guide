@@ -4556,7 +4556,7 @@ def _play_bindings(text):
         skill = re.fullmatch(r"use_bound_skill([1-8])", name)
         if name == "use_bound_skill1" and code == 1:
             bindings[1] = "mouse_left"
-        elif skill and (code == 2 or 48 <= code <= 57 or 65 <= code <= 90):
+        elif skill and (code == 2 or (code == 5 and skill[1] == "2") or 48 <= code <= 57 or 65 <= code <= 90):
             slot = int(skill[1])
             action = "mouse_right" if code == 2 else f"skill_{slot}"
             slots[action] = slot
@@ -4696,7 +4696,8 @@ def _valid_vision_hold_params(params):
         and direction in _CANONICAL_DIRECTIONS
         and _valid_vision_hold_attack(attack)
         and type(lease_ms) is int
-        and lease_ms == _VISION_HOLD_LEASE_MS
+        and (lease_ms == _VISION_HOLD_LEASE_MS
+             or (attack.startswith("channel:") and 0 < lease_ms < _VISION_HOLD_LEASE_MS))
         and type(seq) is int
         and seq > 0
         and _is_hex32(owner)
@@ -4796,7 +4797,9 @@ def _cursor_position():
     return point.x, point.y
 
 
-def _dispatch(call, lost, action, params, *, allow_own_right=False):
+def _dispatch(call, lost, action, params, *, allow_own_right=False, allow_m4=False, hold_deadline=None,
+              reservation=None):
+    unsent = True
     try:
         _require(
             not lost.is_set(),
@@ -4817,9 +4820,9 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
                     {"button", "x", "y", "aimed", "holdMs"},
                     {"button", "x", "y", "aimed", "holdMs", "ctrl"},
                 )
-                and params["button"] in ("left", "right")
+                and ((params["button"] in ("left", "right") and params["holdMs"] == 40)
+                     or (allow_m4 and params["button"] == "x1" and params["holdMs"] == 45 and "ctrl" not in params))
                 and params["aimed"] is True
-                and params["holdMs"] == 40
                 and ("ctrl" not in params or params["ctrl"] is True)
                 and type(params["x"]) is type(params["y"]) is int,
                 "클릭 매개변수 검증에 실패했습니다.",
@@ -4852,6 +4855,12 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
             code="dispatch_lost",
             category="guard",
         )
+        if action=="vision_hold" and hold_deadline is not None and params["attack"].startswith("channel:"):
+            remaining = min(params["leaseMs"],int((hold_deadline-time.monotonic())*1000))
+            if remaining < 1:
+                return {"ok":False,"vetoed":"channel_elapsed"}
+            params = dict(params,leaseMs=remaining)
+        unsent = False
         result = call(action, params)
         if not isinstance(result, dict):
             raise _Stop("입력 워커 응답 형식이 올바르지 않습니다.", code="worker_dispatch", category="worker")
@@ -4859,6 +4868,10 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
             raise _Stop("긴급 중지가 감지되어 중지했습니다.", code="emergency_stop", category="guard")
         if result.get("nativeFatal"):
             raise _Stop("입력 워커 내부 오류가 발생했습니다.", code="worker_native_fatal", category="worker")
+        if reservation is not None and action == "click":
+            unsent = (not any(result.get(k) for k in ("clicks","interrupted","redirected","sent"))
+                      and bool(result.get("vetoed") or result.get("skipped") or _is_cooldown_result(result)
+                               or result.get("error") in ("GAME_NOT_FOREGROUND","OUTSIDE_GAME","STOPPED","NO_WINDOW")))
         if _is_cooldown_result(result):
             return result
         err = str(result.get("error") or "")
@@ -4889,6 +4902,9 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
     except Exception:
         lost.set()
         raise
+    finally:
+        if unsent and reservation is not None and action == "click":
+            reservation.cancel_unsent()
 
 
 def _preserve_combat_combo_keys(chosen_keys, combo_keys, *, combo_active=False):
@@ -5193,11 +5209,49 @@ def _resolve_role_by_key(frame, keys, slots):
     return roles
 
 
-def _verify_attacks(frame, keys, slots):
+def _score_skill(frame, action, slot, bindings):
+    from . import skill_bar
+    if action == "skill_4" and slot == 4 and bindings.get(81) == action and skill_bar.weapon_q(frame):
+        return "weapon_q", "buff"
+    name = skill_bar.identify(frame,slot)
+    if action == "skill_2" and bindings.get(5) == action:
+        return (name,"buff") if name == "Ice-Tipped_Arrows" else (None,"unknown")
+    role = _skill_role_for_name(name,skill_bar.catalog()[1])
+    if role == "buff" and name != "Barrage":
+        return None,"unknown"
+    return name,role
+
+
+def _score_controls(frame,bindings,slots):
+    controls = {k:"" for k in bindings.values() if k not in slots}
+    if bindings.get(1) == "mouse_left":
+        from . import skill_bar
+        if skill_bar.identify(frame,1) == "Freezing_Mark":
+            controls["mouse_left"] = "Freezing_Mark"
+    for action,slot in slots.items():
+        name,role = _score_skill(frame,action,slot,bindings)
+        if name and role in ("primary","channel","area","retreat","buff"):
+            controls[action] = name
+    return controls
+
+
+def _verify_attacks(frame, keys, slots, *, expected="", bindings=None):
     from . import skill_bar
     verified = {}
     for action in keys:
+        if expected == "Freezing_Mark":
+            _require(action=="mouse_left" and bindings and bindings.get(1)==action and
+                     skill_bar.identify(frame,1)=="Freezing_Mark",
+                     "징표 슬롯을 확인할 수 없습니다.",code="unverified_attack_slot",category="guard")
+            verified[action] = "mark"
+            continue
         if action in slots:
+            if expected and bindings is not None:
+                name,role = _score_skill(frame,action,slots[action],bindings)
+                _require(name==expected and role in ("primary","area","channel","retreat","buff"),
+                         "선택한 스킬이 바뀌어 입력을 보류했습니다.",code="unverified_attack_slot",category="guard")
+                verified[action]=role
+                continue
             name = skill_bar.identify(frame, slots[action])
             if name == "Escape_Shot":
                 verified[action] = "retreat"
@@ -5218,6 +5272,31 @@ def _verify_attacks(frame, keys, slots):
             )
             verified[action] = role
     return verified
+
+
+def _verify_aimed_attack(offer, rect, raw):
+    from .vision_score_scene import aim_relation,overhead_bars
+    left,top,width,height = rect
+    x,y = offer.action.point
+    wanted = left+round(x*width/960),top+round(y*height/576)
+    _require(_cursor_position()==wanted,"조준이 끝나지 않아 공격을 보류합니다.",code="cursor_mismatch",category="guard")
+    if getattr(offer,"boss_point",None):
+        from .vision_enemy_focus import _braccus_body
+        from .vision_score_run import health_bar
+        import cv2
+        frame = cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA) if raw is not None else None
+        header = health_bar(frame)
+        body = _braccus_body(frame,header[1]) if header and header[0][0]<80 else None
+        _require(body is not None and abs(body-complex(*offer.boss_point))<16,
+                 "보스 위치를 다시 확인합니다.",code="aim_changed",category="guard")
+        return
+    if offer.skill_name not in ("Ice_Shot","Snipe","Freezing_Mark","weapon_q"):
+        return
+    _require(bool(offer.bars),"공격 대상 위치를 다시 확인합니다.",code="aim_changed",category="guard")
+    prior = [bar for bar in offer.bars if aim_relation(offer.action,(bar,))]
+    current = [bar for bar in overhead_bars(raw) if aim_relation(offer.action,(bar,))]
+    _require(len(prior)==len(current)==1 and math.dist(prior[0][:2],current[0][:2]) <= 32,
+             "조준한 적을 다시 확인합니다.",code="aim_changed",category="guard")
 
 
 def _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_roles):
@@ -7070,15 +7149,37 @@ def _play(
                     score_run.reader.return_label = prior[1] if prior and prior[0]==score_run.book.unfinished else ""
                     raw_detail = str(getattr(screen_check_exc, "detail", "") or "")
                     def read_scene(pixels, meta, detail, banner=False):
+                        from .vision_atlas_progress import atlas_binding
+                        from dataclasses import replace
                         cursor = (
                             round((meta["cursorX"] - rect[0]) * 960 / rect[2]),
                             round((meta["cursorY"] - rect[1]) * 576 / rect[3]),
                         )
-                        return score_run.reader.read(
+                        private = score_run.private_hub(zone_tracker.instance_key, after)
+                        observed = score_run.reader.read(
                             pixels, pre_kind, detail, cursor, zone_tracker.is_atlas_map, banner,
-                            private_hub=score_run.private_hub(zone_tracker.instance_key, after),
+                            private_hub=private,
                             map_pool=score_run.encode_pool if pixels is frame else None,
                         )
+                        if private and pre_kind=="hideout":
+                            progress = score_run.atlas_progress
+                            if progress.requested:
+                                return progress.panel(score_run.reader,pixels,observed,cursor,detail)
+                            if (not progress.checked and observed and observed.screen=="hideout"
+                                    and observed.inventory_closed and not detail and not score_run.supply.pending
+                                    and not score_run.needs_supply and score_run.activation is None
+                                    and not any(t.name=="ring" for t in observed.targets) and atlas_binding(config_text)):
+                                progress.panel(score_run.reader,pixels,observed,cursor,detail)
+                                observed = replace(observed, signals=observed.signals+("atlas_check_available",))
+                        if private and pre_kind=="hideout" and (score_run.needs_supply or score_run.supply.pending
+                                                               or score_run.supply.closing_shop):
+                            from .vision_waystone_supply import observe_supply_scene
+                            score_run.supply.portal_available = (score_run.activation is not None or
+                                                                  "activated" in score_run.book.stages)
+                            observed = observe_supply_scene(score_run.supply, score_run.reader, pixels, observed,
+                                                            cursor, detail, private, zone_tracker.instance_key,
+                                                            score_run.reader.captured)
+                        return observed
 
                     banner = after >= score_run.next_banner
                     if banner:
@@ -7117,11 +7218,9 @@ def _play(
                     def available_controls():
                         bound = set(bindings.values())
                         if scene.screen == "field":
-                            verified = _resolve_role_by_key(frame, list(slots), slots)
-                            bound.difference_update(k for k in slots if verified.get(k) not in
-                                                    ("primary", "area", "channel", "retreat"))
+                            bound = _score_controls(frame,bindings,slots)
                             if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
-                                bound.add("flask")
+                                bound["flask"] = ""
                         return bound
                     zone_id = zone_tracker.instance_key
                     had_clear = zone_id in score_run.book.cleared
@@ -7226,14 +7325,38 @@ def _play(
                             rejection = "stale"
                             return {"ok": False, "vetoed": "stale"}
                         verify_worker_and_read_seq(require_unchanged=True)
-                        if command == "vision_hold":
+                        m4 = command == "click" and params.get("button") == "x1"
+                        if selected.skill_name and command != "mouse_curve":
+                            roles_now = _verify_attacks(last_frame, prediction["keys"], slots,
+                                                        expected=selected.skill_name, bindings=bindings)
+                            if command == "vision_hold":
+                                _verify_sustained_hold_role(params, prediction["keys"], bindings,slots,roles_now)
+                            if selected.action.point:
+                                _verify_aimed_attack(selected,rect,score_run.raw_frame)
+                        elif command == "vision_hold":
                             _verify_sustained_hold_role(params, prediction["keys"], bindings,
                                                         slots, _verify_attacks(last_frame, prediction["keys"], slots))
+                        if m4 and not (selected.skill_name == "Ice-Tipped_Arrows" and choice.keys == ("skill_2",)
+                                       and bindings.get(5) == "skill_2" and slots.get("skill_2") == 2):
+                            raise _Stop("얼음촉 화살 단축키를 재확인합니다.",code="unverified_attack_slot",category="guard")
                         begin = time.monotonic()
                         if command != "mouse_curve":
                             stages.setdefault("input",round((begin-start)*1000))
-                        result = _dispatch(bot.call_worker, lost, command, params,
-                                           allow_own_right=_actions_holding_right(actions))
+                        reservation = None
+                        if command == "click" and choice.label == "buy_t1":
+                            if (scene.screen != "vendor" or not params.get("ctrl") or
+                                    not score_run.supply.begin_purchase(zone_id,begin,choice.point)):
+                                rejection = "unverified_purchase"
+                                return {"ok":False,"vetoed":rejection}
+                            reservation = score_run.supply
+                        if command == "click" and choice.label == "atlas_allocate":
+                            if scene.screen != "atlas_tree" or not score_run.atlas_progress.accepted(choice.point):
+                                rejection = "unverified_atlas_point"
+                                return {"ok":False,"vetoed":rejection}
+                            reservation = score_run.atlas_progress
+                        result = _dispatch(bot.call_worker, lost, command, params,hold_deadline=actions.hold_deadline,
+                                           allow_own_right=_actions_holding_right(actions),allow_m4=m4,
+                                           reservation=reservation)
                         at = time.monotonic()
                         completed_command = at
                         stages["worker"] += round((at-begin)*1000)
@@ -7245,7 +7368,7 @@ def _play(
                             rejection = "worker_rejected"
                             return {"ok": False, "vetoed": "worker_rejected"}
                         labels = (_vision_hold_labels(params, bindings) if command == "vision_hold" else
-                                  ["mouse_left"] if command == "click" else
+                                  ["skill_2"] if m4 else ["mouse_left"] if command == "click" else
                                   list(choice.keys) if command == "press_key" else [])
                         if command != "mouse_curve":
                             sent.extend(labels)
@@ -7258,7 +7381,15 @@ def _play(
                             rejection = "prediction_stale"
                             diag.record_veto("prediction_stale", "화면 갱신 후 다시 선택합니다.")
                             return
-                        if choice.kind != "play":
+                        if choice.kind == "panel" and choice.label in ("open_atlas_tree","close_atlas_tree"):
+                            release_held_inputs()
+                            from .vision_atlas_progress import atlas_binding
+                            checked = view()
+                            required = "atlas_check_available" if choice.label=="open_atlas_tree" else "atlas_close_ready"
+                            if (checked and checked.screen == scene.screen and required in checked.signals
+                                    and atlas_binding(config_text) and score_run.private_hub(zone_id,after)):
+                                acked = send("press_key",dict(keys="Ctrl+U",holdMs=45)).get("ok") is True
+                        elif choice.kind != "play":
                             release_held_inputs()
                             if choice.kind == "wait":
                                 acked = not _actions_holding(actions)
@@ -7289,7 +7420,8 @@ def _play(
                                     prediction,
                                     source="score_policy",
                                 )
-                            roles = _verify_attacks(frame, prediction["keys"], slots)
+                            roles = _verify_attacks(frame, prediction["keys"], slots,
+                                                    expected=selected.skill_name,bindings=bindings)
                             success = actions.step_sustained(
                                 prediction, shot=shot, frame=frame, bindings=bindings, sampled=choice,
                                 allow=allow, worker=send, role_by_key=roles, release_worker=release_worker,

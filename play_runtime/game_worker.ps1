@@ -2810,6 +2810,19 @@ function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
   $lines = [IO.File]::ReadAllLines($file)
   $section = if ($lines -contains 'last_selected_KBM_input_mode=wasd') { '[WASD_ACTION_KEYS]' } else { '[ACTION_KEYS]' }
   $active = $false
+  if (-not $Dodge -and $Key -ceq 'Ctrl+U') {
+    $modes = @($lines | Where-Object { $_ -match '^last_selected_KBM_input_mode=' } | Select-Object -Unique)
+    if ($modes.Count -gt 1) { return $false }
+    $boundAtlas = $false
+    foreach ($line in $lines) {
+      if ($line.Trim().StartsWith('[')) { $active = $line.Trim() -ceq $section }
+      if ($active -and $line -match '^\s*([^=\s]+)\s*=\s*85\s+2\s*$') {
+        if ($boundAtlas -or $Matches[1] -ne 'open_atlas_passives_screen') { return $false }
+        $boundAtlas = $true
+      }
+    }
+    return $boundAtlas
+  }
   foreach ($line in $lines) {
     if ($line.StartsWith('[')) { $active = $line -eq $section }
     if ($Dodge) {

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from play_runtime import vision_actions, vision_feedback, vision_ranged
+from play_runtime.vision_score_scene import Option
 
 
 def _make_bindings():
@@ -78,6 +79,158 @@ def sustained_ctx():
 
 def _pred(*keys, cursor=(0.6, 0.5), confidence=0.95):
     return dict(keys=list(keys), cursor=list(cursor), confidence=confidence)
+
+
+def _sample(adapter, ctx, keys, point=()):
+    x, y = point or (480, 200)
+    return adapter.step_sustained(
+        _pred(*keys, cursor=(x / 960, y / 576)), sampled=Option("play", keys, point), **ctx
+    )
+
+
+@pytest.mark.parametrize("first,next_keys", [
+    (("mouse_right",), ("mouse_right",)),
+    (("skill_4",), ("move_up", "mouse_right")),
+    (("move_right", "mouse_right"), ("move_up", "skill_5")),
+])
+def test_sampled_attack_releases_at_original_aim_before_curve(sustained_ctx, first, next_keys):
+    adapter = vision_actions.VisionActions()
+    worker = sustained_ctx["worker"]
+    sustained_ctx["release_worker"] = worker
+    assert _sample(adapter, sustained_ctx, first, (490, 210))
+    worker.reset_mock()
+    assert _sample(adapter, sustained_ctx, next_keys, (560, 180))
+    assert [c.args[0] for c in worker.call_args_list][:2] == ["vision_release", "mouse_curve"]
+    assert worker.call_args_list[-1].args[0] == "vision_hold"
+    assert worker.call_args_list[-1].args[1]["leaseMs"] == 350
+
+
+def test_sampled_same_aim_keeps_primary_while_moving(sustained_ctx):
+    adapter = vision_actions.VisionActions()
+    worker = sustained_ctx["worker"]
+    sustained_ctx["release_worker"] = worker
+    assert _sample(adapter, sustained_ctx, ("mouse_right",), (490, 210))
+    worker.reset_mock()
+    assert _sample(adapter, sustained_ctx, ("move_up", "mouse_right"), (490, 210))
+    assert [c.args[0] for c in worker.call_args_list] == ["vision_hold"]
+    assert adapter.held_keys == {"move_up", "mouse_right"}
+
+
+def test_sampled_attack_reaim_aborts_when_release_fails(sustained_ctx):
+    adapter = vision_actions.VisionActions()
+    assert _sample(adapter, sustained_ctx, ("mouse_right",), (490, 210))
+    sustained_ctx["worker"].reset_mock()
+    sustained_ctx["release_worker"].return_value = {"ok": False}
+    assert not _sample(adapter, sustained_ctx, ("mouse_right",), (560, 180))
+    sustained_ctx["worker"].assert_not_called()
+    assert not _sample(adapter, sustained_ctx, ("mouse_right",), (560, 180))
+    sustained_ctx["worker"].assert_not_called()
+
+
+def test_sampled_small_aim_correction_checks_again_without_releasing(sustained_ctx, monkeypatch):
+    monkeypatch.setattr(vision_actions, "monotonic", lambda: 10.)
+    adapter = vision_actions.VisionActions()
+    worker = sustained_ctx["worker"]
+    assert _sample(adapter, sustained_ctx, ("mouse_right",), (490, 210))
+    worker.reset_mock()
+    sustained_ctx["allow"] = Mock(side_effect=[True, False])
+    assert not _sample(adapter, sustained_ctx, ("mouse_right",), (494, 210))
+    assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve"]
+    assert sustained_ctx["release_worker"].call_count == 1
+
+
+def test_sampled_channel_reaim_keeps_original_channel_cap(sustained_ctx, monkeypatch):
+    clock = Mock(return_value=10.)
+    monkeypatch.setattr(vision_actions, "monotonic", clock)
+    adapter = vision_actions.VisionActions()
+    assert _sample(adapter, sustained_ctx, ("skill_4",), (490, 210))
+    clock.return_value = 11.7
+    assert _sample(adapter, sustained_ctx, ("skill_4",), (560, 180))
+    clock.return_value = 12.01
+    assert not _sample(adapter, sustained_ctx, ("skill_4",), (560, 180))
+    assert adapter.last_drop_reason == "channel_cap"
+
+
+@pytest.mark.parametrize("duration", [.95, 1.45, 2.4])
+def test_sampled_channel_lease_never_outlives_choice_or_cap(sustained_ctx, monkeypatch, duration):
+    adapter = vision_actions.VisionActions()
+    clock = Mock(return_value=10.)
+    monkeypatch.setattr(vision_actions, "monotonic", clock)
+    choice = Option("play", ("skill_4",), (480, 200), duration=duration)
+    prediction = _pred("skill_4", cursor=(.5, 200/576))
+    worker = sustained_ctx["worker"]
+    deadline = 10. + min(duration, 2.)
+    for elapsed in range(0, round(min(duration, 2.) * 1000), 200):
+        t = 10. + elapsed / 1000
+        clock.return_value = t
+        assert adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
+        lease = worker.call_args.args[1]["leaseMs"]
+        assert adapter.hold_deadline == pytest.approx(min(deadline,t+.35))
+        assert 1 <= lease <= 350
+        assert t + lease/1000 <= deadline + 1e-9
+        assert min(350, (deadline-t)*1000) - lease < 1.01
+    clock.return_value = deadline
+    worker.reset_mock()
+    assert not adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
+    assert not adapter.holding
+    worker.assert_not_called()
+
+
+def test_sampled_channel_expires_while_renewal_is_being_validated(sustained_ctx, monkeypatch):
+    adapter = vision_actions.VisionActions()
+    clock = Mock(return_value=10.)
+    monkeypatch.setattr(vision_actions, "monotonic", clock)
+    choice = Option("play", ("skill_4",), (480, 200), duration=.95)
+    prediction = _pred("skill_4", cursor=(.5, 200/576))
+    assert adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
+    def delayed_check():
+        clock.return_value = 11.
+        return True
+    clock.return_value = 10.87
+    sustained_ctx["worker"].reset_mock()
+    sustained_ctx["allow"] = delayed_check
+    assert not adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
+    sustained_ctx["worker"].assert_not_called()
+    assert not adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
+    sustained_ctx["worker"].assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["primary", "channel"])
+def test_sampled_right_keeps_full_worker_lease(sustained_ctx, monkeypatch, role):
+    adapter = vision_actions.VisionActions()
+    clock = Mock(return_value=10.)
+    monkeypatch.setattr(vision_actions, "monotonic", clock)
+    sustained_ctx["role_by_key"]["mouse_right"] = role
+    choice = Option("play", ("mouse_right",), (480, 200), duration=.25)
+    prediction = _pred("mouse_right", cursor=(.5, 200/576))
+    assert adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
+    clock.return_value = 10.2
+    assert adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
+    assert sustained_ctx["worker"].call_args.args[1]["leaseMs"] == 350
+
+
+@pytest.mark.parametrize("sampled,role,keys,allowed", [
+    (True, "buff", ("skill_2",), True),
+    (False, "buff", ("skill_2",), False),
+    (True, "area", ("skill_2",), False),
+    (True, "buff", ("move_up", "skill_2"), False),
+])
+def test_only_sampled_single_bound_m4_buff_is_a_side_click(sustained_ctx, sampled, role, keys, allowed):
+    adapter = vision_actions.VisionActions()
+    sustained_ctx["bindings"][5] = "skill_2"
+    sustained_ctx["role_by_key"]["skill_2"] = role
+    if sampled:
+        result = _sample(adapter, sustained_ctx, keys)
+    else:
+        result = adapter.step_sustained(_pred(*keys), **sustained_ctx)
+    assert result is allowed
+    worker = sustained_ctx["worker"]
+    if allowed:
+        assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve", "click"]
+        assert worker.call_args.args[1] == dict(x=-700, y=288, button="x1", holdMs=45, aimed=True)
+        assert not adapter.holding
+    else:
+        worker.assert_not_called()
 
 
 def test_initial_properties_and_unique_owner_and_increasing_seq(sustained_ctx, monkeypatch):

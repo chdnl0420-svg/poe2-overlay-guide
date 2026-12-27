@@ -1,5 +1,7 @@
 """Consent-gated background judge. No capture, input, or training here."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import datetime
 import hashlib
 import json
@@ -30,6 +32,7 @@ except ModuleNotFoundError as _exc:
 
 _INITIAL_GUARDED_REWARD = guarded_reward
 _DAILY = 100
+_TOTAL_DAILY = 10_000
 _LOCK = threading.Lock()
 _OPPORTUNITIES = ("idle_attack", "idle_evade", "idle_move")
 _OPPORTUNITY_KEYS = frozenset({"frame", "after", "segment", "t", "actions", "cursor", "opportunity"})
@@ -55,7 +58,7 @@ chat, loading, ambiguity, obscured evidence, unrelated changes or uncertain timi
 Strength 1 small, 2 moderate, 3 large. Action: """
 
 
-def _request(key, category, images):
+def _request(key, category, images, usage=None):
     fields = dict(outcome=dict(type="string", enum=["success", "failure", "unknown"]),
                   evasion=dict(type="string", enum=["none", "walk", "roll", "escape_shot"]),
                   strength=dict(type="integer", enum=[1, 2, 3]))
@@ -65,7 +68,7 @@ def _request(key, category, images):
     for image in images:
         url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
         content.append(dict(type="input_image", image_url=url, detail="high"))
-    payload = dict(model="gpt-4.1-mini", store=False, max_output_tokens=120,
+    payload = dict(model="gpt-5.3-codex", store=False, max_output_tokens=1024,
                    input=[dict(role="user", content=content)],
                    text=dict(format=dict(type="json_schema", name="outcome",
                                          strict=True, schema=schema)))
@@ -74,7 +77,14 @@ def _request(key, category, images):
                                        "Content-Type": "application/json"})
     with urllib.request.build_opener(_NoRedirect()).open(req, timeout=20) as response:
         data = json.load(response, object_pairs_hook=_unique)
-    msg, = data["output"]
+    if usage is not None and isinstance(data.get("usage"), dict):
+        counts = data["usage"]
+        for name, number in (("input_tokens", counts.get("input_tokens")),
+                             ("output_tokens", counts.get("output_tokens")),
+                             ("cached_input_tokens", (counts.get("input_tokens_details") or {}).get("cached_tokens"))):
+            if type(number) is int and number >= 0:
+                usage[name] = number
+    msg, = [item for item in data["output"] if item["type"] != "reasoning"]
     part, = msg["content"]
     if (data["status"] != "completed" or data.get("error") or
             msg["status"] != "completed" or msg["type"] != "message" or
@@ -126,6 +136,10 @@ def _image(folder, name):
         if img.size != (960, 576) or img.mode != "RGB":
             raise ValueError
         frame = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
+    return _masked_image(frame)
+
+
+def _masked_image(frame, read_bar=None):
     # JPEG ringing near the non-block-aligned recorder boundary.
     mask = frame[245:, :435]
     if (mask.mean() > 1 or frame[248:, :432].max() > 24
@@ -141,12 +155,13 @@ def _image(folder, name):
     if ((np.abs(np.diff(gray.astype(np.int16), axis=0)) > 18).mean(axis=1).max() > .72
             or ((gray < 26).mean(axis=1) > .93).sum() >= 14):
         raise ValueError
-    bar = _bar(frame)
+    bar = (read_bar or _bar)(frame)
     masked = np.zeros_like(frame)
     masked[96:448, 448:704] = frame[96:448, 448:704]
     if bar:
         (x, y, h), _, width = bar
-        masked[y:y+h, 269+x:269+x+width] = (0, 0, 220)
+        start = 269+x if x < 269 else x
+        masked[y:y+h, start:start+width] = (0, 0, 220)
     mask[:] = 0
     return frame, masked, bar
 
@@ -470,7 +485,9 @@ def _process(root, cancel, counts, budget):
         if state.get("retry", 0) > time.time() or datetime.date.today().isoformat() != day:
             break
         used = days.get(day, 0)
-        if type(used) is not int or not 0 <= used < _DAILY:
+        live_used = state.get("live_days", {}).get(day, 0)
+        if (type(used) is not int or type(live_used) is not int or not 0 <= live_used <= used
+                or used >= _TOTAL_DAILY or used - live_used >= _DAILY):
             break
         if key is None:
             key = boss_review.api_key()
@@ -569,24 +586,30 @@ def _process(root, cancel, counts, budget):
             _retire(folder, [line for line, _ in entries])
 
 
+@contextmanager
+def _ledger_lock(root):
+    _safe(root, True)
+    lock = root / "vision_judge.lock"
+    if os.path.lexists(lock):
+        _safe(lock)
+    with lock.open("a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def judge_pending(root: Path, cancel: threading.Event, status: Callable[[str], None]) -> dict:
     counts = dict(judged=0, accepted=0, unknown=0, failed=0, pending=0)
     budget = {"requests": 0, "api_errors": 0, "local_validation": 0}
     if not _enabled(root, cancel) or not _LOCK.acquire(False):
         return counts
     try:
-        _safe(root, True)
-        lock = root / "vision_judge.lock"
-        if os.path.lexists(lock):
-            _safe(lock)
-        with lock.open("a+b") as handle:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with _ledger_lock(root):
             _process(root, cancel, counts, budget)
     except Exception:
         counts["failed"] += 1
@@ -594,7 +617,123 @@ def judge_pending(root: Path, cancel: threading.Event, status: Callable[[str], N
         _LOCK.release()
     attempts = budget["requests"]
     status(f"OpenAI 가림 처리 이미지 쌍 {attempts}건 · 저장 요청 꺼짐 · "
-           f"오늘 {budget.get('spent', '?')}/{_DAILY}건 · 격리 {budget.get('errors', 0)} · 승인 {counts['accepted']} · "
+           f"오늘 {budget.get('spent', '?')}/{_TOTAL_DAILY}건 · 격리 {budget.get('errors', 0)} · 승인 {counts['accepted']} · "
            f"불확실 {counts['unknown']} · 실패 {counts['failed']} "
            f"(API 오류 {budget['api_errors']} · 로컬 검증 {budget['local_validation']}) · 대기 {counts['pending']}")
     return counts
+
+
+class LiveCombatJudge:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.cancel = threading.Event()
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.sample = None
+        self.submitted = set()
+        self.deadline = self.retry = 0.
+
+    def submit(self, sample_id, category, before, after):
+        from .vision_reward_guard import _parse_category
+        if not isinstance(sample_id, str) or not sample_id or self.cancel.is_set():
+            return False
+        if sample_id in self.submitted:
+            return True
+        if (self.future is not None or time.monotonic() < self.retry or not _parse_category(category)
+                or not all(isinstance(frame, np.ndarray) and frame.dtype == np.uint8 and
+                           frame.shape == (576, 960, 3) for frame in (before, after))):
+            return False
+        self.sample = sample_id
+        self.submitted.add(sample_id)
+        self.deadline = time.monotonic() + 6.
+        self.future = self.worker.submit(self._score, category, before.copy(), after.copy(), self.deadline)
+        return True
+
+    def collect(self):
+        if self.future is None:
+            return []
+        if not self.future.done():
+            if self.sample is None or time.monotonic() < self.deadline:
+                return []
+            sample, self.sample = self.sample, None
+            return [(sample, None)]
+        future, self.future = self.future, None
+        sample, self.sample = self.sample, None
+        if sample is None:
+            return []
+        try:
+            reward = future.result() if not self.cancel.is_set() else None
+        except Exception:
+            reward = None
+            self.retry = time.monotonic() + 15.
+        return [(sample, reward)]
+
+    def close(self):
+        self.cancel.set()
+        self.worker.shutdown(wait=False, cancel_futures=True)
+
+    def _score(self, category, before, after, deadline):
+        from .vision_score_run import health_bar
+        if not _enabled(self.root, self.cancel):
+            self.retry = time.monotonic() + 5.
+            return None
+        if not _LOCK.acquire(False):
+            return None
+        try:
+            with _ledger_lock(self.root):
+                ledger = self.root / "vision_judge.json"
+                state = (json.loads(_safe(ledger).read_bytes(), object_pairs_hook=_unique) if os.path.lexists(ledger)
+                         else {"days": {}, "seen": {}, "done": {}})
+                day = datetime.date.today().isoformat()
+                used = state["days"].get(day, 0)
+                if type(used) is not int or not 0 <= used < _TOTAL_DAILY or state.get("retry", 0) > time.time():
+                    self.retry = time.monotonic() + 30.
+                    return None
+                views, bars = [], []
+                for frame in (before, after):
+                    if _panel(frame):
+                        return None
+                    frame[240:, :448] = 0
+                    _, masked, bar = _masked_image(frame, health_bar)
+                    views.append(_jpeg(masked))
+                    bars.append(bar)
+                if views[0] == views[1]:
+                    return None
+                digest = hashlib.sha256(category.encode() + b"".join(views)).hexdigest()
+                if digest in state["seen"] or digest in state.get("errors", {}) or digest in state.get("votes", {}):
+                    return None
+                key = boss_review.api_key()
+                if not key or not _enabled(self.root, self.cancel):
+                    self.retry = time.monotonic() + 5.
+                    return None
+                live_days = state.setdefault("live_days", {})
+                live_days[day] = live_days.get(day, 0) + 1
+                state["days"][day] = used + 1
+                state["seen"][digest] = True
+                _atomic(ledger, json.dumps(state).encode())
+                if not _enabled(self.root, self.cancel) or time.monotonic() >= deadline:
+                    return None
+                usage = {}
+                try:
+                    outcome, strength, evasion = _request(key, category, views, usage)
+                except Exception:
+                    state["failures"] = min(6, state.get("failures", 0) + 1)
+                    state["retry"] = time.time() + 15 * 2**state["failures"]
+                    self.retry = time.monotonic() + 15 * 2**state["failures"]
+                    raise
+                else:
+                    state.update(retry=0, failures=0)
+                finally:
+                    totals = state.setdefault("live_token_usage", {}).setdefault(day, {})
+                    for metric, count in usage.items():
+                        totals[metric] = totals.get(metric, 0) + count
+                    _atomic(ledger, json.dumps(state).encode())
+                if not _enabled(self.root, self.cancel) or time.monotonic() >= deadline:
+                    return None
+                value = _call_reward_guard(state.setdefault("live_reward_guard", {}),
+                                           category=category, outcome=outcome, strength=strength, evasion=evasion,
+                                           t=time.time(), before_bar=bars[0], after_bar=bars[1])
+                _atomic(ledger, json.dumps(state).encode())
+                return value
+        finally:
+            _LOCK.release()

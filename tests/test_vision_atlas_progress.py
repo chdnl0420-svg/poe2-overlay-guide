@@ -1,0 +1,202 @@
+import cv2
+import numpy as np
+
+from play_runtime.vision_atlas_progress import AtlasProgress
+
+
+def row(text, x, y, w=120, h=12):
+    return dict(text=text, x=x, y=y, w=w, h=h)
+
+
+def scene(points=1, linked=True, allocated=False):
+    f = np.zeros((576, 960, 3), np.uint8)
+    if linked:
+        cv2.line(f, (307, 250), (350, 250), (100, 161, 201), 2)
+    for pt, color in [
+        ((300, 250), (69, 166, 206)),
+        ((358, 250), (69, 166, 206) if allocated else (104, 108, 111)),
+    ]:
+        cv2.circle(f, pt, 9, color, 2)
+        cv2.line(f, (pt[0] - 2, pt[1] - 2), (pt[0] + 2, pt[1] + 2), (135, 135, 135), 2)
+    cv2.rectangle(f, (378, 201), (612, 278), (95, 121, 141), 2)
+    rows = [
+        row("아틀라스 패시브 스킬 트리", 422, 11),
+        row(f"남은 포인트: {points}", 461, 37),
+        row("지도 보스가 떨어뜨리는 경로석의 수량 10% 증가", 384, 226, 216),
+        row("클릭하여 할당", 384, 250),
+    ]
+    return f, rows
+
+
+def test_only_dedicated_control_can_open_and_quest_is_observed():
+    p = AtlasProgress()
+    f = np.zeros((576, 960, 3), np.uint8)
+    rows = [
+        row("아틀라스 패시브 스킬 트리", 700, 475),
+        row("선도자의 유산", 840, 134),
+        row("선도자 탑으로 이동하기", 823, 152),
+    ]
+    assert p.observe(f, rows).open_point is None
+    cv2.rectangle(f, (690, 468), (828, 497), (112, 130, 161), 2)
+    assert p.observe(f, rows).open_point is None
+    cv2.rectangle(f, (691, 440), (709, 460), (112, 130, 161), 2)
+    assert p.observe(f, rows, (700, 451)).open_point == (700, 451)
+    rows[0]["text"] += " 열기"
+    z = p.observe(f, rows)
+    assert z.open_point == (760, 481) and not z.tree_open and "선도자 탑" in z.quest
+
+
+def test_only_selected_connected_supply_node_can_spend_one_point():
+    p = AtlasProgress()
+    f, rows = scene()
+    obs = p.observe(f, rows, (358, 250))
+    assert obs.tree_open and obs.points == 1 and (358, 250) in obs.inspect_points
+    assert obs.allocate_point is None and not p.accepted((358, 250))
+    obs = p.observe(f.copy(), rows, (358, 250))
+    assert obs.allocate_point == (358, 250) and p.accepted(obs.allocate_point)
+    assert p.observe(f, rows, (358, 250)).allocate_point is None
+    changed, rr = scene(points=0, allocated=True)
+    assert not p.observe(changed, rr, (358, 250)).verified
+    assert p.observe(changed.copy(), rr, (358, 250)).verified
+    assert not p.observe(changed, rr, (358, 250)).verified
+
+
+def test_wrong_tree_ambiguous_points_unlinked_and_unrelated_tooltip():
+    for mode in ("character", "ambiguous", "unlinked", "refund", "no_points", "untied", "decrease"):
+        f, rs = scene(0 if mode == "no_points" else 3, mode != "unlinked")
+        if mode == "character":
+            rs[0]["text"] = "패시브 스킬 트리"
+        if mode == "ambiguous":
+            rs.append(row("남은 포인트: 2", 125, 40))
+        if mode == "refund":
+            rs.append(row("포인트 반환", 384, 263))
+        if mode == "untied":
+            rs[2]["x"] = 42
+        if mode == "decrease":
+            rs[2]["text"] = "발견하는 경로석의 수량 10% 감소"
+        p = AtlasProgress()
+        for _ in range(3):
+            assert p.observe(f.copy(), rs, (358, 250)).allocate_point is None
+
+
+def test_points_change_alone_or_return_to_tree_is_not_verified():
+    p = AtlasProgress()
+    f, rs = scene(3)
+    for _ in range(2):
+        p.observe(f.copy(), rs, (358, 250))
+    assert p.accepted((358, 250))
+    zero, rr = scene(2)
+    assert not p.observe(zero, rr).verified and not p.observe(zero.copy(), rr).verified
+    assert not p.observe(f, []).verified
+    other, rs = scene(2, allocated=True)
+    assert not p.observe(other, rs).verified and not p.observe(other.copy(), rs).verified
+
+
+def test_missing_panel_after_ack_cannot_authorize_repeated_spend():
+    p = AtlasProgress()
+    f, rows = scene(2)
+    for _ in range(2):
+        p.observe(f.copy(), rows, (358, 250))
+    assert p.accepted((358, 250))
+    p.observe(f, [])
+    for _ in range(3):
+        assert p.observe(f.copy(), rows, (358, 250)).allocate_point is None
+    assert not p.accepted((358, 250))
+
+
+def test_locked_or_multi_point_node_cannot_be_allocated():
+    for extra in ("연결되지 않음", "할당 비용: 2포인트", "Not connected"):
+        p = AtlasProgress()
+        f, rows = scene(3)
+        rows.append(row(extra, 384, 263))
+        for _ in range(2):
+            assert p.observe(f.copy(), rows, (358, 250)).allocate_point is None
+
+
+def test_connection_cannot_skip_intervening_unallocated_node():
+    f, rows = scene(2)
+    cv2.circle(f, (330, 250), 5, (95, 98, 101), 2)
+    p = AtlasProgress()
+    for _ in range(2):
+        obs = p.observe(f.copy(), rows, (358, 250))
+        assert (358, 250) not in obs.inspect_points
+        assert obs.allocate_point is None
+
+
+def test_point_deduction_cannot_verify_a_different_node_at_same_position():
+    p = AtlasProgress()
+    f, rows = scene(2)
+    for _ in range(2):
+        p.observe(f.copy(), rows, (358, 250))
+    assert p.accepted((358, 250))
+    new, rr = scene(1, allocated=True)
+    cv2.rectangle(new, (354, 246), (358, 254), (165, 165, 165), -1)
+    assert not p.observe(new, rr).verified
+    assert not p.observe(new.copy(), rr).verified
+def test_private_atlas_hotkey_and_panel_exclude_character_passives_and_unknown_clicks():
+    from play_runtime.vision_score_scene import options,Scene,Target
+    from play_runtime.vision_atlas_progress import atlas_binding
+    config="[GENERAL]\nlast_selected_KBM_input_mode=wasd\n[WASD_ACTION_KEYS]\nopen_atlas_passives_screen=85 2\nopen_passive_skills_panel=80\n"
+    assert atlas_binding(config)
+    assert not atlas_binding(config+"other=85 2\n")
+    assert not atlas_binding(config.replace("85 2","80"))
+    panel=Scene("atlas_tree",(Target("atlas_allocate",(400,208)),Target("stone",(325,180))))
+    assert {c.label for c in options(panel,())} == {"","atlas_allocate"}
+    for screen in ("field","stash","vendor","atlas","waypoint"):
+        assert not any(c.label=="atlas_allocate" for c in options(Scene(screen,panel.targets),()))
+
+
+def test_only_active_binding_section_can_authorize_ctrl_u():
+    from play_runtime.vision_atlas_progress import atlas_binding
+    cfg="[GENERAL]\nlast_selected_KBM_input_mode=mouse\n[WASD_ACTION_KEYS]\nopen_atlas_passives_screen=85 2\n[ACTION_KEYS]\nuse_bound_skill1=85 2\n"
+    assert not atlas_binding(cfg)
+    assert atlas_binding(cfg.replace("use_bound_skill1","open_atlas_passives_screen"))
+
+
+def test_proven_unsent_atlas_allocation_releases_reservation_before_next_observation():
+    f,rs=scene(2)
+    p=AtlasProgress()
+    for _ in range(2):
+        p.observe(f.copy(),rs,(358,250))
+    assert p.accepted((358,250)) and p.cancel_unsent()
+    assert p.pending is None and not p.cancel_unsent() and not p.accepted((358,250))
+    for _ in range(2):
+        p.observe(f.copy(),rs,(358,250))
+    assert p.accepted((358,250))
+    p.observe(f,rs,(358,250))
+    assert not p.cancel_unsent() and p.pending is not None
+
+
+def test_unopened_tree_returns_to_verified_hideout_and_keeps_hotkey_checked(monkeypatch):
+    from play_runtime import vision_atlas_progress as progress
+    from play_runtime.vision_score_scene import Scene
+    from types import SimpleNamespace
+    p=AtlasProgress()
+    p.requested=p.checked=True
+    f=np.zeros((576,960,3),np.uint8)
+    floor=Scene("hideout",inventory_closed=True)
+    reader=SimpleNamespace(region=lambda *unused:[])
+    clock=[20.]
+    monkeypatch.setattr(progress.time,"monotonic",lambda:clock[0])
+    assert p.panel(reader,f,floor,None,"") is None
+    clock[0]+=3
+    assert p.panel(reader,f,floor,None,"") is floor and not p.requested and p.checked
+
+
+def test_uncertain_allocation_can_close_verified_tree_without_another_spend(monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import vision_atlas_progress as progress
+    p=AtlasProgress()
+    p.requested=p.checked=True
+    clock=[10.]
+    monkeypatch.setattr(progress.time,"monotonic",lambda:clock[0])
+    f,rs=scene(2)
+    for _ in range(2):
+        p.observe(f.copy(),rs,(358,250))
+    assert p.accepted((358,250))
+    reader=SimpleNamespace(region=lambda *args:rs[:2])
+    assert "atlas_close_ready" not in p.panel(reader,f,None,None,"").signals
+    clock[0]+=3.
+    panel=p.panel(reader,f,None,None,"")
+    assert "atlas_close_ready" in panel.signals and panel.targets == ()
+    assert p.pending and not p.accepted((358,250)) and not p.cancel_unsent()

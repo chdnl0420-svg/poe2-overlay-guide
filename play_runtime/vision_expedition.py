@@ -161,6 +161,11 @@ class Expedition:
         self.private_hub = data.get("private_hub", "")
         self.closest = data.get("closest", {})
         self.unfinished = data.get("unfinished", self.zone if self.zone in self.seen - self.cleared else "")
+        tier = data.get("desired_tier",1)
+        self.desired_tier = tier if type(tier) is int and 1 <= tier <= 16 else 1
+        self.slot_tier = data.get("slot_tier")
+        self.active_tier = data.get("active_tier")
+        self.run_deaths = data.get("run_deaths",0)
         self.streak = 0
 
     def save(self):
@@ -169,7 +174,9 @@ class Expedition:
         data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
                     returned=sorted(self.returned), stages=sorted(self.stages), supplied=self.supplied,
                     portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear,
-                    private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished)
+                    private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished,
+                    desired_tier=self.desired_tier,slot_tier=self.slot_tier,
+                    active_tier=self.active_tier,run_deaths=self.run_deaths)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 
@@ -199,6 +206,11 @@ class Expedition:
             self.streak = self.streak + 1 if "complete" in signals else 0
         if atlas:
             if changed and zone not in self.seen:
+                valid_entry = (self.zone==self.private_hub and "activated" in self.stages
+                               and "portal_entry" in signals and self.slot_tier==self.desired_tier)
+                self.active_tier = self.desired_tier if valid_entry else None
+                self.run_deaths = 0
+                self.slot_tier = None
                 if self.kind == "hideout" and not deaths and not self.unfinished:
                     reward["entered"] = 2.
                     if (self.last_clear in self.returned and "activated" in self.stages
@@ -208,6 +220,7 @@ class Expedition:
                         reward["cycle"] = 3.
                 self.seen.add(zone)
                 self.stages.clear()
+            self.run_deaths += deaths
             if zone not in self.cleared:
                 self.unfinished = zone
             if self.streak >= 2 and zone not in self.cleared:
@@ -218,6 +231,23 @@ class Expedition:
                 self.last_clear = zone
                 reward["clear"] = 5.
         elif kind == "hideout" and "unverified_hub" not in signals:
+            if zone == self.private_hub and changed and self.active_tier == self.desired_tier:
+                if self.zone == self.unfinished and (deaths or self.run_deaths):
+                    self.desired_tier = max(1,self.desired_tier-1)
+                    self.active_tier = None
+                    self.supplied = False
+            if zone == self.private_hub and "inserted" in signals and (
+                    f"slot_tier_{self.desired_tier}" in signals or
+                    (self.desired_tier == 1 and "slot_tier_one" in signals)):
+                stage_changed = self.slot_tier != self.desired_tier
+                self.slot_tier = self.desired_tier
+            if (zone == self.private_hub and not self.supplied and not self.slot_tier
+                    and self.stages.isdisjoint(("inserted","activated"))):
+                for tier in range(self.desired_tier-1,0,-1):
+                    if f"supply_lower_tier_{tier}" in signals:
+                        self.desired_tier = tier
+                        stage_changed = True
+                        break
             if zone==self.private_hub and not self.supplied and "supplied" in signals:
                 reward["supplied"]=1.
                 self.supplied=True
@@ -225,6 +255,10 @@ class Expedition:
                 if (self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear
                         and "voluntary_return" in signals):
                     self.returned.add(self.last_clear)
+                    if zone == self.private_hub and self.active_tier == self.desired_tier:
+                        if self.run_deaths == 0:
+                            self.desired_tier = min(16,self.desired_tier+1)
+                        self.active_tier = None
                     reward["return"] = 2.
                 elif self.zone and not self.seen and "hideout" not in self.stages:
                     reward["hideout"] = 1.5

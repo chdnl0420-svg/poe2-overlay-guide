@@ -1,0 +1,231 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from play_runtime import vision_score_scene as mod
+from tests.test_vision_score_stash import stash_frame
+
+
+def test_higher_waystone_needs_matching_actual_level_at_both_scales(monkeypatch):
+    f = stash_frame()
+    f[66, 12:265] = 108
+    f[72:82, 98:155:2] = 157
+    r = mod.Reader()
+    r.desired_tier = 2
+    r.bind(f, np.zeros((1351, 2560, 3), np.uint8))
+    at = {scale: ["경로석 (2등급)", "몬스터 레벨: 66"] for scale in (4.0, 2.0)}
+    monkeypatch.setattr(r, "region", lambda _, box, scale: [dict(text=s) for s in at[scale]])
+    assert r.item_tier(f, (31, 247)) == 2
+    for bad in (
+        ["경로석 (2등급)"],
+        ["경로석 (2등급)", "아이템 레벨: 66"],
+        ["경로석 (3등급)", "몬스터 레벨: 67"],
+        ["경로석 (2등급)", "몬스터 레벨: 65"],
+    ):
+        at[2.0] = bad
+        assert r.item_tier(f, (31, 247)) == 0
+    at[2.0] = ["경로석 (2등급)", "몬스터 레벨: 66"]
+    at[4.0] = ["경로석 (2등급)", "몬스터 레벨: 66", "경로석 (3등급)"]
+    assert r.item_tier(f, (31, 247)) == 0
+
+
+def atlas_reader(monkeypatch, desired=2):
+    frame = stash_frame()
+    reader = mod.Reader()
+    reader.desired_tier = desired
+    reader.bind(frame, frame)
+    obs = SimpleNamespace(
+        atlas_node_selected=True,
+        atlas_nodes=(),
+        waystone_slot_point=(0.43, 0.55),
+        waystone_inserted=False,
+        inventory_open=True,
+        unidentified_slots=(),
+    )
+    monkeypatch.setattr(reader, "region", lambda *args: [])
+    monkeypatch.setattr(mod, "activation_point", lambda *args: (420, 390))
+    monkeypatch.setattr(mod, "stamped_cells", lambda *args: ((680, 390),))
+    return reader, frame, obs
+
+
+@pytest.mark.parametrize("goal", [1, 2, 8, 16])
+def test_target_tier_controls_bag_and_slot(monkeypatch, goal):
+    r, f, obs = atlas_reader(monkeypatch, goal)
+    monkeypatch.setattr(r, "item_tier", lambda *args: goal)
+    assert mod.Target("stone", (680, 390)) in r.atlas(f, obs, (680, 390)).targets
+    assert "slot_empty" in r.atlas(f, obs, (680, 390)).signals
+    obs.waystone_inserted = True
+    slot = (round(0.43 * 960), round(0.55 * 576))
+    matched = r.atlas(f, obs, slot)
+    assert "slot_empty" not in matched.signals
+    assert f"slot_tier_{goal}" in matched.signals
+    assert ("slot_tier_one" in matched.signals) == (goal == 1)
+    monkeypatch.setattr(r, "item_tier", lambda *args: goal % 16 + 1)
+    mismatch = r.atlas(f, obs, slot)
+    assert "tier_incompatible" in mismatch.signals
+    assert not any(t.name == "activate" for t in mismatch.targets)
+
+
+def test_only_exact_goal_stock_is_transferable_and_minimum_not_exact_requirement(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch, 3)
+    monkeypatch.setattr(r, "region", lambda *args: [dict(text="입장 조건 경로석 (2등급) 이상")])
+    monkeypatch.setattr(r, "item_tier", lambda *args: 3)
+    assert mod.Target("stone", (680, 390)) in r.atlas(f, obs, (680, 390)).targets
+    monkeypatch.setattr(r, "region", lambda *args: [dict(text="입장 조건 경로석 (4등급) 이상")])
+    assert "tier_incompatible" in r.atlas(f, obs, (680, 390)).signals
+    monkeypatch.setattr(
+        r, "region", lambda f, box, scale: [{"text": "보관함" if box[0] < 200 else "소지품창"}]
+    )
+    monkeypatch.setattr(mod, "stamped_cells", lambda raw: ())
+    monkeypatch.setattr(mod, "stock_cells", lambda raw: ((32, 260),))
+    assert mod.Target("stone", (32, 260)) in r.stash(f, (32, 260)).targets
+    monkeypatch.setattr(r, "item_tier", lambda *args: 4)
+    assert not any(t.name == "stone" for t in r.stash(f, (32, 260)).targets)
+
+
+def test_bag_mismatch_requires_inspection_of_every_current_candidate(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch)
+    cells = ((678, 390), (701, 390))
+    monkeypatch.setattr(mod, "stamped_cells", lambda raw: cells)
+    monkeypatch.setattr(r, "item_tier", lambda *args: 3)
+    assert "bag_tier_mismatch" not in r.atlas(f, obs, cells[0]).signals
+    assert "bag_tier_mismatch" in r.atlas(f, obs, cells[1]).signals
+    monkeypatch.setattr(r, "item_tier", lambda *args: 0)
+    assert "bag_tier_mismatch" not in r.atlas(f, obs, cells[0]).signals
+    monkeypatch.setattr(r, "item_tier", lambda *args: 2)
+    assert "bag_tier_mismatch" not in r.atlas(f, obs, cells[0]).signals
+
+
+def test_wrong_bag_stone_does_not_block_verified_target_in_stash(monkeypatch):
+    r, frame, obs = atlas_reader(monkeypatch)
+    monkeypatch.setattr(
+        r, "region", lambda f, box, scale: [{"text": "보관함" if box[0] < 200 else "소지품창"}]
+    )
+    monkeypatch.setattr(mod, "stock_cells", lambda raw: ((32, 260),))
+    monkeypatch.setattr(r, "item_tier", lambda f, point: 1 if point == (680, 390) else 2)
+    assert not any(t.name == "stone" for t in r.stash(frame, (32, 260)).targets)
+    glimpse = r.stash(frame, (680, 390))
+    assert "bag_marked" not in glimpse.signals
+    assert mod.Target("stone", (32, 260)) in r.stash(frame, (32, 260)).targets
+    frame[389, 680] = (111, 133, 155)
+    assert not any(t.name == "stone" for t in r.stash(frame, (32, 260)).targets)
+
+
+def test_new_unexamined_candidate_prevents_bag_mismatch(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch)
+    monkeypatch.setattr(r, "item_tier", lambda *args: 3)
+    obs.unidentified_slots = ((0.81, 0.65),)
+    state = r.atlas(f, obs, (680, 390))
+    assert "bag_tier_mismatch" not in state.signals
+    assert mod.Target("unread", (round(0.81 * 960), round(0.65 * 576))) in state.targets
+
+
+def test_preapproved_other_slot_tier_cannot_activate_after_target_changes(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch, 2)
+    slot = mod.Target("unread", (398, 278))
+    current = mod.Scene("atlas", (slot,), signals=("atlas", "selected", "occupied"))
+    monkeypatch.setattr(r, "read", lambda *args, **kwargs: current)
+    for tag in ("slot_tier_1", "slot_tier_one", "slot_tier_3"):
+        approved = mod.Scene("atlas", (slot,), signals=current.signals + ("inserted", tag))
+        assert r.recheck_activation(f, "", approved) is None
+    ok = mod.Scene("atlas", (slot,), signals=current.signals + ("inserted", "slot_tier_2"))
+    assert r.recheck_activation(f, "", ok) == current
+
+
+@pytest.mark.parametrize("reply,undo",[
+    ({"ok":True},False), ({"ok":True,"skipped":"cooldown"},True),
+    ({"ok":False,"vetoed":"user_input"},True), ({"ok":True,"vetoed":True,"clicks":1},False),
+    ({"ok":False,"interrupted":True},False), (None,False), ("timeout",False), ("cursor",True),
+])
+def test_reserved_spend_is_only_cancelled_on_proven_non_delivery(monkeypatch,reply,undo):
+    import threading
+    from unittest.mock import Mock
+    from play_runtime import vision_session as session
+    owner=Mock()
+    monkeypatch.setattr(session,"_hands_off",lambda **kw:None)
+    monkeypatch.setattr(session,"_cursor_position",lambda:(510,200) if reply=="cursor" else (480,200))
+    def worker(command,params):
+        if reply=="timeout":
+            raise TimeoutError
+        return reply
+    try:
+        session._dispatch(worker,threading.Event(),"click",dict(x=480,y=200,button="left",holdMs=40,aimed=True),
+                          reservation=owner)
+    except (session._Stop,TimeoutError):
+        pass
+    assert owner.cancel_unsent.call_count==int(undo)
+
+
+def test_atlas_worker_checks_the_active_binding_and_rejects_shared_keys(tmp_path):
+    import re
+    import subprocess
+    from pathlib import Path
+    from play_runtime.vision_atlas_progress import atlas_binding
+    source=Path(mod.__file__).with_name("game_worker.ps1").read_text(encoding="utf-8-sig")
+    function=re.search(r"(?s)function Test-SkillBinding\b.*?\r?\n\}",source)[0]
+    function=re.sub(r"(?m)^  \$file = .+$","  $file = $configPath",function)
+    prefix="[GENERAL]\nlast_selected_KBM_input_mode=wasd\n[ACTION_KEYS]\nuse_bound_skill1=85 2\n[WASD_ACTION_KEYS]\n"
+    binding="open_atlas_passives_screen=85 2\n"
+    configs=[prefix+binding,prefix+binding+"use_bound_skill1=85 2\n",prefix+"open_portal=85 2\n",
+             prefix.replace("wasd","mouse")+binding,prefix+binding+"inventory=85 2\n"]
+    expected=[True,False,False,False,False]
+    script=function+"\n"
+    for i,config in enumerate(configs):
+        (tmp_path/f"{i}.ini").write_text(config,encoding="ascii")
+        script+=f"$configPath = '{i}.ini'\nTest-SkillBinding 'Ctrl+U'\n"
+    assert [atlas_binding(c) for c in configs]==expected
+    result=subprocess.run(["powershell","-NoProfile","-NonInteractive","-Command",script],
+                          cwd=tmp_path,capture_output=True,text=True,timeout=15,check=True,
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+    assert result.stdout.splitlines()==list(map(str,expected))
+
+
+def test_purchase_settles_only_after_two_matching_reads_and_closes_verified_vendor(tmp_path,monkeypatch):
+    from play_runtime import inventory,vision_waystone_supply as supplymod
+    from tests.test_vision_waystone_supply import ZONE,POINT,prepare,quote
+    f=np.zeros((576,960,3),np.uint8)
+    reader=SimpleNamespace(frame=f,original=f,region=lambda *a:[dict(text="아이템 구매")])
+    supply=supplymod.WaystoneSupply(tmp_path)
+    prepare(supply)
+    assert not quote(supply,5.) and quote(supply,6.)
+    assert supply.begin_purchase(ZONE,6.1,POINT)
+    supply.shop_at=6.
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(supplymod,"_bag_stock",lambda *a:(1,41,()))
+    monkeypatch.setattr(supplymod,"_bag_gold",lambda *a:10000)
+    def inspect(t,scene=None):
+        return supplymod.observe_supply_scene(supply,reader,f,scene,POINT,"메뉴 또는 패널",True,ZONE,t)
+    assert not inspect(6.2).targets and supply.pending
+    for t in (6.4,6.5,6.7):
+        seen=inspect(t)
+        assert "supplied" in seen.signals and not supply.pending
+        assert seen.targets==(mod.Target("close",(327,51)),)
+        assert {c.label for c in mod.options(seen,()) if c.kind!="wait"}=={"close"}
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:False)
+    assert inspect(6.8) is None
+
+
+def test_doryani_nameplate_needs_two_agreeing_local_reads_and_one_target():
+    from play_runtime.vision_waystone_supply import doryani_target
+    f=np.full((576,960,3),43,np.uint8)
+    f[210:218,438:466:2]=153
+    f[274:278,452:468]=150
+    def read(frame,box,scale):
+        if box[2]-box[0]>50:
+            return [dict(text="도리아니 /|十",x=338,y=169,w=43,h=9)]
+        return [dict(text=values[scale],x=9,y=3,w=28,h=8)]
+    values={3.:"도리아니",4.:"도리아니"}
+    reader=SimpleNamespace(region=read)
+    assert doryani_target(f,reader)==(451,214)
+    raw=np.repeat(np.repeat(f,2,axis=0),2,axis=1)
+    downsampled=np.full_like(f,43)
+    assert doryani_target(downsampled,SimpleNamespace(frame=downsampled,original=raw,region=read))==(451,214)
+    values[3.]="오즈월드"
+    assert doryani_target(f,reader) is None
+    values[3.]="도리아니"
+    cache=SimpleNamespace(vendor_plate=None)
+    assert doryani_target(f,reader,cache,5.)==(451,214)
+    f[133:141,215:243:2]=153
+    assert doryani_target(f,reader) is None
+    assert doryani_target(f,reader,cache,5.5) is None

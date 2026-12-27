@@ -260,7 +260,7 @@ def _point(prediction, shot, frame):
     return point
 
 
-def _plan_or_reason(keys, bindings, point):
+def _plan_or_reason(keys, bindings, point, *, sampled_m4_buff=False):
     if not isinstance(keys, list) or any(type(k) is not str for k in keys):
         return None, "invalid_keys"
     if not keys:
@@ -292,6 +292,8 @@ def _plan_or_reason(keys, bindings, point):
             calls.append(("click", dict(point, button="left", holdMs=40, aimed=True), "click", .6))
         elif name == "mouse_right" and vk == 2:
             calls.append(("click", dict(point, button="right", holdMs=40, aimed=True), "click", .18))
+        elif name == "skill_2" and vk == 5 and sampled_m4_buff and keys == ["skill_2"]:
+            calls.append(("click", dict(point, button="x1", holdMs=45, aimed=True), name, .25))
         elif name == "dodge" and (vk == 32 or letter):
             key = "Space" if vk == 32 else chr(vk)
             calls.append(("press_key", dict(keys=key, dodge=True, holdMs=45), name, .45))
@@ -488,6 +490,9 @@ class VisionActions:
         self._last_hold_at = None
         self._last_aim_point = None
         self._channel_started_at = None
+        self._channel_sample = None
+        self._channel_sample_end = 0.
+        self.hold_deadline = None
         self._channel_locked = None
         self.last_hold_was_keep = False
 
@@ -518,6 +523,7 @@ class VisionActions:
         return self._seq
 
     def _clear_hold_state(self):
+        self.hold_deadline = None
         self._held_direction = ""
         self._held_attack = ""
         self._held_attack_label = ""
@@ -527,19 +533,21 @@ class VisionActions:
         self._last_aim_point = None
         self._channel_started_at = None
 
-    def _release_hold(self, worker, *, force=False):
+    def _release_hold(self, worker, *, force=False, retain_on_error=False):
         if not self.holding and not force:
             return True
         seq = self._next_seq()
         params = {"owner": self._owner, "seq": seq}
-        self._clear_hold_state()
-        if not callable(worker):
-            return False
+        if not retain_on_error:
+            self._clear_hold_state()
         try:
-            res = worker("vision_release", params)
+            res = worker("vision_release", params) if callable(worker) else None
         except Exception:
-            return False
-        return isinstance(res, dict) and res.get("ok") is True
+            res = None
+        released = isinstance(res, dict) and res.get("ok") is True
+        if released and retain_on_error:
+            self._clear_hold_state()
+        return released
 
     def is_click_on_cooldown(self, now=None):
         t = monotonic() if now is None else now
@@ -623,7 +631,9 @@ class VisionActions:
                 return False
 
             keys = prediction["keys"]
-            plan, plan_reason = _plan_or_reason(keys, bindings, point)
+            plan, plan_reason = _plan_or_reason(
+                keys, bindings, point, sampled_m4_buff=sampled is not None and roles.get("skill_2") == "buff"
+            )
             if not plan:
                 self._release_hold(raw_release)
                 self.last_drop_reason = plan_reason or "invalid_plan"
@@ -649,6 +659,12 @@ class VisionActions:
             right_is_sustained = right_is_primary or right_is_channel
 
             now = monotonic()
+            sampled_channel = sampled is not None and skill_is_channel
+            if sampled_channel and (type(sampled.duration) not in (int, float)
+                                    or not math.isfinite(sampled.duration) or sampled.duration <= 0):
+                self._release_hold(raw_release)
+                self.last_drop_reason = "invalid_sample"
+                return False
             if self._held_attack_role == "channel":
                 still_channeling = (
                     (self._held_attack_label == skill_name and skill_is_channel)
@@ -664,12 +680,16 @@ class VisionActions:
                     self._channel_locked = capped_label
                     self.last_drop_reason = "channel_cap"
                     return False
+            if sampled_channel and sampled is self._channel_sample and now >= self._channel_sample_end:
+                self._release_hold(raw_release)
+                self.last_drop_reason = "channel_elapsed"
+                return False
 
             plan_by_key = {}
             for item in plan:
-                if item[0] == "click":
+                if item[0] == "click" and item[2] == "click":
                     plan_by_key["mouse_" + item[1]["button"]] = item
-                elif item[0] == "press_key":
+                elif item[0] in ("click", "press_key"):
                     plan_by_key[item[2]] = item
 
             desired_attack = ""
@@ -774,6 +794,22 @@ class VisionActions:
                     self.last_drop_reason = "invalid_plan"
                 return False
 
+            released_channel_start = None
+            if sampled is not None and self._held_attack:
+                old_point = self._last_aim_point
+                _, _, width, height = shot["client"]
+                same_aim = old_point is not None and math.hypot(
+                    (point["x"] - old_point["x"]) * 960 / width,
+                    (point["y"] - old_point["y"]) * 576 / height,
+                ) < 12
+                same_attack = (desired_attack == self._held_attack
+                               and desired_attack_role == self._held_attack_role)
+                new_channel_choice = sampled_channel and self._channel_sample is not sampled
+                if oneshots or (desired_attack and (not same_aim or not same_attack or new_channel_choice)):
+                    released_channel_start = self._channel_started_at if same_attack else None
+                    if not self._release_hold(raw_release, retain_on_error=True):
+                        self.last_drop_reason = "worker_error"
+                        return False
             if not wants_hold:
                 self._release_hold(raw_release)
 
@@ -797,12 +833,16 @@ class VisionActions:
             if needs_aim:
                 commands.append(("mouse_curve", dict(point, duration=55), None, 0))
             commands.extend(oneshots)
-            if wants_hold and (oneshots or not state_unchanged or keep_due):
+            if wants_hold and (oneshots or not state_unchanged or keep_due or (sampled is not None and needs_aim)):
                 commands.append(("vision_hold", None, None, 0))
             if not commands:
                 if allow() is not True:
                     self._release_hold(raw_release)
                     self.last_drop_reason = "allow_veto"
+                    return False
+                if sampled_channel and sampled is self._channel_sample and monotonic() >= self._channel_sample_end:
+                    self._release_hold(raw_release)
+                    self.last_drop_reason = "channel_elapsed"
                     return False
                 self.last_hold_was_keep = True
                 return True
@@ -846,11 +886,25 @@ class VisionActions:
                         return False
                     self._last_aim_point = dict(point)
                 elif action == "vision_hold":
+                    lease = _HOLD_LEASE_MS
+                    self.hold_deadline = None
+                    if sampled_channel and desired_attack.startswith("channel:"):
+                        channel_start = (self._channel_started_at if self._held_attack == desired_attack
+                                         else released_channel_start)
+                        cap = (attempt_at if channel_start is None else channel_start) + _CHANNEL_MAX_HOLD_SECONDS
+                        end = self._channel_sample_end if sampled is self._channel_sample else attempt_at + sampled.duration
+                        end = min(cap, end)
+                        self.hold_deadline = min(end, attempt_at + lease / 1000.)
+                        lease = min(lease, int((end - attempt_at) * 1000))
+                        if lease < 1:
+                            self._release_hold(raw_release)
+                            self.last_drop_reason = "channel_elapsed"
+                            return False
                     seq = self._next_seq()
                     hold_params = {
                         "direction": desired_dir,
                         "attack": desired_attack,
-                        "leaseMs": _HOLD_LEASE_MS,
+                        "leaseMs": lease,
                         "seq": seq,
                         "owner": self._owner,
                     }
@@ -863,6 +917,8 @@ class VisionActions:
                         self._release_hold(raw_release, force=True)
                         self.last_drop_reason = "worker_error"
                         return False
+                    if sampled_channel and desired_attack.startswith("channel:"):
+                        self._channel_sample, self._channel_sample_end = sampled, end
                     was_same_channel = (
                         self._held_attack_role == "channel"
                         and desired_attack_role == "channel"
@@ -877,7 +933,8 @@ class VisionActions:
                     self._last_hold_at = attempt_at
                     if desired_attack_role == "channel":
                         if not was_same_channel:
-                            self._channel_started_at = attempt_at
+                            self._channel_started_at = (attempt_at if released_channel_start is None
+                                                        else released_channel_start)
                     else:
                         self._channel_started_at = None
                 else:

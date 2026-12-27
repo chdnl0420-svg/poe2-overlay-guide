@@ -117,6 +117,20 @@ def catalog():
         return names, meta, data["bits"], data["mean"]
 
 
+_WEAPON_Q = np.frombuffer(bytes.fromhex(
+    "34e3e56421bebc4707c654010c2207eb11ba9110c13489e63b37e6f244be729c"
+    "1d2b2ca0fd25566fff441a9102638477d017edc429d5a880083ce278e0847588"
+    "d4e122ceece5d9894c2c379c74bb32d52fc49a1e4a275046b2568c5cb8192c1e"
+), dtype=np.uint8)
+
+
+def weapon_q(frame):
+    if getattr(frame,"shape",None) != (576,960,3):
+        return False
+    icon = frame[546:566,733:753]
+    return bool(icon.mean()>45 and cv2.norm(fingerprints([icon])[0],_WEAPON_Q,cv2.NORM_HAMMING) <= 65)
+
+
 def identify(frame, slot):
     h, w = frame.shape[:2]
     position = slot-1 if slot < 9 else slot-6

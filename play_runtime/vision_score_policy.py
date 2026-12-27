@@ -261,6 +261,7 @@ class ScorePolicy:
         self.chosen_probability = 0.
         self.distance_enabled = True
         self.action_mask = None
+        self.skill_prior = None
         self.targets = targets
         self.distance = DistanceValue(movement,duration,roll) if movement is not None else None
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
@@ -324,6 +325,9 @@ class ScorePolicy:
             mass=np.bincount(groups,weights=probabilities)
             probabilities=relative*(mass/np.bincount(groups,weights=relative))[groups]
             probabilities/=probabilities.sum(dtype=np.float64)
+        if self.skill_prior is not None:
+            probabilities = probabilities * self.skill_prior
+            probabilities /= probabilities.sum(dtype=np.float64)
         if self.action_mask is not None:
             mask = np.asarray(self.action_mask, dtype=bool)
             if mask.shape == (len(probabilities),) and mask.any():
@@ -459,7 +463,7 @@ class ScorePolicy:
         with np.load(self.path, allow_pickle=False) as data:
             width = data["arr_0"].shape[0]
             add_context = (previous_dim is not None and self.distance is not None and
-                           width == previous_dim + 3 and width < self.state_dim)
+                           width in (previous_dim + 3,previous_dim + 8) and width < self.state_dim)
             if (not add_context and width not in (self.state_dim,previous_dim)) or width > self.state_dim:
                 raise ValueError("incompatible policy")
             action_width = data["arr_1"].shape[1]

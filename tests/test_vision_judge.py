@@ -40,6 +40,140 @@ def run(root):
     return judge.judge_pending(root, threading.Event(), lambda _: None)
 
 
+def test_live_combat_judge_masks_frames_and_returns_one_bounded_reward(batch):
+    root, folder, request = batch
+    first, second = [cv2.imread(str(folder / f"frames/frame_{i:08d}.jpg")) for i in (0, 1)]
+    first[260:330, :300] = 248
+    entered, release = threading.Event(), threading.Event()
+    def respond(key, category, images, usage):
+        entered.set()
+        assert release.wait(3)
+        usage.update(input_tokens=500, output_tokens=20, cached_input_tokens=0)
+        return "success", 2, "walk"
+    request.side_effect = respond
+    live = judge.LiveCombatJudge(root)
+    try:
+        assert live.submit("one", "move up", first, second)
+        assert entered.wait(2)
+        assert live.collect() == []
+        assert not live.submit("two", "attack", first, second)
+        release.set()
+        assert wait_result(live) == [("one", pytest.approx(2/3))]
+        assert live.collect() == []
+        assert live.submit("one", "move up", first, second)
+        assert live.collect() == []
+        request.assert_called_once()
+        for jpg in request.call_args.args[2]:
+            image = cv2.imdecode(np.frombuffer(jpg, np.uint8), 1)
+            assert not image[:, :432].any() and not image[:, 720:].any() and image[300, 500].any()
+        state = json.loads((root / "vision_judge.json").read_text())
+        assert list(state["days"].values()) == [1]
+        assert list(state["live_token_usage"].values()) == [dict(input_tokens=500, output_tokens=20, cached_input_tokens=0)]
+    finally:
+        release.set()
+        live.close()
+
+
+def wait_result(live):
+    from time import monotonic, sleep
+    end = monotonic() + 3
+    while monotonic() < end:
+        rows = live.collect()
+        if rows:
+            return rows
+        sleep(.005)
+    pytest.fail("No judge result")
+
+
+def test_live_combat_judge_discards_late_response_and_blocks_overlapping_upload(batch):
+    root, folder, request = batch
+    first, second = [cv2.imread(str(folder / f"frames/frame_{i:08d}.jpg")) for i in (0, 1)]
+    entered, release = threading.Event(), threading.Event()
+    def respond(*_):
+        entered.set()
+        assert release.wait(2)
+        return "success", 3, "walk"
+    request.side_effect = respond
+    live = judge.LiveCombatJudge(root)
+    try:
+        assert live.submit("late", "move up", first, second) and entered.wait(1)
+        with patch.object(judge.time, "monotonic", return_value=live.deadline+.01):
+            assert live.collect() == [("late", None)]
+            assert live.collect() == []
+            assert not live.submit("other", "move up", first, second)
+            release.set()
+            assert live.future.result(2) is None
+            assert live.collect() == []
+        request.assert_called_once()
+    finally:
+        release.set()
+        live.close()
+
+
+def test_live_request_uses_structured_private_image_pair_and_extracts_usage():
+    from io import BytesIO
+    message = dict(type="message", status="completed", role="assistant",
+                   content=[dict(type="output_text", text=json.dumps(dict(outcome="unknown", strength=1, evasion="none")))])
+    reply = dict(status="completed", output=[dict(type="reasoning"), message],
+                 usage=dict(input_tokens=832, output_tokens=26, input_tokens_details=dict(cached_tokens=30)))
+    usage = {}
+    with patch.object(judge.urllib.request, "build_opener") as mocked:
+        mocked.return_value.open.return_value = BytesIO(json.dumps(reply).encode())
+        assert judge._request("mock", "attack", [b"before", b"after"], usage) == ("unknown", 1, "none")
+        body = json.loads(mocked.return_value.open.call_args.args[0].data)
+    assert body["model"] == "gpt-5.3-codex" and body["store"] is False
+    assert body["max_output_tokens"] == 1024
+    assert body["text"]["format"]["strict"]
+    assert [part["type"] for part in body["input"][0]["content"]] == ["input_text", "input_image", "input_image"]
+    assert usage == dict(input_tokens=832, output_tokens=26, cached_input_tokens=30)
+
+
+def test_live_combat_budget_stops_at_ten_thousand_including_other_judgments(batch):
+    root,folder,request = batch
+    ledger=root / "vision_judge.json"
+    day=judge.datetime.date.today().isoformat()
+    ledger.write_text(json.dumps(dict(days={day:9999},live_days={day:9899},seen={},done={})))
+    first,second = [cv2.imread(str(folder / f"frames/frame_{i:08d}.jpg")) for i in (0,1)]
+    request.return_value=("unknown",1,"none")
+    live=judge.LiveCombatJudge(root)
+    try:
+        assert live.submit("one","attack",first,second)
+        assert wait_result(live)==[("one",None)]
+        assert json.loads(ledger.read_text())["days"][day]==10000
+        assert live.submit("two","attack",second,first)
+        assert wait_result(live)==[("two",None)]
+        request.assert_called_once()
+    finally:
+        live.close()
+
+
+@pytest.mark.parametrize("reason", ["daily", "consent", "timeout", "unknown", "identical", "missing"])
+def test_live_combat_judge_falls_back_without_unnecessary_upload(batch, reason):
+    root, folder, request = batch
+    first, second = [cv2.imread(str(folder / f"frames/frame_{i:08d}.jpg")) for i in (0, 1)]
+    if reason == "daily":
+        (root / "vision_judge.json").write_text(json.dumps(dict(
+            days={judge.datetime.date.today().isoformat():10000}, seen={}, done={})))
+    elif reason == "consent":
+        (root / "vision_judge.enabled").unlink()
+    elif reason == "timeout":
+        request.side_effect = TimeoutError
+    elif reason == "unknown":
+        request.return_value = ("unknown", 1, "none")
+    elif reason == "identical":
+        second = first.copy()
+    else:
+        second = None
+    live = judge.LiveCombatJudge(root)
+    try:
+        if live.submit("sample", "attack", first, second):
+            assert wait_result(live) == [("sample", None)]
+        assert request.call_count == int(reason in ("timeout", "unknown"))
+        assert live.collect() == []
+    finally:
+        live.close()
+
+
 def test_evasion_votes(batch):
     root, folder, request = batch
     path = folder / "manifest.jsonl"

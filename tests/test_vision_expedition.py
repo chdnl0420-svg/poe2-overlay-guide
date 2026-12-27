@@ -274,3 +274,28 @@ def test_map_signal_recognizes_objective_not_remaining_text_or_gold():
     frame = np.zeros((576, 960, 3), np.uint8)
     frame[490:570, 680:800] = [0, 180, 196]
     assert portal_button(frame) is None
+def test_verified_tier_progress_survives_restarts_and_never_advances_on_death(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    b=Expedition(tmp_path)
+    b.zone=b.private_hub="HideoutShrine:1"
+    b.kind="hideout"
+    assert b.desired_tier==1
+    def enter(book,zone,tier):
+        book.observe(book.private_hub,"hideout",False,0,{"atlas","selected","inserted","activated",f"slot_tier_{tier}"})
+        book.observe(zone,"combat",True,0,{"portal_entry"})
+    enter(b,"MapCliffside:1",1)
+    b.observe(b.zone,"combat",True,0,{"complete"})
+    assert b.desired_tier==1
+    b.observe(b.zone,"combat",True,0,{"complete"})
+    b.observe(b.private_hub,"hideout",False,0,{"voluntary_return"})
+    b=Expedition(tmp_path)
+    assert b.desired_tier==2
+    enter(b,"MapCliffside:2",2)
+    assert b.cycles==1
+    b.observe(b.zone,"combat",True,1,set())
+    assert b.desired_tier==2
+    b=Expedition(tmp_path)
+    b.observe(b.private_hub,"hideout",False,0,set())
+    assert b.desired_tier==1 and b.cycles==1
+    b.observe(b.private_hub,"hideout",False,0,{"supply_lower_tier_3"})
+    assert b.desired_tier==1
