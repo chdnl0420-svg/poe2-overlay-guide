@@ -107,7 +107,7 @@ class DistanceValue:
 
 
 class InterfaceValue:
-    screens = ("stash","atlas","waypoint")
+    screens = ("stash","atlas","waypoint","vendor")
 
     def __init__(self,path):
         self.pending = {}
@@ -119,7 +119,7 @@ class InterfaceValue:
                 continue
             with file.open("rb") as rows:
                 for line in rows:
-                    if not (b'"stash"' in line or b'"atlas"' in line or b'"waypoint"' in line):
+                    if not (b'"stash"' in line or b'"atlas"' in line or b'"waypoint"' in line or b'"vendor"' in line):
                         continue
                     try:
                         self.observe(json.loads(line))

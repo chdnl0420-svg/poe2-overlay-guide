@@ -963,6 +963,37 @@ def test_vendor_inventory_is_inspected_before_long_idle_but_payment_can_wait(tmp
     run.close()
 
 
+def test_vendor_offer_uses_outcomes_for_that_specific_screen_and_keeps_both_choices(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    frame=np.zeros((576,960,3),np.uint8)
+    scene=Scene("vendor",(Target("buy_t1",(188,161)),))
+    def estimate(root,label,amount):
+        log=root/"score_rl"/"decisions.jsonl"
+        log.parent.mkdir(parents=True)
+        rows=[]
+        for n in range(21):
+            prior=dict(screen="vendor",session="s",captured=float(n),source="score_policy",
+                       labels=[label],signals=[],action="wait",ack=True)
+            rows.extend([dict(prior,event="decision",scores={}),dict(prior,event="result",scores={"delay":amount})])
+        log.write_text("".join(json.dumps(r)+"\n" for r in rows))
+        run=ScoreRun(root,FakeEncoder(),"shop")
+        run.book.private_hub="HideoutA:1"
+        run.supply.quote=("HideoutA:1",(188,161),188178,5000,1,65)
+        monkeypatch.setattr(run.policy,"values",lambda s,a:np.array([1.,0.],np.float32))
+        def choose(n,p):
+            assert n==2 and np.all(p>0) and np.isclose(p.sum(),1.)
+            return 1
+        run.policy.rng=SimpleNamespace(choice=choose)
+        offer=run.offer(frame,scene=scene,captured=7.,zone="HideoutA:1",kind="hideout",atlas=False,deaths=0,bound=())
+        assert offer.action==options(scene,())[1]
+        run.close()
+        return offer.probability
+    unseen=estimate(tmp_path/"unrelated","unread",-1.)
+    neutral=estimate(tmp_path/"neutral","buy_t1",0.)
+    failed_wait=estimate(tmp_path/"failed","buy_t1",-.5)
+    assert unseen<.06 and .15<neutral<.5 and neutral<failed_wait<1.
+
+
 def test_shifted_personal_stash_allows_a_brief_stop_before_retry_not_endless_walking(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     run=ScoreRun(tmp_path,FakeEncoder(),"settle")
