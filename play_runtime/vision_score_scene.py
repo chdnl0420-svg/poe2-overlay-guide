@@ -898,11 +898,11 @@ class Reader:
                 break
             if (bag and not close and re.fullmatch(r"\W*소지품상\W*",bag[0]["text"])
                     and _detect_inventory_panel_header(frame,576,960,client_y=True)):
-                return Scene("stash",(Target("close",inventory_close),))
+                return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
         else:
             return None
         if not close:
-            return Scene("stash",(Target("close",inventory_close),))
+            return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
         titles = self.region(frame,(98,18,248,53),4.)
         if not titles or "".join(titles[0]["text"].split()) != "보관함":
             return None

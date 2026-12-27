@@ -6955,11 +6955,23 @@ def _play(
                             zone_key=_perf_z_name, zone_kind=pre_kind, deaths_delta=_perf_deaths_delta,
                             map_clear_verified=new_clear, clear_event_key=zone_id if new_clear else None,
                         )
-                        count = int(score_run.enemy > 0)
+                        bars_now = tuple(scene.bars) if scene and getattr(scene, "bars", None) else ()
+                        bar_count = len(bars_now)
+                        count = max(bar_count, int(score_run.enemy > 0))
+                        if bars_now:
+                            near_bar = min(bars_now, key=lambda b: abs(b[0] - 480) + abs(b[1] - 288))
+                            perf_target_xy = (round(near_bar[0] / 960.0, 4), round(near_bar[1] / 576.0, 4))
+                        elif decision is not None and decision.action.point is not None:
+                            perf_target_xy = (
+                                round(decision.action.point[0] / 960.0, 4),
+                                round(decision.action.point[1] / 576.0, 4),
+                            )
+                        else:
+                            perf_target_xy = None
                         perf_events.observe_combat_state(
                             zone_key=_perf_z_name, zone_kind=pre_kind, deaths_delta=_perf_deaths_delta,
-                            enemy_count=count, healthbar_count=count, target_xy=None,
-                            xp_fill=score_run.xp if score_run.killed else None,
+                            enemy_count=count, healthbar_count=bar_count, target_xy=perf_target_xy,
+                            xp_fill=score_run.xp,
                         )
                     selected = decision or score_run.pending
                     if selected is None:
@@ -7119,10 +7131,11 @@ def _play(
                         if decision is not None:
                             score_run.ack(decision, acked, time.monotonic(), reason=rejection, stages_ms=stages)
                             if acked and score_run.enemy and choice.point and score_run.shot is decision and perf_events is not None:
+                                ack_bars = len(scene.bars) if scene and getattr(scene, "bars", None) else 0
                                 perf_events.note_combat_action_acked(
                                     action="attack_burst", zone_key=_perf_z_name, zone_kind=pre_kind,
-                                    target_xy=tuple(prediction["cursor"]), had_target=True, had_healthbar=True,
-                                    enemy_count=1, hp_ratio=scene.life, xp_fill=score_run.xp,
+                                    target_xy=tuple(prediction["cursor"]), had_target=True, had_healthbar=bool(ack_bars > 0 or score_run.enemy > 0),
+                                    enemy_count=max(1, ack_bars), hp_ratio=scene.life, xp_fill=score_run.xp,
                                 )
                         if not acked:
                             release_held_inputs()

@@ -495,11 +495,171 @@ def apply_payload_zip(
     }
 
 
+_PYINSTALLER_ENV_KEYS = (
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "_MEIPASS",
+    "_MEIPASS2",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+)
+_MEI_DIR_RE = re.compile(r"^_MEI(\d+)$", re.I)
+
+
+def _is_mei_path(entry: str, temp_root: Path, active_meipass: Optional[Path]) -> bool:
+    raw = entry.strip().strip('"')
+    if not raw:
+        return False
+    norm = os.path.normcase(os.path.normpath(raw))
+    if active_meipass is not None:
+        act = os.path.normcase(os.path.normpath(str(active_meipass)))
+        if norm == act or norm.startswith(act + os.sep):
+            return True
+    temp_prefix = os.path.normcase(os.path.normpath(str(temp_root))) + os.sep
+    if norm.startswith(temp_prefix):
+        first_part = norm[len(temp_prefix):].split(os.sep, 1)[0]
+        if _MEI_DIR_RE.match(first_part):
+            return True
+    parts = [p for p in norm.split(os.sep) if p]
+    return any(_MEI_DIR_RE.match(p) for p in parts)
+
+
+def _clean_pyinstaller_env(
+    base_env: Optional[Dict[str, str]] = None,
+    *,
+    temp_dir: Optional[Path] = None,
+    active_meipass: Optional[Path] = None,
+) -> Dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    temp_root = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
+    meipass = active_meipass
+    if meipass is None:
+        raw_mp = getattr(sys, "_MEIPASS", None)
+        if raw_mp:
+            meipass = Path(str(raw_mp))
+    for key in _PYINSTALLER_ENV_KEYS:
+        env.pop(key, None)
+    for k in list(env.keys()):
+        if k.upper() == "PATH":
+            entries = [p for p in env[k].split(os.pathsep) if not _is_mei_path(p, temp_root, meipass)]
+            env[k] = os.pathsep.join(entries)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def _is_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x00100000 | 0x1000, False, int(pid))
+            if not handle:
+                return ctypes.GetLastError() == 5
+            try:
+                code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_stale_mei_dirs(
+    temp_dir: Optional[Path] = None,
+    *,
+    min_age_sec: float = 7200.0,
+    active_meipass: Optional[Path] = None,
+    now: Optional[float] = None,
+    pid_alive_fn: Optional[Callable[[int], bool]] = None,
+) -> int:
+    root = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
+    if not root.is_dir():
+        return 0
+    meipass = active_meipass
+    if meipass is None:
+        raw_mp = getattr(sys, "_MEIPASS", None)
+        if raw_mp:
+            meipass = Path(str(raw_mp))
+    active_norm = os.path.normcase(os.path.normpath(str(meipass))) if meipass is not None else ""
+    now_ts = time.time() if now is None else float(now)
+    is_alive = pid_alive_fn or _pid_is_alive
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for child in entries:
+        if not child.is_dir():
+            continue
+        m = _MEI_DIR_RE.match(child.name)
+        if not m:
+            continue
+        if active_norm and os.path.normcase(os.path.normpath(str(child))) == active_norm:
+            continue
+        try:
+            age = now_ts - child.stat().st_mtime
+        except OSError:
+            continue
+        if age < float(min_age_sec):
+            continue
+        digits = m.group(1)
+        candidate_pids = [int(digits)]
+        if len(digits) > 1:
+            candidate_pids.append(int(digits[:-1]))
+        if any(is_alive(p) for p in candidate_pids if p > 0):
+            continue
+        try:
+            shutil.rmtree(child, ignore_errors=False)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def launch_installed_overlay(install_dir: Path) -> bool:
     exe = (Path(install_dir) / OVERLAY_EXE_NAME).resolve()
     if not exe.exists():
         return False
+    clean_env = _clean_pyinstaller_env()
     if sys.platform == "win32":
+        if _is_admin():
+            try:
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+                )
+                subprocess.Popen(
+                    [str(exe)],
+                    cwd=str(exe.parent),
+                    env=clean_env,
+                    close_fds=True,
+                    creationflags=flags,
+                )
+                return True
+            except Exception:
+                pass
         import ctypes
 
         try:
@@ -521,7 +681,7 @@ def launch_installed_overlay(install_dir: Path) -> bool:
         except Exception:
             return False
 
-    subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True)
+    subprocess.Popen([str(exe)], cwd=str(exe.parent), env=clean_env, close_fds=True)
     return True
 
 
@@ -544,6 +704,11 @@ def launch_payload_updater_and_exit(
     if not mcp_exe.is_file():
         raise FileNotFoundError(f"MCP 실행 파일이 없습니다: {mcp_exe}")
 
+    try:
+        cleanup_stale_mei_dirs()
+    except Exception:
+        pass
+
     temp_updater = Path(tempfile.gettempdir()) / f"Poe2GuideUpdater_{os.getpid()}.exe"
     shutil.copy2(mcp_exe, temp_updater)
 
@@ -560,7 +725,11 @@ def launch_payload_updater_and_exit(
     if expected_sha256:
         cmd.extend(["--sha256", parse_sha256_text(expected_sha256)])
 
-    popen_kwargs: Dict[str, Any] = {"close_fds": True, "cwd": str(temp_updater.parent)}
+    popen_kwargs: Dict[str, Any] = {
+        "close_fds": True,
+        "cwd": str(temp_updater.parent),
+        "env": _clean_pyinstaller_env(),
+    }
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     subprocess.Popen(cmd, **popen_kwargs)

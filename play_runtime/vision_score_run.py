@@ -323,6 +323,9 @@ class ScoreRun:
         return 0.
 
     def verify_insertion(self, scene, zone, captured):
+        if (scene.screen == "hideout" and "activated" in self.book.stages
+                and any(t.name == "ring" for t in scene.targets)):
+            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("device", "stash", "waypoint")))
         if (scene.screen == "stash" and "inserted" in self.book.stages and "activated" not in self.book.stages):
             scene = replace(scene,targets=tuple(t for t in scene.targets if t.name == "close"))
         if scene.screen != "atlas":
@@ -344,7 +347,7 @@ class ScoreRun:
         elif ("slot_tier_one" in scene.signals and "occupied" in scene.signals
               and self.book.private_hub == zone and "inserted" in self.book.stages):
             self.insertion = (zone,captured,2)
-            return scene
+            return self._prune_atlas_close(scene)
         if self.insertion:
             source, at, seen = self.insertion
             if source != zone or (captured - at > 10. and seen < 2):
@@ -353,10 +356,18 @@ class ScoreRun:
                 if "selected" in scene.signals and "occupied" in scene.signals:
                     self.insertion = (source, at, min(2, seen+1))
                     if seen >= 1:
-                        return replace(scene, signals=scene.signals + ("inserted",))
+                        return self._prune_atlas_close(replace(scene, signals=scene.signals + ("inserted",)))
                 elif seen:
                     self.insertion = None
-        return replace(scene, targets=tuple(t for t in scene.targets if t.name != "activate"))
+        return self._prune_atlas_close(replace(scene, targets=tuple(t for t in scene.targets if t.name != "activate")))
+
+    @staticmethod
+    def _prune_atlas_close(scene):
+        if (scene.screen == "atlas"
+                and not {"bag_unmarked", "tier_incompatible", "travel_only"}.intersection(scene.signals)
+                and any(t.name in ("activate", "stone") for t in scene.targets)):
+            return replace(scene, targets=tuple(t for t in scene.targets if t.name != "close"))
+        return scene
 
     def restore_arrival(self, zone, started):
         if not zone.lower().startswith("hideout") or not started:
