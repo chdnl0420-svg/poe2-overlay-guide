@@ -5222,6 +5222,13 @@ def _score_skill(frame, action, slot, bindings):
     return name,role
 
 
+def _score_skill_frame(frame,raw):
+    if raw is None or raw.shape[:2]==(576,960):
+        return frame
+    import cv2
+    return cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
+
+
 def _score_controls(frame,bindings,slots):
     controls = {k:"" for k in bindings.values() if k not in slots}
     if bindings.get(1) == "mouse_left":
@@ -7223,10 +7230,11 @@ def _play(
                         private_hub=score_run.is_private_hub(scene, zone_tracker.instance_key),
                         need_supply=score_run.needs_supply,
                     )
+                    skill_frame = _score_skill_frame(frame,score_run.raw_frame) if scene.screen=="field" else frame
                     def available_controls():
                         bound = set(bindings.values())
                         if scene.screen == "field":
-                            bound = _score_controls(frame,bindings,slots)
+                            bound = _score_controls(skill_frame,bindings,slots)
                             if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
                                 bound["flask"] = ""
                         return bound
@@ -7259,7 +7267,7 @@ def _play(
                         return
                     choice = selected.action
                     sustained = bool(choice.keys and (any(k in _MOVE_KEYS for k in choice.keys) or
-                                     any(k in slots and _resolve_role_by_key(frame, [k], slots).get(k)
+                                     any(k in slots and _resolve_role_by_key(skill_frame, [k], slots).get(k)
                                          in ("primary", "channel") for k in choice.keys)))
                     if decision is None and not (sustained and _actions_holding(actions)):
                         return
@@ -7335,7 +7343,8 @@ def _play(
                         verify_worker_and_read_seq(require_unchanged=True)
                         m4 = command == "click" and params.get("button") == "x1"
                         if selected.skill_name and command != "mouse_curve":
-                            roles_now = _verify_attacks(last_frame, prediction["keys"], slots,
+                            current_skills = _score_skill_frame(last_frame,score_run.raw_frame)
+                            roles_now = _verify_attacks(current_skills, prediction["keys"], slots,
                                                         expected=selected.skill_name, bindings=bindings)
                             if command == "vision_hold":
                                 _verify_sustained_hold_role(params, prediction["keys"], bindings,slots,roles_now)
@@ -7428,7 +7437,7 @@ def _play(
                                     prediction,
                                     source="score_policy",
                                 )
-                            roles = _verify_attacks(frame, prediction["keys"], slots,
+                            roles = _verify_attacks(skill_frame, prediction["keys"], slots,
                                                     expected=selected.skill_name,bindings=bindings)
                             success = actions.step_sustained(
                                 prediction, shot=shot, frame=frame, bindings=bindings, sampled=choice,

@@ -40,6 +40,27 @@ use_bound_skill8=70
         session._play_bindings(config+"inventory=5\n")
 
 
+def test_native_skill_read_is_shared_by_candidate_and_fresh_attack_validation(monkeypatch):
+    from play_runtime import skill_bar
+    import cv2
+    raw=np.random.default_rng(2026).integers(0,256,size=(1351,2560,3),dtype=np.uint8)
+    frame=cv2.resize(raw,(960,576))
+    expected=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)[509:533,779:803]
+    def identify(f,slot):
+        if slot==1 and np.array_equal(f[509:533,779:803],expected):
+            return "Freezing_Mark"
+    monkeypatch.setattr(skill_bar,"identify",identify)
+    bindings={1:"mouse_left"}
+    assert identify(frame,1) is None
+    skills=session._score_skill_frame(frame,raw)
+    assert session._score_controls(skills,bindings,{})["mouse_left"]=="Freezing_Mark"
+    assert session._verify_attacks(skills,["mouse_left"],{},expected="Freezing_Mark",bindings=bindings)
+    raw[1170:1270,2010:2200]=0
+    changed=session._score_skill_frame(frame,raw)
+    with pytest.raises(session._Stop):
+        session._verify_attacks(changed,["mouse_left"],{},expected="Freezing_Mark",bindings=bindings)
+
+
 def test_m4_cannot_be_used_by_generic_click_or_ctrl(monkeypatch):
     import threading
     monkeypatch.setattr(session,"_hands_off",lambda **kw:None)

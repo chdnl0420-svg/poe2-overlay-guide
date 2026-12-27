@@ -268,6 +268,46 @@ def landmark_offset(raw, label):
     return x-375,y-264
 
 
+def portal_group_offset(raw):
+    overlay = _overlay_crop(raw)
+    if overlay is None:
+        return None
+    crop, hsv = overlay
+    blue = cv2.inRange(hsv, (88,80,160), (114,255,255))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(blue)
+    centers = []
+    for x,y,w,h,area in stats[1:]:
+        if not (9 <= w <= 15 and 9 <= h <= 16 and 30 <= area <= 110):
+            continue
+        if x < 2 or y < 2 or x+w+2 > crop.shape[1] or y+h+2 > crop.shape[0]:
+            continue
+        b,g,r = crop[y-2:y+h+2,x-2:x+w+2].astype(np.int16).transpose(2,0,1)
+        if np.count_nonzero((b>=190) & (g>=173) & (r>=130) & (b>=r+14)) < 15:
+            continue
+        u,v = x+w//2,y+h//2
+        if cv2.countNonZero(cv2.inRange(crop[v-3:v+3,u-3:u+3], (0,0,0), (165,135,100))) < 5:
+            continue
+        centers.append((u,v))
+    if len(centers) < 4:
+        return None
+    points = np.asarray(centers, np.float32)
+    groups = {tuple(np.flatnonzero(np.linalg.norm(points-p,axis=1) <= 55)) for p in points}
+    found = None
+    for group in groups:
+        if not 4 <= len(group) <= 6:
+            continue
+        marks = points[list(group)]
+        center,radius = cv2.minEnclosingCircle(marks)
+        distances = np.linalg.norm(marks-center,axis=1)
+        if not (17 <= radius <= 29 and distances.min() >= radius-8
+                and cv2.contourArea(cv2.convexHull(marks)) >= 360):
+            continue
+        if found is not None:
+            return None
+        found = (round(center[0])-crop.shape[1]//2,round(center[1])-crop.shape[0]//2)
+    return found
+
+
 _TRAVEL = _glyph(18, "0 400 64f8 1480 94f8 95fc 1420 64d8 488 470 0 0")
 
 

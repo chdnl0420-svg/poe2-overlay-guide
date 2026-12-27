@@ -940,6 +940,37 @@ def test_existing_failed_map_does_not_outrank_a_new_verified_portal(tmp_path):
     run.close()
 
 
+def test_activated_private_hub_holds_position_to_recheck_portals(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"settle_portal")
+    zone=run.book.private_hub="HideoutA:1"
+    run.book.stages.update(("atlas","selected","inserted","activated"))
+    run.book.slot_tier=1
+    other=Scene("hideout",(Target("device",(430,188)),Target("stash",(283,229))),inventory_closed=True)
+    assert not run.verify_insertion(other,zone,1.).targets
+    assert run.verify_insertion(other,"HideoutElse:3",1.).targets==other.targets
+    keys=("move_left","move_up")
+    field=Scene("hideout",(Target("ring",(449,169)),Target("ring",(530,210))),inventory_closed=True)
+    choices=options(field,keys)
+    probs=run.policy.probabilities
+    selected=[]
+    def choose(*a):
+        p=probs(*a)
+        selected.append({c.kind for c,v in zip(choices,p) if v>0})
+        return int(np.argmax(p))
+    monkeypatch.setattr(run.policy,"choose",choose)
+    def pick(t):
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=field,captured=t,zone=zone,
+                         kind="hideout",atlas=False,deaths=0,bound=keys)
+    pick(2.)
+    assert selected[-1]=={"click","wait"}
+    run.book.slot_tier=None
+    assert run.verify_insertion(other,zone,2.9).targets==other.targets
+    pick(3.)
+    assert selected[-1]=={"click","play"}
+    run.close()
+
+
 def test_vendor_inventory_is_inspected_before_long_idle_but_payment_can_wait(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     run=ScoreRun(tmp_path,FakeEncoder(),"inspect")

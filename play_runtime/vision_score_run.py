@@ -474,6 +474,9 @@ class ScoreRun:
             self._empty_device = None
         if scene.screen == "hideout" and self.is_private_hub(scene, zone):
             drop_targets = {"waypoint"}
+            if (zone and zone==self.book.private_hub and "activated" in self.book.stages
+                    and self.book.slot_tier==self.book.desired_tier and not dead_ring):
+                drop_targets.update(("device","stash"))
             if self.book.supplied:
                 drop_targets.add("stash")
             elif (zone and self._empty_device and scene.inventory_closed
@@ -884,11 +887,20 @@ class ScoreRun:
         dead_ring = self._is_dead_ring(zone, captured)
         supply = (scene.screen=="hideout" and self.is_private_hub(scene, zone)
                   and {"supply_check_device","supply_seek_vendor"}.isdisjoint(scene.signals)
+                  and "activated" not in self.book.stages
                   and self.needs_supply
                   and "bag_unmarked" in scene.signals and ("ring" not in visible or dead_ring))
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
         key = zone+"/vendor" if "supply_seek_vendor" in scene.signals else zone+"/supply" if supply else zone
+        if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
+                and "activated" in self.book.stages and self.book.slot_tier==self.book.desired_tier
+                and frame is self.reader.frame and not dead_ring):
+            from .vision_score_scene import portal_group_offset
+            offset = portal_group_offset(self.reader.original)
+            if offset is not None:
+                scene=replace(scene,offset=offset)
+                key=zone+"/entry"
         self.enemy = 0.
         self.xp = None
         self.killed = False
@@ -1274,7 +1286,11 @@ class ScoreRun:
             )
             if has_action:
                 mask = [c.kind != "wait" for c in choices]
-                if (self._shifted_target and zone and zone==self.book.private_hub
+                if (zone and zone==self.book.private_hub and "activated" in self.book.stages
+                        and self.book.slot_tier==self.book.desired_tier and not self._is_dead_ring(zone,captured)
+                        and any(c.label=="ring" and c.kind=="click" for c in choices)):
+                    mask=[c.kind=="wait" or (c.kind=="click" and c.label=="ring") for c in choices]
+                elif (self._shifted_target and zone and zone==self.book.private_hub
                         and 0 < captured-self._shifted_target[1] <= 1.25
                         and sum(t.name==self._shifted_target[0] for t in scene.targets)==1
                         and any(c.label==self._shifted_target[0] for c in choices)):
