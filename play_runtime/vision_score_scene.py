@@ -445,7 +445,9 @@ def _action_vector(frame, option):
 
 
 def tracked_point(action, before, after, scene):
-    if action.kind != "click" or action.label not in ("device","waypoint","ring","stash"):
+    if action.kind != "click" or action.label not in ("device","waypoint","ring","stash","supply_vendor"):
+        return None
+    if action.label=="supply_vendor" and "supply_seek_vendor" not in scene.signals:
         return None
     same = [target.point for target in scene.targets if target.name == action.label]
     if len(same) != 1:
@@ -454,13 +456,13 @@ def tracked_point(action, before, after, scene):
     distance = np.linalg.norm(delta)
     x,y = action.point
     u,v = same[0]
-    if (scene.screen=="hideout" and scene.inventory_closed and action.label in ("device","stash")
+    if (scene.screen=="hideout" and scene.inventory_closed and action.label in ("device","stash","supply_vendor")
             and 4<distance<=240 and 65<=x<895 and 65<=u<895 and 60<=y<435 and 60<=v<435):
         glyph=cv2.cvtColor(before[y-5:y+6,x-12:x+13],cv2.COLOR_BGR2GRAY)
         area=cv2.cvtColor(after[v-9:v+10,u-16:u+17],cv2.COLOR_BGR2GRAY)
         if glyph.std()>20 and cv2.minMaxLoc(cv2.matchTemplate(area,glyph,cv2.TM_CCOEFF_NORMED))[1]>=.73:
             return same[0]
-    if action.label=="stash" or not 4<distance<90:
+    if action.label in ("stash","supply_vendor") or not 4<distance<90:
         return None
     x0,y0 = max(0,min(x-152,656)),max(0,min(y-104,368))
     def tile(image):

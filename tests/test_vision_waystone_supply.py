@@ -189,6 +189,41 @@ def test_vendor_navigation_uses_map_name_for_movement_but_never_for_clicks(tmp_p
     assert view.offset==(-6,120) and view.targets==(source.Target("supply_vendor",(300,240)),)
 
 
+def test_moving_merchant_nameplate_is_rechecked_after_curve_but_never_chased_across_dialogs():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime.vision_session import _score_ui
+    from play_runtime.vision_score_scene import Scene,Target,Option
+    before=np.zeros((576,960,3),np.uint8)
+    after=before.copy()
+    stamp=np.random.default_rng(18).integers(0,225,size=(11,25,3),dtype=np.uint8)
+    before[150:161,318:343]=stamp
+    after[183:194,395:420]=stamp
+    a=Option("click",label="supply_vendor",point=(330,155))
+    offer=SimpleNamespace(action=a,screen="hideout")
+    seen=Scene("hideout",(Target("supply_vendor",(407,188)),),inventory_closed=True,signals=("supply_seek_vendor",))
+    calls=[]
+    def attempt(current):
+        views=iter((seen,current))
+        def send(cmd,params):
+            calls.append((cmd,params["x"],params["y"]))
+            return {"ok":True}
+        calls.clear()
+        return _score_ui(offer,{"client":(0,0,960,576)},lambda:next(views),send,frames=lambda:(before,after))
+    assert attempt(seen) and calls==[("mouse_curve",407,188),("click",407,188)]
+    assert not attempt(Scene("vendor_dialog")) and calls==[("mouse_curve",407,188)]
+    original=Scene("hideout",(Target("supply_vendor",(330,155)),),inventory_closed=True,signals=("supply_seek_vendor",))
+    views=iter((original,seen,seen))
+    calls.clear()
+    def record(cmd,params):
+        calls.append((cmd,params["x"],params["y"]))
+        return {"ok":True}
+    assert _score_ui(offer,{"client":(0,0,960,576)},lambda:next(views),record,frames=lambda:(before,after))
+    assert calls==[("mouse_curve",330,155),("mouse_curve",407,188),("click",407,188)]
+    after.fill(0)
+    assert not attempt(seen) and calls==[]
+
+
 def test_real_korean_vendor_menu_takes_priority_over_normal_hud_and_never_selects_other_services(tmp_path,monkeypatch):
     import numpy as np
     from types import SimpleNamespace
@@ -260,6 +295,57 @@ def test_combined_doryani_store_replaces_inventory_close_with_verified_hover_onl
         assert not s.begin_purchase(ZONE,t+.01,item)
 
 
+def test_covered_portrait_needs_a_recent_clear_shelf_then_two_matching_prices(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import inventory,vision_waystone_supply as mod
+    s=WaystoneSupply(tmp_path)
+    prepare(s)
+    s.shop_at=5.
+    point=(188,161)
+    open_frame=np.zeros((576,960,3),np.uint8)
+    hover=open_frame.copy()
+    reader=SimpleNamespace(original=open_frame,frame=open_frame,item_tier=lambda *a:1)
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:False)
+    monkeypatch.setattr(mod,"_combined_shop",lambda r,f,covered=False:f is open_frame or covered)
+    monkeypatch.setattr(mod,"_vendor_stock",lambda *a,**kw:(point,))
+    monkeypatch.setattr(mod,"_bag_gold",lambda *a:188178)
+    monkeypatch.setattr(mod,"_bag_stock",lambda *a:(0,41,()))
+    monkeypatch.setattr(mod,"_single_t1_offer",lambda *a:dict(tier=1,level=65,quantity=1,price_gold=5000,item_point=point))
+    def see(t,visible=False):
+        reader.frame=reader.original=open_frame if visible else hover
+        sc=mod.observe_supply_scene(s,reader,reader.frame,None,(658,482) if visible else point,"메뉴 또는 패널",True,ZONE,t)
+        return [] if sc is None else [a.name for a in sc.targets]
+    assert "buy_t1" not in see(5.1)
+    assert see(5.2,True)==["unread"]
+    assert "buy_t1" not in see(5.4)
+    assert see(5.6)==["buy_t1"]
+    assert not s.begin_purchase(ZONE,5.7,(188,189))
+    assert "buy_t1" not in see(10.)
+
+
+def test_purchase_with_cursor_already_on_a_fresh_verified_item_skips_duplicate_aim(monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import vision_session as session
+    from play_runtime.vision_score_scene import Scene,Target,Option
+    point=(188,161)
+    shot=dict(client=(0,0,960,576),cursorX=188,cursorY=161)
+    offer=SimpleNamespace(screen="vendor",action=Option("transfer",point=point,label="buy_t1"))
+    view=Scene("vendor",(Target("buy_t1",point),))
+    sent=[]
+    def dry(command,params):
+        sent.append((command,params.get("ctrl")))
+        return {"ok":True}
+    monkeypatch.setattr(session,"_cursor_position",lambda:point)
+    assert session._score_ui(offer,shot,lambda:view,dry)
+    assert sent==[("click",True)]
+    sent.clear()
+    assert not session._score_ui(offer,shot,lambda:Scene("vendor"),dry)
+    assert not sent
+    monkeypatch.setattr(session,"_cursor_position",lambda:(198,161))
+    assert not session._score_ui(offer,shot,lambda:view,dry) and not sent
+
+
 def test_combined_shop_needs_current_portrait_both_close_buttons_and_two_titles(monkeypatch):
     from types import SimpleNamespace
     import numpy as np
@@ -281,6 +367,66 @@ def test_combined_shop_needs_current_portrait_both_close_buttons_and_two_titles(
     closes.add((475,105))
     face[:3]^=255
     assert not mod._combined_shop(reader,f)
+
+
+def test_single_tier_one_gold_offer_requires_a_highlight_coin_exact_amount_and_no_other_cost():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import _glyph
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[149:173,177:199]=(1,28,1)
+    frame[39,88:288]=97
+    icon=_glyph(17,"0 0 0 f0 f0 f0 7f0 7f0 37c fc 7c 0 0 0 0")
+    frame[126:141,168:185][icon>0]=(50,120,158)
+    digits=_glyph(26,"0 0 0 0 e294a0 824200 c06310 206310 204210 2a94a0 490840 0 0 0 0")
+    frame[126:141,188:214][digits>0]=140
+    price={3.:"5,000",4.:"5,000"}
+    details=[dict(text="부활 횟수: 5",x=82,y=1,w=40,h=9),
+             dict(text="지도 장치에서 사용하면 지도 안으로 이동할 수 있습니다.",x=8,y=19,w=186,h=9),
+             dict(text="경로석은 한 번만 사용할 수 있습니다.",x=41,y=32,w=122,h=9)]
+    def read(f,box,scale):
+        if box[1]==75:
+            return details
+        return [dict(text=s) for s in (["경로석 (1등급)","몬스터 레벨: 65"] if box[1]<80 else [price[scale]])]
+    reader=SimpleNamespace(region=read)
+    def quote():
+        return mod._single_t1_offer(reader,frame,(188,161))
+    assert quote()==dict(tier=1,level=65,quantity=1,price_gold=5000,item_point=(188,161))
+    for text in ("수량: 2","Quantity: 2","추가 재료","부활 횟수: 5"):
+        details.append(dict(text=text,x=15,y=14,w=60,h=10))
+        assert not quote()
+        details.pop()
+    original=details[1]["text"]
+    for text in ("지도 장치에서 수량 2", "지도 장치 Quantity: 2", "지도 장치에서 추가 비용", "다른 상품"):
+        details[1]["text"]=text
+        assert not quote()
+    details[1]["text"]=original
+    reader.frame=reader.original=frame
+    cache=SimpleNamespace(verified_body=None)
+    frame[83:85,173:203]=145
+    reads=[]
+    def counted(f,box,scale):
+        reads.append((box[1],scale))
+        return read(f,box,scale)
+    reader.region=counted
+    assert mod._single_t1_offer(reader,frame,(188,161),cache)
+    reads.clear()
+    assert mod._single_t1_offer(reader,frame,(188,161),cache)
+    assert sorted(y for y,_ in reads)==[37,37,123,123]
+    frame[93:99,166:191]=180
+    details.append(dict(text="Quantity: 2",x=12,y=16,w=50,h=9))
+    assert not mod._single_t1_offer(reader,frame,(188,161),cache)
+    details.pop()
+    for value in ("500","5,000 1","5,00","50,000"):
+        price[3.]=value
+        assert not quote()
+    price[3.]="5,000"
+    frame[130:133,245:252]=200
+    assert not quote()
+    frame[130:133,245:252]=0
+    frame[126:141,168:185]=0
+    assert not quote()
 
 
 def test_available_activated_portal_invalidates_purchase_before_dispatch(tmp_path):

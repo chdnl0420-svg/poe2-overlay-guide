@@ -149,6 +149,7 @@ class ScoreRun:
         self._next_boss_restore = 0.
         self._depleted_streak = 0
         self._empty_device = None
+        self._shifted_target = None
         self._device_receipt = None
         self._receipt_empty_frames = 0
         self._dead_ring_zone = ""
@@ -843,6 +844,7 @@ class ScoreRun:
             self.focus = EnemyFocus()
         if zone != self.zone:
             self.exploration = Exploration()
+            self._shifted_target = None
             self.vitality = Vitality()
             self.zone = zone
             self.reader.frontier = None
@@ -1232,7 +1234,10 @@ class ScoreRun:
         allowed_mask = None
         recent_flask = 0 <= captured - self.last_flask < 1.25
         verified_life = {"life_confirmed","flask_liquid"}.issubset(scene.signals)
-        if scene.screen=="atlas_tree" and self.atlas_progress.pending is None:
+        if (scene.screen=="vendor" and zone and zone==self.book.private_hub
+                and any(c.kind=="hover" for c in choices) and all(c.kind in ("hover","wait") for c in choices)):
+            allowed_mask=[c.kind=="hover" for c in choices]
+        elif scene.screen=="atlas_tree" and self.atlas_progress.pending is None:
             if any(c.kind!="wait" for c in choices):
                 allowed_mask = [c.kind!="wait" for c in choices]
         elif (scene.screen == "atlas" and zone and zone == self.book.private_hub
@@ -1269,6 +1274,11 @@ class ScoreRun:
             )
             if has_action:
                 mask = [c.kind != "wait" for c in choices]
+                if (self._shifted_target and zone and zone==self.book.private_hub
+                        and 0 < captured-self._shifted_target[1] <= 1.25
+                        and sum(t.name==self._shifted_target[0] for t in scene.targets)==1
+                        and any(c.label==self._shifted_target[0] for c in choices)):
+                    mask=[c.kind=="wait" or c.label==self._shifted_target[0] for c in choices]
                 if any(mask):
                     allowed_mask = mask
         elif (scene.screen == "field" and atlas and not deaths and captured-self.last_danger < 2.
@@ -1357,8 +1367,13 @@ class ScoreRun:
         self._log(proposal, "decision", approved, {}, reason="" if approved else reason,
                   capture_to_ack_ms=round((at-proposal.captured)*1000),stages_ms=stages_ms or {})
         if not approved:
+            if (reason=="target_shifted" and proposal.screen=="hideout" and proposal.zone and proposal.zone==self.book.private_hub
+                    and proposal.action.kind=="click" and proposal.action.label in ("device","stash","supply_vendor")):
+                self._shifted_target=proposal.action.label,at
             self.rejected += 1
             return
+        if proposal.action.kind!="wait":
+            self._shifted_target=None
         self.approved += 1
         self.resolved = None
         self.ack_time = at

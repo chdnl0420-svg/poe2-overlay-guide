@@ -5540,7 +5540,7 @@ def _score_ui(offer, shot, view, send, *, frames=None):
     from .vision_score_scene import options, tracked_point
     action = offer.action
     point = action.point
-    landmark = (offer.screen=="hideout" and action.kind=="click" and action.label in ("device","stash"))
+    landmark = (offer.screen=="hideout" and action.kind=="click" and action.label in ("device","stash","supply_vendor"))
 
     def visible(*, before_aim=False):
         nonlocal point
@@ -5551,6 +5551,9 @@ def _score_ui(offer, shot, view, send, *, frames=None):
             return False
         current = options(scene, ())
         if point == action.point and action in current:
+            return True
+        if (landmark and action.label=="supply_vendor" and point!=action.point and "supply_seek_vendor" in scene.signals
+                and any(c.label==action.label and c.kind==action.kind and c.point==point for c in current)):
             return True
         if before_aim and frames is not None:
             tracked = tracked_point(action, *frames(), scene)
@@ -5571,6 +5574,11 @@ def _score_ui(offer, shot, view, send, *, frames=None):
         aimed=point
         x = l + round(w * point[0] / 960)
         y = t + round(h * point[1] / 576)
+        if (action.kind=="transfer" and action.label=="buy_t1" and offer.screen=="vendor"
+                and (shot.get("cursorX"),shot.get("cursorY"))==(x,y)):
+            if _cursor_position()!=(x,y):
+                return False
+            break
         if send("mouse_curve", dict(x=x, y=y, duration=55)).get("ok") is not True:
             return False
         if action.kind == "hover":

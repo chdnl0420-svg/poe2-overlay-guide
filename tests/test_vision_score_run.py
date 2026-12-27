@@ -940,6 +940,55 @@ def test_existing_failed_map_does_not_outrank_a_new_verified_portal(tmp_path):
     run.close()
 
 
+def test_vendor_inventory_is_inspected_before_long_idle_but_payment_can_wait(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"inspect")
+    zone=run.book.private_hub="HideoutA:1"
+    frame=np.zeros((576,960,3),np.uint8)
+    probabilities=run.policy.probabilities
+    visible=[]
+    def record(*a):
+        visible.append(probabilities(*a))
+        return int(np.argmax(visible[-1]))
+    monkeypatch.setattr(run.policy,"choose",record)
+    def pick(t,scene):
+        offer=run.offer(frame,scene=scene,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
+        assert len(visible[-1])==len(options(scene,()))
+        return offer
+    samples=Scene("vendor",(Target("unread",(188,161)),Target("unread",(188,189))))
+    assert pick(2.,samples).action.kind=="hover" and visible[-1][0]==0
+    run.supply.quote=(zone,(188,161),188178,5000,1,65)
+    pick(3.,Scene("vendor",(Target("buy_t1",(188,161)),)))
+    assert min(visible[-1])>0
+    run.close()
+
+
+def test_shifted_personal_stash_allows_a_brief_stop_before_retry_not_endless_walking(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"settle")
+    zone=run.book.private_hub="HideoutA:1"
+    frame=np.zeros((576,960,3),np.uint8)
+    keys=("move_left","move_up")
+    floor=Scene("hideout",(Target("stash",(401,320)),),inventory_closed=True,signals=("bag_unmarked",))
+    choices=options(floor,keys)
+    probabilities=run.policy.probabilities
+    visible=[]
+    def record(*a):
+        visible.append({c.kind for c,p in zip(choices,probabilities(*a)) if p>0})
+        return 1
+    monkeypatch.setattr(run.policy,"choose",record)
+    def pick(t):
+        return run.offer(frame,scene=floor,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=keys)
+    first=pick(2.)
+    assert visible[-1]=={"play","click"}
+    run.ack(first,False,2.2,reason="target_shifted")
+    pick(2.55)
+    assert visible[-1]=={"wait","click"}
+    pick(5.)
+    assert visible[-1]=={"play","click"}
+    run.close()
+
+
 def test_death_frame_keeps_all_recent_decisions_when_results_are_frequent(tmp_path):
     from dataclasses import replace
     import time

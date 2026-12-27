@@ -164,6 +164,8 @@ class WaystoneSupply:
         self.armed_at = -math.inf
         self.dialog_at = self.shop_at = -math.inf
         self.vendor_plate = None
+        self.shelf = None
+        self.verified_body = None
         self.stash_tab_offer = self.stash_tab_ack = None
         self.seen_shop_tiers = {}
         self.bag_readings = {}
@@ -193,6 +195,9 @@ class WaystoneSupply:
             self.stash_seen = self.device_seen = self.received = 0
             self.quote = None
         self.last_frame = captured
+        if screen!="vendor":
+            self.shelf = None
+            self.verified_body = None
         if not zone or not zone.startswith("Hideout") or self.tier is None:
             return ()
         if self.tier != 1 or bag_target_count is not None:
@@ -435,7 +440,14 @@ _DORYANI_PORTRAIT = np.frombuffer(bytes.fromhex(
 ),dtype=np.uint8)
 
 
-def _combined_shop(reader,frame):
+_DORYANI_HELM = np.frombuffer(bytes.fromhex(
+    "5cc98d24388d9d8f4239f82ca01a9db202248526d916f79a7b291f50091d51bd"
+    "901a23bbff76fd5a078e08b630de0e36b6c5554c280509c1043a6fab9b77efd4"
+    "9d3c3af04e32cd4070dbb715c312baceaaa5c2cfe225830a0ed096acba968105"
+),dtype=np.uint8)
+
+
+def _combined_shop(reader,frame,covered=False):
     from .skill_bar import fingerprints
     from .panels import close_point
     if (reader.frame is not frame or frame.shape!=(576,960,3)
@@ -443,7 +455,8 @@ def _combined_shop(reader,frame):
         return False
     face=fingerprints([frame[32:52,197:217]])[0]
     if cv2.norm(face,_DORYANI_PORTRAIT,cv2.NORM_HAMMING)>10:
-        return False
+        if not covered or cv2.norm(fingerprints([frame[15:35,197:217]])[0],_DORYANI_HELM,cv2.NORM_HAMMING)>32:
+            return False
     for scale in (3.,4.):
         title=reader.region(frame,(295,104,354,117),scale)
         if len(title)!=1 or "".join(title[0]["text"].split())!="구매또는판매":
@@ -475,6 +488,54 @@ def _vendor_stock(reader,frame,desired=1,*,combined=False):
             if marks:
                 return marks
     return ()
+
+
+def _single_t1_offer(reader,frame,point,cache=None):
+    from .vision_score_scene import _glyph
+    x,y=point
+    if not (184<=x<=192 and 156<=y<=442):
+        return {}
+    cell=frame[y-12:y+12,x-11:x+11].astype(np.int16)
+    if np.count_nonzero(cell[:,:,1]>cell[:,:,[0,2]].max(2)+8)<115:
+        return {}
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    edge=gray[y-125:y-119,x-100:x+100]
+    if (edge>60).sum(axis=1).max()<165:
+        return {}
+    band=gray[y-39:y-16,x-102:x+101]
+    if np.any(band[:,:80]>55) or np.any(band[:,130:]>55):
+        return {}
+    coin=_glyph(17,"0 0 0 f0 f0 f0 7f0 7f0 37c fc 7c 0 0 0 0")
+    digits=_glyph(26,"0 0 0 0 e294a0 824200 c06310 206310 204210 2a94a0 490840 0 0 0 0")
+    gold=cv2.inRange(cv2.cvtColor(frame[y-35:y-20,x-20:x-3],cv2.COLOR_BGR2HSV),(8,51,54),(35,255,255))
+    if np.count_nonzero(gold!=coin)>5 or np.count_nonzero((gray[y-35:y-20,x:x+26]>86)!=(digits>0))>4:
+        return {}
+    stamp=None
+    if cache is not None and reader.frame is frame and reader.original is not None:
+        h,w=reader.original.shape[:2]
+        patch=reader.original[round((y-86)*h/576):round((y-39)*h/576),round((x-101)*w/960):round((x+101)*w/960)]
+        stamp=(point,h,w,np.where(patch.max(2,keepdims=True)>55,patch,0).tobytes())
+    for scale in (3.,4.):
+        lines=reader.region(frame,(x-101,y-124,x+101,y-86),scale)
+        if not stamp or cache.verified_body!=stamp:
+            body=reader.region(frame,(x-101,y-86,x+101,y-39),scale)
+            if len(body)!=3:
+                return {}
+            text=["".join(row["text"].split()) for row in body]
+            if (not re.fullmatch(r"부활횟수[:：]5",text[0]) or not text[1].startswith("지도")
+                    or "이동" not in text[1] or not text[2].startswith("경로석은한")
+                    or re.search(r"\d|수량|가격|비용|골드|금화|화폐|구매|개당|에센스|오브|quantity|cost|price|gold",text[1]+text[2],re.I)
+                    or any(abs(row["y"]-top)>3 or abs(row["w"]-width)>8
+                           or abs(row["x"]+row["w"]/2-101)>6 or not 6<=row["h"]<=13
+                           for row,top,width in zip(body,(1,19,32),(40,186,122)))):
+                return {}
+        amount=reader.region(frame,(x,y-38,x+29,y-18),scale)
+        if (len(lines)!=2 or strict_waystone_level(lines,1)!=65 or len(amount)!=1
+                or amount[0]["text"].strip()!="5,000"):
+            return {}
+    if stamp:
+        cache.verified_body=stamp
+    return dict(tier=1,level=65,quantity=1,price_gold=5000,item_point=point)
 
 
 def _vendor_quote(reader,frame,point,desired=1):
@@ -623,7 +684,10 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         supply.observe(screen,zone,captured)
         return scene
     recent_shop = 0 <= captured-supply.shop_at <= 6.
-    combined = (recent_shop or supply.pending) and _combined_shop(reader,frame)
+    shelf=supply.shelf
+    inspected=bool(shelf and cursor and shelf[:2]==(zone,supply.tier) and 0<captured-shelf[2]<=3.
+                   and tuple(cursor) in shelf[3])
+    combined = (recent_shop or supply.pending) and _combined_shop(reader,frame,inspected)
     vendor = combined or ((recent_shop or supply.pending) and inventory.vendor_open(frame,{"inventory"}))
     if vendor:
         header=[]
@@ -653,7 +717,13 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
                                           else _vendor_stock(reader,frame,supply.tier))
         hovered = next((p for p in items if cursor and max(abs(a-b) for a,b in zip(cursor,p))<=5),None)
         observed_tier = None
-        if hovered:
+        if combined and not hovered and items and not inspected:
+            supply.shelf=zone,supply.tier,captured,items
+            supply.verified_body=None
+        if combined and hovered and supply.tier==1:
+            if inspected and hovered==tuple(cursor) and reader.item_tier(frame,hovered)==1:
+                fields.update(_single_t1_offer(reader,frame,hovered,supply))
+        elif hovered:
             fields.update(_vendor_quote(reader,frame,hovered,supply.tier))
             observed_tier = fields.get("tier")
             if not observed_tier and supply.tier > 1:
