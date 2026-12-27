@@ -80,12 +80,16 @@ class TestV414SurveyLandmarkNavigation(unittest.TestCase):
                     )
                     self.assertEqual(obs, (160, 100))
 
-    def test_landmark_resets_stale_historical_best_on_far_new_segment_without_backtrack_farming(self) -> None:
+    def test_landmark_resets_stale_historical_best_once_and_blocks_repeat_none_retreat_farming(self) -> None:
         mark = Landmark()
         mark.best = 3.61
         self.assertEqual(mark.observe((112, 0), 111.9), 0.0)
         reward = mark.observe((72, 0), 72.0)
         self.assertGreater(reward, 0.0)
+
+        self.assertEqual(mark.observe(None), 0.0)
+        self.assertEqual(mark.observe((160, 0), 160.0), 0.0)
+        self.assertEqual(mark.observe((100, 0), 100.0), 0.0)
 
         mark2 = Landmark()
         self.assertEqual(mark2.observe((245, 0)), 0.0)
@@ -155,6 +159,34 @@ class TestV414SurveyLandmarkNavigation(unittest.TestCase):
                         bound=("move_right",),
                     )
                     self.assertIsNone(d_expired.goal_id)
+
+                    run.survey.observe = fake_observe_hit
+                    d_hit = run.offer(
+                        frame,
+                        scene=Scene("field", (), life=1.0, offset=(100, 0), frontiers=((100, 0),)),
+                        captured=16.0,
+                        zone="MapCaldera:41",
+                        kind="combat",
+                        atlas=True,
+                        deaths=0,
+                        bound=("move_right",),
+                    )
+                    self.assertEqual(d_hit.goal_id, 7)
+
+                    run.survey._cooldowns[7] = 45
+                    run.survey.observe = fake_observe_miss
+                    d_cool = run.offer(
+                        frame,
+                        scene=Scene("field", (), life=1.0, offset=None, frontiers=()),
+                        captured=17.0,
+                        zone="MapCaldera:41",
+                        kind="combat",
+                        atlas=True,
+                        deaths=0,
+                        bound=("move_right",),
+                    )
+                    self.assertIsNone(d_cool.goal_id)
+                    self.assertIsNone(run.survey.goal)
             finally:
                 run.close()
 

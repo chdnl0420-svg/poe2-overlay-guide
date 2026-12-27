@@ -4635,8 +4635,8 @@ class _WalkWire:
                 self.interrupt()
                 return
             if getattr(actions, "last_hold_was_keep", False) and not self.calls:
-                if self.zone is not None and hasattr(self.exam, "touch_keep"):
-                    self.exam.touch_keep((self.zone["zone_key"], self.zone["zone_kind"]), self.after)
+                if isinstance(self.zone, dict) and hasattr(self.exam, "touch_keep"):
+                    self.exam.touch_keep((self.zone.get("zone_key", ""), self.zone.get("zone_kind", "")), self.after)
                 return
             if len(self.calls) != 1:
                 self.interrupt()

@@ -15,6 +15,7 @@ class Landmark:
         self.previous = None
         self.remaining = None
         self.best = None
+        self._anchored = False
 
     def observe(self, offset, remaining=None):
         old, self.previous = self.previous, offset
@@ -24,11 +25,16 @@ class Landmark:
         distance = math.hypot(*offset) if remaining is None else remaining
         if (old is None or math.dist(old,offset)>65 or (before is None)!=(remaining is None)
                 or (remaining is not None and abs(remaining-before)>85)):
-            if old is None and self.best is not None and distance - self.best >= 65.:
-                self.best = distance
+            if not self._anchored:
+                self._anchored = True
+                if self.best is not None and distance - self.best >= 65.:
+                    self.best = distance
+                else:
+                    self.best = min(distance, self.best if self.best is not None else distance)
             else:
                 self.best = min(distance, self.best if self.best is not None else distance)
             return 0.
+        self._anchored = True
         if remaining is not None and (math.dist(old,offset)<3 or remaining>=before):
             return 0.
         progress = self.best - distance

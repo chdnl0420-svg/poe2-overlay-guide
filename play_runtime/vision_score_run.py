@@ -131,6 +131,7 @@ class ScoreRun:
         self.shot = self.shot_result = None
         self.target_trace = self.observed_hit = None
         self._survey_hold = None
+        self._landmark_rebased = set()
 
     def hold_failed(self,captured,zone,reason):
         if self.pending:
@@ -581,32 +582,37 @@ class ScoreRun:
                 overlay=_overlay_crop(raw,760,652)
                 if overlay is not None:
                     observed=self.survey.observe(zone,wall_observation(raw),scene.offset,scene.frontiers)
+                    goal=self.survey.goal
                     cost=self.survey.cost
                     if cost is None and observed is not None and observed in scene.frontiers:
                         cost=remaining_surface(overlay[1],observed)
-                    if observed is not None and self.survey.goal is not None:
-                        self._survey_hold=(zone,self.survey.goal,observed,cost,0)
+                    if observed is not None and goal is not None:
+                        self._survey_hold=(zone,goal,observed,cost,0)
                     elif (observed is None and self._survey_hold is not None
                             and self._survey_hold[0]==zone and self._survey_hold[4]<4
-                            and self.survey.zone==zone and self.survey.pair):
+                            and self.survey.zone==zone and self.survey.pair
+                            and not self.survey.is_cooled_down(self._survey_hold[1])):
                         h_zone,h_goal,h_off,h_cost,h_miss=self._survey_hold
                         self._survey_hold=(h_zone,h_goal,h_off,h_cost,h_miss+1)
                         observed=h_off
                         cost=h_cost
-                        self.survey.goal=h_goal
-                    elif observed is None:
+                        goal=h_goal
+                    else:
                         self._survey_hold=None
                     self.policy.set_surface(cost)
                     remaining=cost.distance if cost is not None else None
                     if observed is not None and (scene.offset is not None or observed in scene.frontiers):
                         self.reader.frontier=observed
                         self.reader.frontier_misses=0
-                        scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal)
+                        scene=replace(scene,offset=observed,remaining=remaining,goal_id=goal)
                     elif observed is not None:
-                        scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal,
+                        scene=replace(scene,offset=observed,remaining=remaining,goal_id=goal,
                                       signals=scene.signals+("registered_frontier",))
             elif atlas and scene.goal_id is None and self.survey.zone == zone and self.survey.goal is not None:
+                self._survey_hold = None
                 scene = replace(scene, goal_id=self.survey.goal)
+            elif captured - self.last_danger < 2.:
+                self._survey_hold = None
         else:
             self._survey_hold = None
             self.exploration.interrupt()
@@ -643,6 +649,10 @@ class ScoreRun:
             self.landmark = Landmark()
             self.landmark_key = key
             self.landmark.best = self.book.closest.get(key)
+            if key in self._landmark_rebased:
+                self.landmark._anchored = True
+            else:
+                self._landmark_rebased.add(key)
         if field and self.pending and self.pending.zone == zone and self.pending.screen == scene.screen:
             old = self.landmark.previous
             if ((old and scene.offset and 5 <= np.linalg.norm(np.subtract(old,scene.offset)) < 64)

@@ -159,6 +159,9 @@ class Survey:
         self._stall_steps=0
         self._cooldowns={}
 
+    def is_cooled_down(self, goal_id):
+        return goal_id in self._cooldowns
+
     def _open(self, zone, shape):
         self.zone=zone
         self.links=[]
@@ -342,7 +345,8 @@ class Survey:
                     self.pending=current
             else:
                 self._switch_cand=None
-            if self.pair and self.pending is self.pair[-1] and self.pair_id is not None:
+            if (self.pair and self.pending is self.pair[-1]
+                    and self.pair_id is not None and self.pair_id not in self._cooldowns):
                 dist_now=math.hypot(*visible)
                 if self._stall_goal!=self.pair_id:
                     self._stall_goal=self.pair_id
@@ -373,6 +377,9 @@ class Survey:
             self.cost=cost_surface(mask,origin,(origin[0]+visible[0]/4,origin[1]+visible[1]/4))
             return visible
         self._switch_cand=None
+        self._stall_goal=None
+        self._stall_best=None
+        self._stall_steps=0
         if not self.pair:
             return None
         location=self._locate(mask)
