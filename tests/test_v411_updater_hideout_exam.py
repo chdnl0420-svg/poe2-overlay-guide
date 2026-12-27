@@ -473,6 +473,52 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 self.assertEqual(switched, (-320, -200))
                 self.assertEqual(survey.pending[1], (-320, -200))
 
+                after_switch = survey.observe(
+                    "MapCaldera:3",
+                    mask,
+                    (-312, -195),
+                    candidates=((-312, -195), (162, 102)),
+                )
+                self.assertEqual(after_switch, (-312, -195))
+                self.assertEqual(survey.pending[1], (-320, -200))
+
+    def test_survey_normal_tracking_skips_locate_and_matched_pending_small_shift_does_not_switch(self) -> None:
+        from play_runtime.vision_survey import Survey
+
+        with tempfile.TemporaryDirectory() as td:
+            survey = Survey(Path(td))
+            mask = np.zeros((338, 640), np.uint8)
+            survey.zone = "MapCaldera:5"
+            anchor_a = (mask.copy(), (200, 120))
+            anchor_b = (mask.copy(), (160, 100))
+            survey.pair = (anchor_a, anchor_b)
+            survey.pending = anchor_b
+            survey.goals = [[0.0, 0.0]]
+            survey.pair_id = 0
+
+            with mock.patch.object(survey, "_locate", side_effect=AssertionError("should not call _locate")) as loc_mock, \
+                 mock.patch("play_runtime.vision_survey.registration", return_value=(15, 0)):
+                tracked = survey.observe(
+                    "MapCaldera:5",
+                    mask,
+                    (168, 104),
+                    candidates=((168, 104), (-320, -200)),
+                )
+                self.assertEqual(tracked, (168, 104))
+                self.assertEqual(survey.goal, 0)
+                loc_mock.assert_not_called()
+
+                matched = survey.observe(
+                    "MapCaldera:5",
+                    mask,
+                    (185, 100),
+                    candidates=((185, 100), (-320, -200)),
+                )
+                self.assertEqual(matched, (185, 100))
+                self.assertEqual(survey.goal, 0)
+                self.assertIsNone(survey._switch_cand)
+                loc_mock.assert_not_called()
+
     def test_survey_hysteresis_switches_immediately_when_existing_goal_cannot_be_located(self) -> None:
         from play_runtime.vision_survey import Survey
 
@@ -579,7 +625,6 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
 
     def test_redundant_portal_penalized_even_on_low_life_and_first_attempt(self) -> None:
         from types import SimpleNamespace
-        from play_runtime.vision_score_run import Offer
 
         with tempfile.TemporaryDirectory() as td:
             enc = SimpleNamespace(encode=lambda frame: [0.02] * 96)

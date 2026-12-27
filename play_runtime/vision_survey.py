@@ -270,7 +270,8 @@ class Survey:
                     visible=nearest
                     matched_pending=True
         restored_anchor=False
-        if visible is not None and candidates and self.pair and not matched_pending:
+        if (visible is not None and candidates and self.pair and self.pending is self.pair[-1]
+                and not matched_pending and math.dist(self.pending[1],visible)>=24):
             anchor_expected=self._locate(mask)
             if anchor_expected is None:
                 anchor_mask,anchor_pt=self.pair[-1]
@@ -306,9 +307,9 @@ class Survey:
                         self.pair=self.pending,current
                         self._save()
                     self.pending=current
-                elif restored_anchor:
+                elif matched_pending or restored_anchor:
                     self._switch_cand=None
-                elif self.pair and candidates:
+                elif self.pair and self.pending is self.pair[-1] and candidates:
                     if self._switch_cand is not None and math.dist(self._switch_cand[0],visible)<=64.0:
                         streak=self._switch_cand[1]+1
                     else:

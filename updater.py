@@ -673,7 +673,9 @@ def cleanup_stale_mei_dirs(
     except OSError:
         return 0
     for child in entries:
-        if child.is_symlink() or not child.is_dir():
+        if (child.is_symlink()
+                or (hasattr(os.path, "isjunction") and os.path.isjunction(child))
+                or not child.is_dir()):
             continue
         m = _MEI_DIR_RE.match(child.name)
         if not m:
@@ -727,9 +729,12 @@ def launch_installed_overlay(install_dir: Path) -> bool:
         import ctypes
 
         saved_env = dict(os.environ)
+        for k in [k for k in list(os.environ.keys()) if k not in clean_env]:
+            os.environ.pop(k, None)
+        for k, v in clean_env.items():
+            if os.environ.get(k) != v:
+                os.environ[k] = v
         try:
-            os.environ.clear()
-            os.environ.update(clean_env)
             try:
                 rc = ctypes.windll.shell32.ShellExecuteW(
                     None,
@@ -750,8 +755,11 @@ def launch_installed_overlay(install_dir: Path) -> bool:
                 logging.getLogger(__name__).warning("launch_installed_overlay startfile failed: %s", exc)
                 return False
         finally:
-            os.environ.clear()
-            os.environ.update(saved_env)
+            for k in [k for k in list(os.environ.keys()) if k not in saved_env]:
+                os.environ.pop(k, None)
+            for k, v in saved_env.items():
+                if os.environ.get(k) != v:
+                    os.environ[k] = v
 
     subprocess.Popen([str(exe)], cwd=str(exe.parent), env=clean_env, close_fds=True)
     return True
