@@ -799,6 +799,11 @@ class ScoreRun:
         self.journal.flush(force=True)
 
     def recover(self,zone,now,code):
+        if (code=="menu_or_edit" and self.pending and self.pending.action.kind=="panel"
+                and zone and zone==self.pending.zone==self.book.private_hub
+                and "repeat_view" in self.ui_actions and 0<=now-self.ack_time<=.1):
+            self.unverified(now,zone,0)
+            return
         self._last_visit=None
         self.ui_actions.pop("repeat_view",None)
         last=self.pending or self.deferred or (self.resolved[0] if self.resolved else None)

@@ -479,6 +479,22 @@ def test_town_waypoint_does_not_run_full_screen_ocr_or_override_inventory_guard(
     assert r.read(frame,"town","",None,False,False) is None
 
 
+@pytest.mark.parametrize("distance,icon",[(282,24),(282,47),(350,24)])
+def test_lower_map_stash_is_measured_but_never_becomes_a_click_coordinate(distance,icon):
+    from play_runtime.vision_score_scene import landmark_offset,_TEXT,options
+    frame=np.zeros((1351,2560,3),np.uint8)
+    cy,cx=round(1351*.485),1280
+    frame[cy-3:cy+3,cx-3:cx+3]=(0,160,220)
+    glyph=_TEXT["stash"]
+    x,y=cx+31,cy+distance
+    frame[y:y+glyph.shape[0],x:x+glyph.shape[1]]=glyph[:,:,None]
+    assert landmark_offset(frame,"stash") is None
+    frame[y+icon:y+icon+7,x+12:x+20]=(97,124,153)
+    point=landmark_offset(frame,"stash")
+    assert point==(46,distance+5)
+    assert not any(c.point for c in options(Scene("hideout",offset=point),("move_left",)))
+
+
 def test_tab_observation_is_not_a_click_target_and_needs_center_and_icon():
     from play_runtime.vision_score_scene import landmark_offset, _TEXT, options
     frame = np.zeros((1351,2560,3), np.uint8)

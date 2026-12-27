@@ -608,7 +608,7 @@ def test_staying_on_same_hub_stage_costs_time_not_button_count(tmp_path):
 
 
 @pytest.mark.parametrize("screen",["atlas_tree","stash"])
-@pytest.mark.parametrize("gap",[False,True])
+@pytest.mark.parametrize("gap",[False,True,"guard"])
 def test_repeat_closed_panel_costs_only_the_original_opening_after_actual_return(tmp_path,monkeypatch,screen,gap):
     run=ScoreRun(tmp_path,FakeEncoder(),"panel-trip")
     zone=run.book.zone=run.book.private_hub="HideoutA:1"
@@ -623,6 +623,9 @@ def test_repeat_closed_panel_costs_only_the_original_opening_after_actual_return
         run.ack(p,True,t+.03)
     def roundtrip(t,changed=False):
         step(t,floor,2 if screen=="stash" else 1)
+        if gap=="guard" and screen=="atlas_tree":
+            run.recover(zone,t+.033,"menu_or_edit")
+            assert run.pending is None and run.deferred is None and run.proposal is None
         if gap:run.unverified(t+.18,zone,0)
         view=Scene(screen,panel.targets,signals=("stock",)) if changed else panel
         step(t+1.,view,1)

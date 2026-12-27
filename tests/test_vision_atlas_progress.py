@@ -55,6 +55,40 @@ def test_korean_live_atlas_header_with_visible_close_has_no_inferred_allocation(
     assert p.panel(reader,f,None,None,"") is None
 
 
+def test_no_node_analysis_without_readable_points_or_a_pending_receipt(monkeypatch):
+    from play_runtime import vision_atlas_progress as progress
+    f,rows=scene(0)
+    p=AtlasProgress()
+    monkeypatch.setattr(progress,"_nodes",lambda *args: (_ for _ in ()).throw(AssertionError("unexpected scan")))
+    result=p.observe(f,rows[:1])
+    assert result.tree_open and result.points is None and not result.inspect_points
+    result=p.observe(f,rows[:2])
+    assert result.tree_open and result.points==0 and not p.offered
+
+
+def test_title_read_is_reused_only_for_identical_pixels_in_the_same_capture(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    reader=Reader()
+    frame=np.zeros((576,960,3),np.uint8)
+    box=(420,1,540,36)
+    calls=[]
+    def read(image,scale):
+        calls.append(scale)
+        return [row("세계",50,10)]
+    monkeypatch.setattr(reader,"read_text",read)
+    reader.bind(frame,frame,1.)
+    first=reader.region(frame,box,4.)
+    first[0]["text"]="unrelated"
+    assert reader.region(frame,box,4.)[0]["text"]=="세계" and len(calls)==1
+    frame[12,461]=255
+    reader.region(frame,box,4.)
+    assert len(calls)==2
+    reader.bind(frame,frame,2.)
+    reader.region(frame,box,4.)
+    assert len(calls)==3
+    reader.close()
+
+
 def test_only_dedicated_control_can_open_and_quest_is_observed():
     p = AtlasProgress()
     f = np.zeros((576, 960, 3), np.uint8)

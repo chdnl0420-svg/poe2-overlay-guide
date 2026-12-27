@@ -268,10 +268,16 @@ class AtlasProgress:
             self._leave_panel()
             return AtlasObservation(quest=quest)
         title = titles[0]
+        link = _text(title) in _OPEN or _center(title)[1] > 65 or not 220 <= _center(title)[0] <= 740
+        reads = [int(m[1]) for r in rows if r["y"] < 95 and (m := _POINTS.fullmatch(_text(r)))]
+        points = reads[0] if len(reads) == 1 and 0 <= reads[0] <= 75 else None
+        if not link and not points and self.pending is None:
+            self.last = self.offered = None
+            return AtlasObservation(tree_open=True, points=points, quest=quest)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         contours = cv2.findContours(cv2.Canny(gray, 35, 92), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
         boxes = _boxes(contours)
-        if _text(title) in _OPEN or _center(title)[1] > 65 or not 220 <= _center(title)[0] <= 740:
+        if link:
             self._leave_panel()
             framed = any(
                 _inside(title, box)
@@ -295,8 +301,6 @@ class AtlasProgress:
                         button = tuple(cursor)
                         break
             return AtlasObservation(open_point=button, quest=quest)
-        reads = [int(m[1]) for r in rows if r["y"] < 95 and (m := _POINTS.fullmatch(_text(r)))]
-        points = reads[0] if len(reads) == 1 and 0 <= reads[0] <= 75 else None
         nodes, gold = _nodes(frame, contours)
         links = _linked(nodes, gold)
         active = {pt for pt, (_, lit) in nodes.items() if lit}

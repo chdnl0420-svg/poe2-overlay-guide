@@ -243,7 +243,7 @@ def frontier_offsets(raw):
 
 
 def landmark_offset(raw, label):
-    overlay = _overlay_crop(raw)
+    overlay = _overlay_crop(raw,375,400)
     if overlay is None or label not in _TEXT:
         return None
     crop,hsv = overlay
@@ -256,15 +256,17 @@ def landmark_offset(raw, label):
         return None
     x += glyph.shape[1]//2
     y += glyph.shape[0]//2
-    if not 15 < x < 735 or y > 495:
+    h,w = hsv.shape[:2]
+    bottom,pad = (55,16) if label=="stash" and s>=.9 else (39,14)
+    if not 16 <= x <= w-16 or y+39>h:
         return None
-    band = hsv[y+5:y+39,x-14:x+14]
+    band = hsv[y+5:min(h,y+bottom),x-pad:x+pad]
     bounds = ((91,85,110),(130,255,255)) if label == "waypoint" else ((12,110,110),(38,255,255))
     if label=="stash":
         bounds=((4,32,93),(24,134,215))
     if cv2.countNonZero(cv2.inRange(band,*bounds)) < 12:
         return None
-    return x-375,y-264
+    return x-w//2,y-h//2
 
 
 def portal_group_offset(raw):
@@ -821,6 +823,7 @@ class Reader:
         self._bag_tiers = {}
         self.frame = self.original = None
         self.captured = None
+        self._title_read = None
         self.frontier = None
         self.frontier_misses = 0
         self.last_life = None
@@ -900,6 +903,7 @@ class Reader:
         self.frame = frame
         self.original = original
         self.captured = captured
+        self._title_read = None
 
     def warmup(self):
         self.read_text(np.zeros((36, 96, 3), np.uint8), 1.)
@@ -909,7 +913,13 @@ class Reader:
         sx, sy = raw.shape[1] / 960., raw.shape[0] / 576.
         x, y, x2, y2 = box
         patch = raw[round(y * sy):round(y2 * sy), round(x * sx):round(x2 * sx)]
-        rows = self.read_text(patch, max(1., scale / 2 if sx >= 2. else scale / sx))
+        title = frame is self.frame and box==(420,1,540,36) and scale==4.
+        if title and self._title_read is not None and np.array_equal(patch,self._title_read[0]):
+            rows = [dict(r) for r in self._title_read[1]]
+        else:
+            rows = self.read_text(patch, max(1., scale / 2 if sx >= 2. else scale / sx))
+            if title:
+                self._title_read = patch.copy(), [dict(r) for r in rows]
         if raw is frame:
             return rows
         return [dict(row, x=round(row["x"]/sx), y=round(row["y"]/sy),
