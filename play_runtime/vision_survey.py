@@ -20,6 +20,8 @@ def wall_observation(raw):
     hsv=cv2.cvtColor(raw,cv2.COLOR_BGR2HSV)
     ink=cv2.inRange(hsv,(110,27,80),(134,105,214))
     ink-=cv2.morphologyEx(ink,cv2.MORPH_OPEN,np.ones((5,5),np.uint8))
+    fog=cv2.inRange(hsv,(94,80,108),(106,216,245))
+    ink|=fog-cv2.morphologyEx(fog,cv2.MORPH_OPEN,np.ones((9,9),np.uint8))
     ink=cv2.copyMakeBorder(ink,0,1,0,0,cv2.BORDER_CONSTANT)
     binary=(cv2.resize(ink,(640,338),interpolation=cv2.INTER_AREA)>=25).astype(np.uint8)
     binary[:87,:157]=0
@@ -47,17 +49,21 @@ def registration(before,after):
     return (x-dx)*4,(y-dy)*4
 
 
-def remaining_distance(hsv,offset):
+def remaining_surface(hsv,offset):
     walls=cv2.inRange(hsv,(107,14,70),(149,103,225))
     fog=cv2.inRange(hsv,(94,80,108),(106,216,245))
-    return reach_distance(walls|fog,offset)
+    return _reachable_surface(walls|fog,offset)
 
 
 def reach_distance(mask,offset):
+    cost=_reachable_surface(mask,offset)
+    return cost.distance if cost else None
+
+
+def _reachable_surface(mask,offset):
     cell=cv2.resize(mask[4:-4,4:-4],(378,324),interpolation=cv2.INTER_AREA)
     walls=cv2.morphologyEx((cell>=32).astype('uint8'),cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
-    cost=_surface(1-walls,(189,162),(189+offset[0]/4,162+offset[1]/4),3)
-    return cost.distance if cost else None
+    return _surface(1-walls,(189,162),(189+offset[0]/4,162+offset[1]/4),3)
 
 
 class TravelCost:

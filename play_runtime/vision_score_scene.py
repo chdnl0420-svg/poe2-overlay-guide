@@ -430,7 +430,7 @@ def features(frame, scene, choices, embedding, previous):
                       *(float(name in names) for name in _TARGETS),
                       scene.life, scene.mana, scene.enemy, min(1., scene.stalled / 3.),
                       np.clip(scene.shift.real / 48., -1., 1.), np.clip(scene.shift.imag / 48., -1., 1.),
-                      float("complete" in scene.signals), min(1., len(scene.motion) / 16.),
+                      float("map_cleared" in scene.signals), min(1., len(scene.motion) / 16.),
                       *(previous[:PRE_BAR_ACTION_DIM] if previous is not None else np.zeros(PRE_BAR_ACTION_DIM)),
                       *(float(flag in scene.signals) for flag in _SUPPLY_SIGNALS),
                       float(scene.offset is not None),

@@ -181,7 +181,8 @@ class Expedition:
             if changed and zone not in self.seen:
                 if self.kind == "hideout" and not deaths and not self.unfinished:
                     reward["entered"] = 2.
-                    if self.last_clear in self.returned and "activated" in self.stages:
+                    if (self.last_clear in self.returned and "activated" in self.stages
+                            and "portal_entry" in signals):
                         self.cycles += 1
                         self.last_clear = ""
                         reward["cycle"] = 3.
@@ -201,7 +202,8 @@ class Expedition:
                 reward["supplied"]=1.
                 self.supplied=True
             if changed and not deaths:
-                if self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear:
+                if (self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear
+                        and "voluntary_return" in signals):
                     self.returned.add(self.last_clear)
                     reward["return"] = 2.
                 elif self.zone and not self.seen and "hideout" not in self.stages:

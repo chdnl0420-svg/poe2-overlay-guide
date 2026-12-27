@@ -443,6 +443,64 @@ def test_combat_keeps_measured_route_in_model_without_scoring_evasion(tmp_path):
     run.close()
 
 
+def test_cycle_reward_follows_the_two_approved_portal_actions(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"cycle")
+    hub="HideoutA:1"
+    run.book.private_hub=hub
+    screen=np.zeros((576,960,3),np.uint8)
+    def visit(t,zone,kind,signals=(),target=None,at=(410,235)):
+        scene=Scene(kind,(Target(target,at),) if target else (),life=1.,signals=signals)
+        monkeypatch.setattr(run.policy,"choose",lambda *a:int(bool(target)))
+        p=run.offer(screen,scene=scene,captured=t,zone=zone,kind="combat" if kind=="field" else "hideout",
+                    atlas=kind=="field",deaths=0,bound=("move_up",))
+        assert p and (not target or p.action.label==target)
+        run.ack(p,True,t+.04)
+    visit(1.,"MapClear:7","field")
+    visit(2.,"MapClear:7","field",("complete",))
+    visit(3.,"MapClear:7","field",("complete",),"ring")
+    run.unverified(3.6,"MapClear:7",0)
+    visit(5.,hub,"hideout",target="device")
+    assert run.totals["return"]==2. and run.book.cycles==0
+    visit(6.,hub,"atlas",("atlas",),"node")
+    visit(7.,hub,"atlas",("atlas","selected"),"stone",(682,330))
+    visit(8.,hub,"atlas",("atlas","selected","occupied","inserted"),"activate")
+    visit(9.,hub,"hideout",target="ring")
+    visit(10.,hub,"hideout",target="ring")
+    run.unverified(10.25,hub,0)
+    visit(13.,"MapClear:8","field")
+    assert run.totals["cycle"]==3. and run.book.cycles==1
+    assert all((run.log_path.parent/"evidence"/(step+".jpg")).is_file()
+               for step in ("clear_verified","return_verified","cycle_verified"))
+    visit(14.,"MapClear:8","field")
+    assert run.book.cycles==1
+    recorded=[json.loads(r)for r in run.log_path.read_text().splitlines()]
+    assert all(r["action"]=="click/ring" for r in recorded if {"cycle","return"} & r["scores"].keys())
+    run.close()
+
+
+def test_verified_completion_survives_banner_loss_restart_and_does_not_cross_map(tmp_path):
+    from play_runtime.vision_score_scene import _SCREENS,_TARGETS
+    frame=np.full((576,960,3),25,np.uint8)
+    done_index=96+len(_SCREENS)+len(_TARGETS)+6
+    def read(run,t,signals=(),zone="MapA:1"):
+        action=run.offer(frame,scene=Scene("field",life=1.,signals=signals,offset=(68,113)),
+                         captured=t,zone=zone,kind="combat",atlas=True,deaths=0,bound=("move_up",))
+        run.ack(action,True,t+.01)
+        return action
+    run=ScoreRun(tmp_path,FakeEncoder(),"goal")
+    read(run,1.)
+    assert read(run,4.,("complete",)).state[done_index]==0
+    assert read(run,7.,("complete",)).state[done_index]==1
+    gone=read(run,10.)
+    assert gone.state[done_index]==1 and not gone.state[-3]
+    assert run.totals["clear"]==5.
+    run.close()
+    run=ScoreRun(tmp_path,FakeEncoder(),"again")
+    assert read(run,15.).state[done_index]==1 and not run.totals["clear"]
+    assert read(run,18.,zone="MapA:9").state[done_index]==0
+    run.close()
+
+
 def test_separate_verified_frontiers_earn_only_first_progress_per_gate(tmp_path):
     zone="MapSand:3"
     def observe(run,t,i,y):

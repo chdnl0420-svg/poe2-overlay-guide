@@ -49,6 +49,19 @@ def test_new_frontier_reuses_identity_after_pan_back_and_restart(tmp_path):
     assert m.goal is None
 
 
+def test_open_fog_mouth_preserves_a_scoring_surface_for_motion(tmp_path):
+    from play_runtime.vision_survey import wall_observation
+    frame=np.zeros((1351,2560,3),np.uint8)
+    cv2.polylines(frame,[np.array([(1160,985),(1160,550),(1400,550),(1400,985)],np.int32)],
+                  False,(158,131,131),2)
+    cv2.line(frame,(1160,985),(1400,985),(180,139,68),2)
+    m=Survey(tmp_path)
+    m.observe("MapC:5",wall_observation(frame),(0,330))
+    assert m.cost and 310<m.cost.distance<355
+    assert m.cost.gain((0.,40.))>25
+    assert m.cost.gain((0.,-40.))<-25
+
+
 def walls():
     image=np.zeros((284,640),np.uint8)
     rng=np.random.default_rng(33)

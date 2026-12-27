@@ -15,7 +15,7 @@ from . import vision_judge, vision_io_core
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import DEATH_PENALTY, Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
-from .vision_survey import Survey,wall_observation,remaining_distance
+from .vision_survey import Survey,wall_observation,remaining_surface
 from .vision_score_scene import _overlay_crop, ROLL_INDEX
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
                                  TARGET_SLICE, Option, Reader, action_groups, features, options, experience_edge, aim_relation)
@@ -564,13 +564,13 @@ class ScoreRun:
                 if overlay is not None:
                     observed=self.survey.observe(zone,wall_observation(raw),scene.offset,scene.frontiers)
                     cost=self.survey.cost
+                    if cost is None and observed is not None and observed in scene.frontiers:
+                        cost=remaining_surface(overlay[1],observed)
                     self.policy.set_surface(cost)
                     remaining=cost.distance if cost is not None else None
                     if scene.offset is not None or (observed is not None and observed in scene.frontiers):
                         self.reader.frontier=observed
                         self.reader.frontier_misses=0
-                        if remaining is None:
-                            remaining=remaining_distance(overlay[1],observed)
                         scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal)
                     elif observed is not None:
                         scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal,
@@ -631,8 +631,13 @@ class ScoreRun:
         if (transit and transit[0].zone == self.book.zone
                 and 0 < captured - transit[1] <= 20. and not deaths and kind == "hideout"):
             signals.add("voluntary_return")
+        entry=self.ui_actions.get("entered")
+        if (atlas and entry and not deaths and self.book.zone==entry[0].zone==self.book.private_hub
+                and zone!=entry[0].zone and 0<captured-entry[1]<=20.):
+            signals.add("portal_entry")
         if deaths:
             self.ui_actions.pop("early_exit",None)
+            self.ui_actions.pop("entered",None)
         if (scene.screen == "field" and self.pending and self.pending.zone == zone
                 and self.pending.action.label == "button" and "ring" in visible - self.was_open):
             signals.add("new_portal")
@@ -642,6 +647,15 @@ class ScoreRun:
         if self.activation_confirmed(scene, zone, captured):
             signals.add("activated")
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
+        proofs=tuple(k+"_verified" for k in ("clear","return","cycle") if k in scores)
+        if proofs:
+            scene=replace(scene,signals=scene.signals+proofs)
+        if "return" in scores and transit:
+            self.ui_actions["return"]=self.ui_actions.pop("early_exit")
+        if atlas and scene.screen=="field" and zone in self.book.cleared:
+            scene=replace(scene,signals=scene.signals+("map_cleared",),offset=None,remaining=None,goal_id=None)
+            self.policy.set_surface(None)
+            self.policy.distance_enabled=False
         if deaths:
             self.ui_actions.pop("revive",None)
             self.revive_due=False
@@ -854,7 +868,10 @@ class ScoreRun:
 
     def capture_evidence(self, frame, scene, now):
         labels = set(scene.signals) | {t.name for t in scene.targets}
-        if scene.screen == "atlas":
+        verified=next((p for p in ("clear_verified","return_verified","cycle_verified") if p in labels),None)
+        if verified:
+            stage=verified
+        elif scene.screen == "atlas":
             stage = next((s for s in ("activate","inserted","occupied","stone","selected","node") if s in labels),None)
         elif scene.screen in ("stash","death"):
             stage = scene.screen

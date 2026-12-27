@@ -92,6 +92,22 @@ def test_no_invented_item_identity_or_tier(monkeypatch):
     assert len(obs.unidentified_slots) == 2
 
 
+def test_no_cycle_for_a_return_without_portal_or_entry_without_approved_action(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    b=Expedition(tmp_path)
+    b.private_hub="HideoutA:1"
+    for signal in (set(),{"complete"},{"complete"}):
+        b.observe("MapClear:1","combat",True,0,signal)
+    assert b.cleared=={"MapClear:1"}
+    assert "return" not in b.observe("HideoutA:1","hideout",False,0,set())
+    assert not b.returned
+    b.observe("MapClear:1","combat",True,0,set())
+    assert "return" in b.observe("HideoutA:1","hideout",False,0,{"voluntary_return"})
+    for tag in b.hub_events:
+        b.observe("HideoutA:1","hideout",False,0,{tag})
+    assert "cycle" not in b.observe("MapClear:2","combat",True,0,set()) and b.cycles==0
+
+
 def test_only_proved_new_map_closes_cycle_without_repeat_credit(tmp_path):
     from play_runtime.vision_expedition import Expedition
     book = Expedition(tmp_path)
@@ -108,7 +124,7 @@ def test_only_proved_new_map_closes_cycle_without_repeat_credit(tmp_path):
     assert not book.observe("MapPlaza:8", "combat", True, 0, {"not_sampled"})
     assert book.observe("MapPlaza:8", "combat", True, 0, {"complete"})["clear"] > 0
     assert not book.observe("MapPlaza:8", "combat", True, 0, {"complete"})
-    assert book.observe("HideoutShrine:1", "hideout", False, 0, set())["return"] > 0
+    assert book.observe("HideoutShrine:1", "hideout", False, 0, {"voluntary_return"})["return"] > 0
     assert book.cycles == 0
     book.save()
     book = Expedition(tmp_path)
@@ -116,7 +132,7 @@ def test_only_proved_new_map_closes_cycle_without_repeat_credit(tmp_path):
     assert not book.observe("HideoutShrine:1", "hideout", False, 0, set())
     for tag in ("atlas", "selected", "inserted", "activated"):
         book.observe("HideoutShrine:1", "hideout", False, 0, {tag})
-    assert book.observe("MapPlaza:12", "combat", True, 0, set())["cycle"] > 0
+    assert book.observe("MapPlaza:12", "combat", True, 0, {"portal_entry"})["cycle"] > 0
     assert book.cycles == 1
     assert not book.observe("MapPlaza:12", "combat", True, 0, set())
 
