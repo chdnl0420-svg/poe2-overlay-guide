@@ -429,6 +429,46 @@ def test_single_tier_one_gold_offer_requires_a_highlight_coin_exact_amount_and_n
     assert not quote()
 
 
+def test_native_offer_does_not_fall_back_to_a_normalized_quote_for_unrelated_text_or_moved_item():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime.vision_waystone_supply import _native_t1_offer
+    raw=np.zeros((1351,2560,3),np.uint8)
+    reader=SimpleNamespace(original=raw,read_text=lambda *a:[])
+    raw[89,238:764]=150
+    assert not _native_t1_offer(reader,(188,161))
+    raw[180:200,280:320]=190
+    assert not _native_t1_offer(reader,(188,161))
+    assert not _native_t1_offer(reader,(188,189))
+
+
+def test_native_offer_requires_the_original_and_selected_view_to_match(monkeypatch):
+    import cv2
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import vision_waystone_supply as mod
+    raw=np.zeros((1351,2560,3),np.uint8)
+    raw[344:412,467:536]=(1,28,1)
+    view=cv2.resize(raw,(960,576))
+    reader=SimpleNamespace(frame=view,original=raw)
+    monkeypatch.setattr(mod,"_native_t1_offer",lambda r,p:dict(price_gold=5000))
+    assert mod._single_t1_offer(reader,view,(188,161))
+    view[130,194]=255
+    assert not mod._single_t1_offer(reader,view,(188,161))
+
+
+@pytest.mark.parametrize("x",[8,375])
+def test_tier_one_title_rejects_an_extra_quantity_on_either_side(x):
+    import numpy as np
+    import cv2
+    from play_runtime.vision_waystone_supply import _single_item_title
+    chip=np.full((252,526,3),24,np.uint8)
+    chip[11:36,195:335]=200
+    assert _single_item_title(chip)
+    cv2.putText(chip,"Quantity: 2",(x,29),cv2.FONT_HERSHEY_SIMPLEX,.72,(210,210,210),2,cv2.LINE_AA)
+    assert not _single_item_title(chip)
+
+
 def test_available_activated_portal_invalidates_purchase_before_dispatch(tmp_path):
     supply = WaystoneSupply(tmp_path)
     prepare(supply)

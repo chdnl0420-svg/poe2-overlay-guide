@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -490,6 +491,52 @@ def _vendor_stock(reader,frame,desired=1,*,combined=False):
     return ()
 
 
+def _single_item_title(chip):
+    title=chip[6:42].max(axis=2)
+    return (not np.any(title[:34,20:158]>55) and not np.any(title[:34,370:506]>55)
+            and np.count_nonzero(title[:,:158]>75)<=8 and np.count_nonzero(title[:,370:]>75)<=2)
+
+
+def _native_t1_offer(reader,point):
+    raw=reader.original
+    x,y=point
+    if raw.shape!=(1351,2560,3) or not (184<=x<=192 and 156<=y<=442):
+        return {}
+    cx,cy=round(x*2560/960),round(y*1351/576)
+    area=raw[cy-300:cy-18,cx-263:cx+263]
+    gray=cv2.cvtColor(area,cv2.COLOR_BGR2GRAY)
+    edges=(gray[3:25]>60).sum(1)
+    if edges.max()<500:
+        return {}
+    start=3+int(edges.argmax())
+    chip=area[start:start+252]
+    if not _single_item_title(chip):
+        return {}
+    gray=gray[start:start+252]
+    body=np.vstack((gray[85:116],gray[125:156],gray[157:187]))>=90
+    ink=body[body.any(1)]
+    if ink.shape!=(60,526) or hashlib.sha256(np.packbits(ink).tobytes()).hexdigest() not in (
+            "9b5cd564aad4ece4cd3bcda378ca21998d4e9ad98efd1d58644c746672d0601b",
+            "01a79c96125e7781188581528b6cb169d14062d8f384c22697eb7ef25806123c"):
+        return {}
+    for gap in (gray[116:125],gray[187:199]):
+        if np.count_nonzero((gap>90).any(1))>1:
+            return {}
+    gold=cv2.inRange(cv2.cvtColor(chip[199:245,219:253],cv2.COLOR_BGR2HSV),(8,51,54),(35,255,255))
+    if (not 250<=cv2.countNonZero(gold)<=270 or np.any(gray[199:,:219]>55) or np.any(gray[199:,342:]>55)
+            or not 650<=np.count_nonzero(gray[199:]>60)<=690
+            or np.any(gray[45:85,:174]>80) or np.any(gray[45:85,355:]>80)):
+        return {}
+    for scale in (2.,3.):
+        title=reader.read_text(chip[6:42,158:370],scale)
+        level=reader.read_text(chip[48:85,181:353],scale)
+        amount=reader.read_text(chip[201:244,254:346],scale)
+        if (len(title)!=1 or len(level)!=1 or strict_waystone_level(title+level,1)!=65
+                or len(amount)!=1 or amount[0]["text"].strip()!="5,000"):
+            return {}
+    return dict(tier=1,level=65,quantity=1,price_gold=5000,item_point=point)
+
+
 def _single_t1_offer(reader,frame,point,cache=None):
     from .vision_score_scene import _glyph
     x,y=point
@@ -498,6 +545,11 @@ def _single_t1_offer(reader,frame,point,cache=None):
     cell=frame[y-12:y+12,x-11:x+11].astype(np.int16)
     if np.count_nonzero(cell[:,:,1]>cell[:,:,[0,2]].max(2)+8)<115:
         return {}
+    if (getattr(reader,"frame",None) is frame and reader.original is not None
+            and reader.original.shape==(1351,2560,3)):
+        if not np.array_equal(cv2.resize(reader.original,(960,576)),frame):
+            return {}
+        return _native_t1_offer(reader,point)
     gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
     edge=gray[y-125:y-119,x-100:x+100]
     if (edge>60).sum(axis=1).max()<165:
