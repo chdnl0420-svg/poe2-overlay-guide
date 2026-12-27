@@ -253,6 +253,9 @@ class ScoreRun:
             self.ui_actions["entered"] = (offer,now,None)
         if offer.screen == "atlas" and offer.action.label == "activate":
             self.activation = (offer.zone, now, 0)
+            self._dead_ring_zone = ""
+            self._ring_fail_streak = 0
+            self._bad_atlas_nodes.clear()
         if offer.screen == "atlas" and offer.action.label in ("close", "node"):
             self.insertion = None
             self.selection = (offer.zone, now, 0) if offer.action.label == "node" else None
@@ -332,13 +335,13 @@ class ScoreRun:
         return 0.
 
     def verify_insertion(self, scene, zone, captured):
-        if (scene.screen == "hideout" and "activated" in self.book.stages
+        dead_ring = bool(self._dead_ring_zone) and self._dead_ring_zone == zone and self.activation is None
+        if scene.screen == "hideout" and dead_ring:
+            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name != "ring"))
+        elif (scene.screen == "hideout" and "activated" in self.book.stages
                 and not self.book.unfinished
                 and any(t.name == "ring" for t in scene.targets)):
             scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("device", "stash", "waypoint")))
-        elif (scene.screen == "hideout" and self._dead_ring_zone == zone
-                and not ("activated" in self.book.stages and not self.book.unfinished)):
-            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name != "ring"))
         if (scene.screen == "stash" and "inserted" in self.book.stages and "activated" not in self.book.stages):
             scene = replace(scene,targets=tuple(t for t in scene.targets if t.name == "close"))
         if scene.screen != "atlas":
@@ -570,6 +573,7 @@ class ScoreRun:
             self._depleted_streak = 0
             self._dead_ring_zone = ""
             self._ring_fail_streak = 0
+            self._bad_atlas_nodes.clear()
         if self._bad_atlas_nodes:
             self._bad_atlas_nodes = {k: v - 1 for k, v in self._bad_atlas_nodes.items() if v > 1}
         if (scene.screen == "atlas" and zone == self.book.private_hub
@@ -577,13 +581,16 @@ class ScoreRun:
             self._depleted_streak += 1
             if self._depleted_streak >= 2:
                 self.book.mark_depleted()
-        elif "occupied" in scene.signals or "bag_marked" in scene.signals or "supplied" in scene.signals:
+        elif (scene.screen != "atlas" or "occupied" in scene.signals
+                or "bag_marked" in scene.signals or "supplied" in scene.signals):
             self._depleted_streak = 0
+            if "supplied" in scene.signals:
+                self._bad_atlas_nodes.clear()
         self.policy.set_surface(None)
         dt = captured - self.last_frame
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
-        dead_ring = self._dead_ring_zone == zone
+        dead_ring = bool(self._dead_ring_zone) and self._dead_ring_zone == zone and self.activation is None
         supply = (scene.screen=="hideout" and zone==self.book.private_hub and "bag_unmarked" in scene.signals
                   and ("ring" not in visible or dead_ring))
         if supply:
@@ -828,14 +835,15 @@ class ScoreRun:
         self.cut_short = False
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
-            if (not terminal and previous.screen == "hideout" and scene.screen == "hideout"
+            if (not terminal and zone and previous.screen == "hideout" and scene.screen == "hideout"
                     and previous.action.label == "ring" and previous.zone == zone):
                 self._ring_fail_streak += 1
                 if self._ring_fail_streak >= 2:
                     self._dead_ring_zone = zone
-            elif previous.zone != zone:
+            else:
                 self._ring_fail_streak = 0
-                self._dead_ring_zone = ""
+                if previous.zone != zone:
+                    self._dead_ring_zone = ""
             if (not terminal and previous.screen == "atlas" and scene.screen == "atlas"
                     and previous.action.label == "node"
                     and isinstance(previous.action.point, (tuple, list)) and len(previous.action.point) >= 2

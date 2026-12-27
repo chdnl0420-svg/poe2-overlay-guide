@@ -169,6 +169,64 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
             finally:
                 run.close()
 
+    def test_new_activate_with_unfinished_map_preserves_new_ring_before_offer_and_empty_zone_never_matches(self) -> None:
+        frame = np.full((576, 960, 3), 25, np.uint8)
+        with tempfile.TemporaryDirectory() as td:
+            run = self._make_run(td)
+            try:
+                hideout_scene = Scene(
+                    "hideout",
+                    (Target("ring", (510, 250)), Target("stash", (370, 175)), Target("device", (460, 220))),
+                    signals=("bag_unmarked",),
+                )
+                empty_zone_filtered = run.verify_insertion(hideout_scene, "", 9.0)
+                self.assertIn("ring", [t.name for t in empty_zone_filtered.targets])
+
+                run.book.unfinished = "MapCaldera:1"
+                run.book.stages.update(("atlas", "selected", "inserted"))
+                run._dead_ring_zone = "HideoutShrine:1"
+                run._ring_fail_streak = 2
+                act_offer = SimpleNamespace(
+                    screen="atlas",
+                    zone="HideoutShrine:1",
+                    action=Option("click", point=(410, 429), label="activate", duration=0.4),
+                    signals=("atlas", "selected", "occupied"),
+                )
+                run.arm_verification(act_offer, 10.0)
+                first_filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", 11.0)
+                self.assertIn("ring", [t.name for t in first_filtered.targets])
+                run.offer(
+                    frame,
+                    scene=first_filtered,
+                    captured=11.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                second_filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", 12.0)
+                self.assertIn("ring", [t.name for t in second_filtered.targets])
+                run.offer(
+                    frame,
+                    scene=second_filtered,
+                    captured=12.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertIn("activated", run.book.stages)
+
+                run.book.unfinished = ""
+                run._dead_ring_zone = "HideoutShrine:1"
+                dead_after_act = run.verify_insertion(hideout_scene, "HideoutShrine:1", 13.0)
+                self.assertNotIn("ring", [t.name for t in dead_after_act.targets])
+                self.assertIn("stash", [t.name for t in dead_after_act.targets])
+            finally:
+                run.close()
+
 
 if __name__ == "__main__":
     unittest.main()
