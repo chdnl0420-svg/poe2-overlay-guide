@@ -20,9 +20,9 @@ def _braccus_body(frame, name):
     trim = cv2.inRange(hsv, (11, 70, 100), (35, 255, 255))
     cloth = cv2.morphologyEx(cloth, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     _, labels, stats, centers = cv2.connectedComponentsWithStats(cloth)
-    candidates = []
+    candidates, fragments = [], []
     for label, (x, y, w, h, area) in enumerate(stats[1:], 1):
-        if not (15 <= w <= 74 and 17 <= h <= 86 and 195 <= area <= 2450 and .32*w*h < area < .92*w*h):
+        if not (12 <= w <= 75 and 10 <= h <= 96 and 78 <= area <= 2450 and .23*w*h < area < .92*w*h):
             continue
         if x < 7 or y < 7 or x+w+7 > world.shape[1] or y+h+7 > world.shape[0]:
             continue
@@ -33,11 +33,16 @@ def _braccus_body(frame, name):
         box = np.s_[y-7:y+h+7, x-7:x+w+7]
         shape = (labels[box] == label).astype(np.uint8)
         rim = cv2.dilate(shape, np.ones((15, 15), np.uint8)) > shape
-        if np.count_nonzero(trim[box][rim]) >= 12:
+        gold = np.count_nonzero(trim[box][rim])
+        if (15 <= w <= 74 and 17 <= h <= 86 and area >= 195 and area > .32*w*h and gold >= 12):
             candidates.append(point)
             if len(candidates) > 1:
                 return None
-    return candidates[0] if candidates else None
+        elif gold >= 8:
+            fragments.append(point)
+    if candidates:
+        return candidates[0]
+    return fragments[0] if len(fragments) == 1 else None
 
 
 def _rare_name(frame):

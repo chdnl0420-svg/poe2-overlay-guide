@@ -142,3 +142,26 @@ def test_boss_freeze_needs_boss_header_and_repeated_counted_icon_without_small_b
     assert focus.boss_frozen and focus.boss_point is None
     focus.observe(frame, [], None, 0j, 1.6, None)
     assert not focus.boss_frozen
+
+
+def test_partial_boss_garment_requires_motion_and_cannot_replace_a_full_match():
+    from play_runtime.vision_enemy_focus import _braccus_body
+    def sample(partial,full=()):
+        f,h=braccus_scene(full)
+        for x,y in partial:
+            cv2.ellipse(f,(x,y),(8,5),0,0,360,(112,53,124),-1)
+            cv2.rectangle(f,(x+10,y-3),(x+12,y+3),(43,130,174),-1)
+        return f,h
+    tracker=EnemyFocus()
+    for t,x in [(1.,290),(1.2,290),(1.4,305)]:
+        frame,header=sample([(x,167)])
+        tracker.observe(frame,(),None,0j,t,header)
+        if t<1.4:
+            assert tracker.boss_point is None
+    assert tracker.boss_point==(305,167)
+    f,h=sample([(305,167),(590,213)])
+    assert _braccus_body(f,h[1]) is None
+    f,h=sample([(305,167)],[(620,182)])
+    assert abs(_braccus_body(f,h[1])-(620+182j))<5
+    f,h=sample([(476,218)])
+    assert _braccus_body(f,h[1]) is None

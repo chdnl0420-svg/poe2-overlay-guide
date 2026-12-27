@@ -474,16 +474,29 @@ def _lower_stock(supply, items, point, tier, total, frame):
 
 def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zone,captured):
     from . import inventory
-    from .vision_score_scene import Scene, Target
+    from .vision_score_scene import Scene, Target, stash_border_only
+    chat = detail=="채팅 입력창"
     if (supply.tier is None or private_hub is not True or not zone or not zone.startswith("Hideout") or
-            detail not in ("","메뉴 또는 패널","NPC 대화") or frame is not reader.frame or reader.original is None):
+            detail not in ("","메뉴 또는 패널","NPC 대화","채팅 입력창") or frame is not reader.frame or reader.original is None):
         supply.quote = None
         supply.armed_at = -math.inf
-        if not private_hub or zone != supply.zone:
+        if private_hub is not True or zone != supply.zone:
             supply._reset()
             supply.zone = ""
-        return scene
+        return None if chat else scene
     screen = scene.screen if scene is not None else ""
+    if chat:
+        supply.quote = None
+        supply.armed_at = -math.inf
+        if zone!=supply.zone:
+            supply._reset()
+            supply.zone = zone
+        if (screen!="stash" or "personal" not in scene.signals or "covered" in scene.signals
+                or not math.isfinite(captured) or captured<=supply.last_frame):
+            return None
+        close = [t.point for t in scene.targets if t.name=="close" and 282<=t.point[0]<344 and 23<=t.point[1]<54]
+        if len(close)!=1 or not stash_border_only(frame,close[0]):
+            return None
     if supply.portal_available and not supply.pending:
         supply.quote = None
         supply.armed_at = -math.inf
@@ -540,6 +553,8 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             if supply.stash_at == captured:
                 return replace(scene,targets=tuple(t for t in scene.targets if t.name=="close"),
                                signals=scene.signals+(("supply_empty_t1",) if supply.tier==1 else ())+("supply_empty_tier",))
+            if bag is None or bag==0:
+                return replace(scene,targets=())
         else:
             supply.observe(screen,zone,captured)
         return scene

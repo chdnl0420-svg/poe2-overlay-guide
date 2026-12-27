@@ -116,7 +116,7 @@ def test_frame_observer_routes_only_verified_shortage_in_private_hub(tmp_path, m
     floor = Scene("hideout",(Target("device",(410,315)),),inventory_closed=True)
     def inspect(scene,t,private=True):
         return mod.observe_supply_scene(supply,reader,f,scene,None,"",private,ZONE,t)
-    assert inspect(stash,1.) == stash
+    assert not inspect(stash,1.).targets
     assert "supply_empty_t1" in inspect(stash,2.).signals
     assert inspect(floor,3.).targets == (Target("device",(410,315)),)
     assert "supply_check_device" in inspect(floor,3.5).signals
@@ -126,6 +126,48 @@ def test_frame_observer_routes_only_verified_shortage_in_private_hub(tmp_path, m
     assert inspect(floor,5.).targets == (Target("supply_vendor",(681,71)),)
     assert inspect(floor,6.,False) == floor
     assert not supply.begin_purchase(ZONE,4.,(681,71))
+
+
+def test_chat_veto_is_only_resolved_by_an_identified_personal_map_tab_and_stash_border(tmp_path,monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import Scene,Target
+    f=np.full((576,960,3),42,np.uint8)
+    f[402:404,7:306]=95
+    reader=SimpleNamespace(frame=f,original=f)
+    s=WaystoneSupply(tmp_path)
+    close=Target("close",(294,35))
+    stash=Scene("stash",(close,Target("tab",(342,68))),signals=("personal","bag_unmarked"))
+    monkeypatch.setattr(mod,"stash_tier_slot",lambda *a:((41,97),0,None))
+    monkeypatch.setattr(mod,"_bag_stock",lambda *a:(0,41,()))
+    def see(t,obs=stash):
+        return mod.observe_supply_scene(s,reader,f,obs,None,"채팅 입력창",True,ZONE,t)
+    assert not see(1.).targets
+    verified=see(2.)
+    assert "supply_empty_tier" in verified.signals and verified.targets==(close,)
+    assert see(3.,Scene("hideout",inventory_closed=True)) is None
+    assert see(4.,Scene("vendor")) is None
+    f[420:422,10:346]=157
+    assert see(5.) is None
+    covered=Scene("stash",(Target("unread",(155,467)),),signals=("covered",))
+    assert see(5.5,covered) is None
+
+
+def test_chat_during_area_change_invalidates_stock_before_any_stash_target(tmp_path):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import Scene,Target
+    f=np.full((576,960,3),42,np.uint8)
+    f[402:404,7:306]=95
+    reader=SimpleNamespace(frame=f,original=f)
+    s=WaystoneSupply(tmp_path)
+    prepare(s)
+    scene=Scene("stash",(Target("close",(294,35)),),signals=("personal",))
+    assert mod.observe_supply_scene(s,reader,f.copy(),scene,None,"채팅 입력창",True,ZONE,5.) is None
+    assert mod.observe_supply_scene(s,reader,f,scene,None,"채팅 입력창",False,"MapB:12",6.) is None
+    assert not s.zone and s.stash_at<0 and s.device_at<0
 
 
 def test_available_activated_portal_invalidates_purchase_before_dispatch(tmp_path):
