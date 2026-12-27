@@ -1,6 +1,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -480,6 +481,7 @@ class ScoreRun:
                 or not self.book.unfinished or self.book.stages.intersection(("inserted","activated"))):
             return False
         proof = None
+        next_decision = None
         try:
             with self.log_path.open("rb") as source:
                 source.seek(max(0, self.log_path.stat().st_size-2_097_152))
@@ -488,10 +490,17 @@ class ScoreRun:
                 if b'"decision"' not in line:
                     continue
                 row=json.loads(line)
-                if row.get("source")!="score_policy" or row.get("ack") is not True:
+                if row.get("source")!="score_policy":
+                    continue
+                late_transfer = (row.get("reason") == "late_ack" and row.get("action") == "transfer/stone"
+                                 and row.get("screen") == "atlas")
+                if row.get("ack") is not True and not late_transfer:
                     continue
                 if row["t"]<started or row["instance"]!=zone or row["action"]=="click/activate":
                     return False
+                following = next_decision
+                if row.get("ack") is True:
+                    next_decision = row
                 if row.get("screen")!="atlas":
                     continue
                 signals=set(row.get("signals",()))
@@ -500,21 +509,45 @@ class ScoreRun:
                 if row["action"]!="transfer/stone":
                     continue
                 sid=row["session"]
-                if (not proof or proof["session"]!=sid or not 0<proof["t"]-row["t"]<=10.
-                        or not {"atlas","selected"}<=signals or "stone" not in row["labels"]
+                if (not {"atlas","selected"}<=signals or "stone" not in row["labels"]
                         or not re.fullmatch(r"session_\d{8}T\d{6}Z_\d{6}_[0-9a-f]{6}",sid)):
+                    if late_transfer:
+                        continue
+                    return False
+                if not late_transfer and (not proof or proof["session"]!=sid or not 0<proof["t"]-row["t"]<=10.):
                     return False
                 path=self.log_path.parent.parent/"vision_session_history"/(sid+".json")
                 history=json.loads(path.read_text(encoding="utf8"))
                 if (history.get("session_id")!=sid or history.get("mode")!="practice"
                         or tuple(map(int,history["app_version"].split(".")))<(1,1,375)):
                     return False
+                if late_transfer and not self._verified_late_transfer(row, following, history):
+                    continue
                 self.book.stages.update(("atlas","selected","inserted"))
                 self.book.save()
                 return True
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return False
         return False
+
+    @staticmethod
+    def _verified_late_transfer(row, following, history):
+        if (not following or following.get("ack") is not True or following.get("screen") != "atlas"
+                or following.get("session") != row["session"] or following.get("instance") != row["instance"]
+                or not 0 < following["t"] - row["t"] <= 2 or "occupied" in row["signals"]
+                or not {"selected", "occupied"}.issubset(following.get("signals", ()))):
+            return False
+        dispatch = row.get("stages_ms", {}).get("input", -1)
+        elapsed = row.get("capture_to_ack_ms", 0)
+        if not (0 <= dispatch < 800 and 850 <= elapsed <= 2000):
+            return False
+        start = datetime.fromisoformat(history["started_at"]).timestamp()
+        finish = 1000 * (row["t"] - start)
+        clicks = [e for e in history.get("action_events", ()) if isinstance(e, dict)
+                  if e.get("kind") == "click" and e.get("event") == "mouse_left"
+                  and isinstance(e.get("at_ms"), (int, float)) and -5 <= finish - e["at_ms"] < 1000]
+        return (len(clicks) == 1 and isinstance(clicks[0].get("duration_ms"), (int, float))
+                and abs(clicks[0]["duration_ms"] - (elapsed - dispatch)) <= 10)
 
     def activation_confirmed(self, scene, zone, now):
         if self.activation is None:
@@ -1023,7 +1056,14 @@ class ScoreRun:
         if proposal is not self.proposal or proposal is None:
             return
         self.proposal = None
-        if not 0 <= at - proposal.captured < .85:
+        age = at - proposal.captured
+        timings = stages_ms or {}
+        dispatch = timings.get("input", -1)
+        timely_transfer = (approved and .85 <= age <= 2. and proposal.screen in ("stash", "atlas")
+                           and proposal.action.kind == "transfer" and proposal.action.label == "stone"
+                           and 0 <= dispatch < 800 and 0 < timings.get("worker", 0)
+                           and 0 <= age * 1000 - dispatch <= timings["worker"] + 10)
+        if not (0 <= age < .85 or timely_transfer):
             approved, reason = False, "late_ack"
         self._log(proposal, "decision", approved, {}, reason="" if approved else reason,
                   capture_to_ack_ms=round((at-proposal.captured)*1000),stages_ms=stages_ms or {})

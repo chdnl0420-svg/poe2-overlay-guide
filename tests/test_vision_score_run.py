@@ -852,6 +852,57 @@ def test_selection_must_follow_node_click_and_survive_a_second_frame(tmp_path):
     run.close()
 
 
+def test_stone_transfer_keeps_confirmed_worker_receipt_after_ui_aim_delay(tmp_path):
+    from dataclasses import replace
+    from play_runtime.vision_score_scene import Option
+    run = ScoreRun(tmp_path, FakeEncoder(), "transfer")
+    offer = step(run, 1.)
+    for approved, dispatch_ms, at, expected in [(True, 710, 1.86, True), (True, 850, 1.86, False),
+                                                (False, 710, 1.86, False), (True, 710, 4.2, False)]:
+        proposal = replace(offer, action=Option("transfer", label="stone"), screen="atlas")
+        run.proposal = proposal
+        run.pending = None
+        run.ack(proposal, approved, at, stages_ms={"input": dispatch_ms, "worker": 150})
+        assert (run.pending is proposal) == expected
+    run.close()
+
+
+def test_late_transfer_restores_only_with_matching_worker_click_and_empty_to_occupied_slot(tmp_path):
+    from datetime import datetime, timezone
+    run = ScoreRun(tmp_path, FakeEncoder(), "restore")
+    zone = "HideoutA:1"
+    run.book.private_hub = run.book.zone = zone
+    run.book.unfinished = "MapTrial:8"
+    sid = "session_20260101T120000Z_000001_abcd01"
+    folder = tmp_path / "vision_session_history"
+    folder.mkdir()
+    run.log_path.parent.mkdir(exist_ok=True)
+    transfer = dict(t=109.86, session=sid, source="score_policy", event="decision", screen="atlas",
+                    instance=zone, action="transfer/stone", ack=False, reason="late_ack", labels=["stone"],
+                    signals=["atlas", "selected"], stages_ms={"input":710,"worker":150}, capture_to_ack_ms=860)
+    observed = dict(transfer, t=110.6, ack=True, reason="", action="click/close",
+                    signals=["atlas","selected","occupied"])
+    click = dict(at_ms=9800, event="mouse_left", kind="click", duration_ms=149.)
+    def verify(events, result, between=(), after=()):
+        history = dict(session_id=sid, mode="practice", app_version="1.1.417",
+                       started_at=datetime.fromtimestamp(100,timezone.utc).isoformat(), action_events=events)
+        (folder / (sid + ".json")).write_text(json.dumps(history))
+        run.log_path.write_text("".join(json.dumps(r)+"\n" for r in (transfer, *between, result, *after)))
+        return run.restore_insertion(zone, 99.)
+    assert not verify([], observed)
+    assert not verify([dict(click, kind="mouse_curve")], observed)
+    assert not verify([click, click], observed)
+    assert not verify([dict(click, at_ms=10300)], observed)
+    assert not verify([click], dict(observed, signals=["atlas","selected"]))
+    assert not verify([click], dict(observed, session="other"))
+    assert not verify([click], dict(observed, t=117.))
+    rejected = dict(transfer, t=110., action="wait", reason="prediction_stale")
+    duplicate = dict(transfer, t=110.8, signals=["atlas","selected","occupied"])
+    assert verify([click], observed, between=(rejected,), after=(duplicate,))
+    assert not run.totals and not run.book.cycles
+    run.close()
+
+
 def test_existing_insertion_can_recover_only_from_confirmed_current_zone_history(tmp_path):
     run=ScoreRun(tmp_path,FakeEncoder(),"next")
     key="HideoutA:1"
