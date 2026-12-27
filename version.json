@@ -1,5 +1,5 @@
 {
-  "version": "1.1.413",
-  "release_notes": "상단 보스 체력바(내부 이름) 감지 및 앵커 통일, 마나 잔존 사망 화면 부활 인식 복구, 전투 시험 빈 좌표 IndexError 방어 및 예외 트레이스백 로깅",
-  "notes": "v1.1.413 보스 체력바 감지·마나 잔존 사망 복구·IndexError 방어·예외 트레이스백 로깅"
+  "version": "1.1.414",
+  "release_notes": "길찾기 목표 4프레임 깜빡임 유예, 스톨 목표 20스텝 후 45스텝 쿨다운 전환, Landmark 과거 최소거리 1회 재조정 및 route_rl 지속이동 ack_gap 보정",
+  "notes": "v1.1.414 길찾기 목표 유예·스톨 쿨다운 전환·Landmark 접근 보상 복원·route_rl ack_gap 보정"
 }
