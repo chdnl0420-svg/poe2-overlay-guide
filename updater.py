@@ -729,12 +729,12 @@ def launch_installed_overlay(install_dir: Path) -> bool:
         import ctypes
 
         saved_env = dict(os.environ)
-        for k in [k for k in list(os.environ.keys()) if k not in clean_env]:
-            os.environ.pop(k, None)
-        for k, v in clean_env.items():
-            if os.environ.get(k) != v:
-                os.environ[k] = v
         try:
+            for k in [k for k in list(os.environ.keys()) if k not in clean_env]:
+                os.environ.pop(k, None)
+            for k, v in clean_env.items():
+                if os.environ.get(k) != v:
+                    os.environ[k] = v
             try:
                 rc = ctypes.windll.shell32.ShellExecuteW(
                     None,

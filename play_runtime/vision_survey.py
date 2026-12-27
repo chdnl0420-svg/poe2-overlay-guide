@@ -332,6 +332,7 @@ class Survey:
                 self.goal=self.pair_id
             self.cost=cost_surface(mask,origin,(origin[0]+visible[0]/4,origin[1]+visible[1]/4))
             return visible
+        self._switch_cand=None
         if not self.pair:
             return None
         location=self._locate(mask)
