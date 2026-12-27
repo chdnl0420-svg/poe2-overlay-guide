@@ -5347,6 +5347,96 @@ def _score_aim_safe(bot,frame,point,right,panel_veto,*,pool=None,check=None):
             wait((task,))
 
 
+def _should_probe_tab_map_in_hideout(
+    scene,
+    raw_frame,
+    *,
+    private_hub: bool,
+    need_supply: bool,
+    overlay_crop_fn=None,
+) -> bool:
+    if scene is None or getattr(scene, "screen", None) != "hideout":
+        return False
+    if not getattr(scene, "inventory_closed", False):
+        return False
+    visible = {t.name for t in getattr(scene, "targets", ())}
+    if "device" in visible or "ring" in visible:
+        return False
+    if not private_hub and "waypoint" in visible:
+        return False
+    if private_hub and need_supply and "stash" in visible:
+        return False
+    if getattr(scene, "offset", None) is not None or getattr(scene, "supply_offset", None) is not None:
+        return False
+    if overlay_crop_fn is not None and raw_frame is not None and overlay_crop_fn(raw_frame) is not None:
+        return False
+    return True
+
+
+def _maybe_toggle_tab_overlay_map(
+    *,
+    pure_vision_ai: bool,
+    zone_kind: str,
+    screen_check_exc,
+    panel_veto,
+    frame,
+    after: float,
+    tab_map_guard,
+    bot,
+    diag,
+    score_scene=None,
+    raw_frame=None,
+    private_hub: bool = False,
+    need_supply: bool = False,
+    overlay_crop_fn=None,
+) -> Optional[str]:
+    if (
+        not pure_vision_ai
+        or screen_check_exc is not None
+        or (panel_veto is not None and panel_veto(frame))
+        or tab_map_guard is None
+        or not callable(getattr(bot, "count_tab_overlay_wall_pixels_bgr", None))
+    ):
+        return None
+    if overlay_crop_fn is None:
+        try:
+            from .vision_score_scene import _overlay_crop as overlay_crop_fn
+        except Exception:
+            overlay_crop_fn = None
+    if zone_kind in ("field", "combat"):
+        pass
+    elif zone_kind == "hideout":
+        if score_scene is not None:
+            if not _should_probe_tab_map_in_hideout(
+                score_scene,
+                raw_frame,
+                private_hub=private_hub,
+                need_supply=need_supply,
+                overlay_crop_fn=overlay_crop_fn,
+            ):
+                return None
+        elif overlay_crop_fn is not None and overlay_crop_fn(frame) is not None:
+            return None
+    else:
+        return None
+    try:
+        wall_px = bot.count_tab_overlay_wall_pixels_bgr(frame)
+        action = tab_map_guard.evaluate(wall_px, after)
+        if action in ("open", "restore"):
+            tab_res = bot.call_worker("press_key", {"keys": "tab", "holdMs": 45})
+            if isinstance(tab_res, dict) and tab_res.get("ok"):
+                diag.record_input("press_key", duration_ms=45)
+                diag.record_gate(
+                    "tab_overlay_map_restore"
+                    if action == "restore"
+                    else "tab_overlay_map_open"
+                )
+                return action
+    except Exception:
+        pass
+    return None
+
+
 def _score_ui(offer, shot, view, send, *, frames=None):
     from .vision_score_scene import options, tracked_point
     action = offer.action
@@ -6986,6 +7076,21 @@ def _play(
                         diag.record_gate("score_unverified_screen")
                         return
                     scene = score_run.verify_insertion(scene, zone_tracker.instance_key, after)
+                    _maybe_toggle_tab_overlay_map(
+                        pure_vision_ai=pure_vision_ai,
+                        zone_kind=pre_kind,
+                        screen_check_exc=screen_check_exc,
+                        panel_veto=panel_veto,
+                        frame=frame,
+                        after=after,
+                        tab_map_guard=tab_map_guard,
+                        bot=bot,
+                        diag=diag,
+                        score_scene=scene,
+                        raw_frame=score_run.reader.original,
+                        private_hub=score_run.private_hub(zone_tracker.instance_key, after),
+                        need_supply=not score_run.book.supplied,
+                    )
                     def available_controls():
                         bound = set(bindings.values())
                         if scene.screen == "field":
@@ -7508,6 +7613,8 @@ def _play(
                         perf_prev_deaths = _perf_deaths_now
                         _perf_z_name = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
                         _trusted_pre_changed = bool(pre_changed and _perf_z_name and pre_kind != "unknown")
+                        if pre_changed and tab_map_guard is not None:
+                            tab_map_guard.reset_for_zone()
                         if pre_changed or _perf_deaths_delta or pre_kind not in ("field", "combat") or screen_check_exc is not None:
                             interrupt_walk()
                         if _trusted_pre_changed:
@@ -9359,29 +9466,17 @@ def _play(
                             if cur_moves:
                                 hub_recent_moves.append(cur_moves)
 
-                        if (
-                            pure_vision_ai
-                            and zone_kind in ("field", "combat")
-                            and screen_check_exc is None
-                            and (panel_veto is None or not panel_veto(frame))
-                            and tab_map_guard is not None
-                            and callable(getattr(bot, "count_tab_overlay_wall_pixels_bgr", None))
-                        ):
-                            try:
-                                _tab_px = bot.count_tab_overlay_wall_pixels_bgr(frame)
-                                _tab_action = tab_map_guard.evaluate(_tab_px, after)
-                                if _tab_action in ("open", "restore"):
-                                    # Tab 토글 실패가 세션 전체 lost.set()을 오염시키지 않도록 딕셔너리 params 시그니처로 직접 안전 호출
-                                    tab_res = bot.call_worker("press_key", {"keys": "tab", "holdMs": 45})
-                                    if isinstance(tab_res, dict) and tab_res.get("ok"):
-                                        diag.record_input("press_key", duration_ms=45)
-                                        diag.record_gate(
-                                            "tab_overlay_map_restore"
-                                            if _tab_action == "restore"
-                                            else "tab_overlay_map_open"
-                                        )
-                            except Exception:
-                                pass
+                        _maybe_toggle_tab_overlay_map(
+                            pure_vision_ai=pure_vision_ai,
+                            zone_kind=zone_kind,
+                            screen_check_exc=screen_check_exc,
+                            panel_veto=panel_veto,
+                            frame=frame,
+                            after=after,
+                            tab_map_guard=tab_map_guard,
+                            bot=bot,
+                            diag=diag,
+                        )
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
                         if vision_portal_rl is not None:
                             try:
