@@ -241,6 +241,7 @@ class ScorePolicy:
         self.area_start = self.visual_width = 0
         if self.path.exists():
             self._restore(previous_dim,previous_action_dim)
+        self.trace_start=self.updates
 
     @staticmethod
     def _hidden(x, encoder):
@@ -248,6 +249,7 @@ class ScorePolicy:
 
     def begin_area(self, visual_width):
         self.area_start = self.updates
+        self.trace_start=self.updates
         self.visual_width = visual_width
 
     def set_surface(self,cost):
@@ -318,6 +320,25 @@ class ScorePolicy:
             indices = self.rng.integers(len(self.replay), size=12)
             self._train([self.replay[i] for i in indices])
         self.updates += 1
+
+    def learn_terminal(self):
+        if not self.replay or self.updates<=self.trace_start:
+            return 0
+        state,_,total,final,options=self.replay[-1]
+        if len(options):
+            return 0
+        rows=[]
+        for i in range(2,min(4,len(self.replay),self.updates-self.trace_start)+1):
+            x,action,reward,following,choices=self.replay[-i]
+            if not len(choices) or not np.array_equal(following,state):
+                break
+            total=reward+.94*total
+            rows.append((x,action,total,final,options))
+            state=x
+        self.trace_start=self.updates
+        if rows:
+            self._train(rows)
+        return len(rows)
 
     def _train(self, rows):
         x, a, rewards, nx, next_options = zip(*rows)

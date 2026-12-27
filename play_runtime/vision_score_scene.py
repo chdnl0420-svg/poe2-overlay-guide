@@ -668,6 +668,7 @@ class Reader:
         self.frontier = None
         self.frontier_misses = 0
         self.last_life = None
+        self.supply_sample=self.supply_baseline=None
         self.return_label = ""
         self.missing_mark = False
         self.empty_frame = None
@@ -684,6 +685,29 @@ class Reader:
             if self.empty_frame is not None and self.empty_frame is not frame:
                 self.missing_mark = True
             self.empty_frame = frame
+
+    def supply_position(self,raw,device):
+        stash=landmark_offset(raw,"stash")
+        if device is None:
+            return stash
+        waypoint=landmark_offset(raw,"waypoint")
+        if waypoint is None:
+            return stash
+        anchors=np.array([device,waypoint])
+        if stash is not None:
+            delta=stash-anchors
+            if self.supply_sample is not None:
+                reference,old=self.supply_sample
+                if np.max(np.abs(delta-old))>4:
+                    self.supply_baseline=None
+                elif np.linalg.norm(np.subtract(reference,device))>=12:
+                    self.supply_baseline=(old+delta)/2.
+            self.supply_sample=device,delta
+            return stash
+        if self.supply_baseline is not None:
+            projected=anchors+self.supply_baseline
+            if np.linalg.norm(projected[0]-projected[1])<=4:
+                return tuple(map(int,np.rint(projected.mean(axis=0))))
 
     def life_ratio(self, frame, estimate):
         rows = self.region(frame,(15,425,110,452),4.)
@@ -799,7 +823,7 @@ class Reader:
                 return Scene("hideout",points,inventory_closed=True,offset=offset)
             hub = self.hub(frame,kind)
             if private_hub and kind=="hideout" and self.missing_mark:
-                supply = landmark_offset(self.original,"stash") if frame is self.frame else None
+                supply = self.supply_position(self.original,offset) if frame is self.frame else None
                 hub = replace(hub,signals=("bag_unmarked",),supply_offset=supply)
             return replace(hub,inventory_closed=True,offset=offset)
         if detail or kind not in ("field", "combat"):

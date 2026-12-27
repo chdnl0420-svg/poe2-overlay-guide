@@ -713,7 +713,7 @@ class ScoreRun:
                 self.revive_due=True
                 self.totals.update(penalty)
                 self.last_rewards = penalty
-                self._log(last, "terminal_correction", True, penalty)
+                self._log(last, "terminal_correction", True, penalty,prior_steps=self.policy.learn_terminal())
                 self.policy.save()
         changed = (previous and scene.screen=="field" and
                    ((scene.bars and not previous.bars) or scene.life < previous.life-.06))
@@ -772,6 +772,7 @@ class ScoreRun:
                     self.revive_due=True
                 self.last_rewards = dict(self.rewards)
                 self._log(previous, "result", True, self.last_rewards,
+                          prior_steps=self.policy.learn_terminal() if deaths else 0,
                           decision_interval_ms=round((captured-previous.captured)*1000),
                           reassessed=bool(changed and captured-self.ack_time<previous.action.duration))
                 if self.policy.updates % 96 == 0 or terminal:

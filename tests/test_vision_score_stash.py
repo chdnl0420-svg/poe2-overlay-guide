@@ -192,6 +192,25 @@ def test_empty_bag_is_confirmed_by_visible_grid_not_by_closing_inventory(monkeyp
     assert not reader.missing_mark
 
 
+def test_supply_coordinates_require_two_calibrated_landmarks_and_current_agreement(monkeypatch):
+    from play_runtime import vision_score_scene as s
+    r=s.Reader()
+    im=np.zeros((576,960,3),np.uint8)
+    observed={"stash":(22,31),"waypoint":(45,99)}
+    monkeypatch.setattr(s,"landmark_offset",lambda raw,kind:observed[kind])
+    assert r.supply_position(im,(47,-74))==(22,31)
+    observed["stash"]=None
+    assert r.supply_position(im,(47,-74)) is None
+    observed.update(stash=(3,17),waypoint=(26,85))
+    assert r.supply_position(im,(28,-88))==(3,17)
+    observed.update(stash=None,waypoint=(9,87))
+    assert r.supply_position(im,(11,-86))==(-14,19)
+    assert r.supply_position(im,(55,-86)) is None
+    observed["waypoint"]=None
+    assert r.supply_position(im,(11,-86)) is None
+    assert r.supply_position(im,None) is None
+
+
 def test_tab_stash_observation_requires_marker_and_never_becomes_a_click():
     from play_runtime.vision_score_scene import _TEXT,landmark_offset,Scene
     a=np.zeros((1351,2560,3),np.uint8)

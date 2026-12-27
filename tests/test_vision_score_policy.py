@@ -321,6 +321,30 @@ def test_alternative_aim_counts_do_not_dilute_learned_direction_or_other_actions
     assert distribution(extra,1)>.5>distribution(extra,-1)
 
 
+def test_multistep_outcome_updates_preceding_actions_without_crossing_a_gap_or_replaying_reward(tmp_path):
+    a=np.eye(4,dtype=np.float32)
+    s=np.array([.8,.1,.4],np.float32)
+    n=np.array([.7,.1,.6],np.float32)
+    for score in (-12.,5.):
+        p=ScorePolicy(tmp_path/str(score),3,4,seed=29)
+        p.update(s,a[0],0.,-n,a)
+        p.update(s,a[1],0.,n,a)
+        p.update(n,a[2],score,None,None)
+        before=p.values(s,a)
+        assert p.learn_terminal()==1
+        after=p.values(s,a)
+        assert (after[1]-before[1])*score>0
+        assert after[0]==before[0]
+        assert p.updates==3 and len(p.replay)==3 and sum(t[2] for t in p.replay)==score
+        assert p.learn_terminal()==0
+        p.update(s,a[1],0.,n,a)
+        assert p.learn_terminal()==0
+        p.save()
+        fresh=ScorePolicy(tmp_path/str(score),3,4,seed=29)
+        fresh.update(n,a[2],score,None,None)
+        assert fresh.learn_terminal()==0
+
+
 def test_roll_gain_is_learnt_from_observed_motion_and_never_adjusts_active_evasion(tmp_path):
     class Surface:
         def gain(self,delta):
