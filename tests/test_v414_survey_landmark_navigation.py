@@ -97,6 +97,36 @@ class TestV414SurveyLandmarkNavigation(unittest.TestCase):
         self.assertEqual(mark2.observe((246, 0)), 0.0)
         self.assertEqual(mark2.observe((210, 0)), 0.0)
 
+    def test_projected_goal_does_not_replace_the_visible_frontier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run = ScoreRun(Path(td), SimpleNamespace(encode=lambda frame: [0.02] * 96), "frontier")
+            frame = np.full((576, 960, 3), 25, np.uint8)
+            mask = np.zeros((338, 640), np.uint8)
+            zone = "MapPlaza:1"
+            old, new = (42, 0), (240, -70)
+            try:
+                run.reader.bind(frame, frame)
+                run.survey.zone = zone
+                run.survey.pair = ((mask.copy(), (80, 0)), (mask, old))
+                run.survey.pending = run.survey.pair[-1]
+                run.survey.pair_id = 0
+                run.survey.goals = [[0., 0.]]
+                run.reader.frontier = old
+                with mock.patch("play_runtime.vision_score_run._overlay_crop", return_value=(None, mask)), \
+                     mock.patch("play_runtime.vision_score_run.wall_observation", return_value=mask), \
+                     mock.patch.object(run.survey, "_locate", return_value=old), \
+                     mock.patch("play_runtime.vision_survey.registration", return_value=None), \
+                     mock.patch("play_runtime.vision_score_run.remaining_surface", return_value=None):
+                    for step in range(run.survey.SWITCH_STREAK + 1):
+                        offset = run.reader.track_frontier((new,))
+                        run.offer(frame, scene=Scene("field", (), life=1., offset=offset, frontiers=(new,)),
+                                  captured=10. + step, zone=zone, kind="combat", atlas=True,
+                                  deaths=0, bound=("move_right",))
+                    self.assertEqual(new, run.reader.frontier)
+                    self.assertEqual(new, run.survey.pending[1])
+            finally:
+                run.close()
+
     def test_score_run_holds_goal_across_brief_survey_none_flicker_and_clears_after_limit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             enc = SimpleNamespace(encode=lambda frame: [0.02] * 96)
