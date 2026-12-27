@@ -230,6 +230,7 @@ class ScorePolicy:
         self.aim_index=aim_index
         self.chosen_probability = 0.
         self.distance_enabled = True
+        self.action_mask = None
         self.targets = targets
         self.distance = DistanceValue(movement,duration,roll) if movement is not None else None
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
@@ -293,6 +294,15 @@ class ScorePolicy:
             mass=np.bincount(groups,weights=probabilities)
             probabilities=relative*(mass/np.bincount(groups,weights=relative))[groups]
             probabilities/=probabilities.sum(dtype=np.float64)
+        if self.action_mask is not None:
+            mask = np.asarray(self.action_mask, dtype=bool)
+            if mask.shape == (len(probabilities),) and mask.any():
+                probabilities = np.where(mask, probabilities, 0.)
+                total = float(probabilities.sum(dtype=np.float64))
+                if total > 0.:
+                    probabilities = probabilities / total
+                else:
+                    probabilities = mask.astype(np.float64) / float(mask.sum())
         return probabilities
 
     def choose(self, state, actions, advantage=None, context_weight=0.):

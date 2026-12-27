@@ -811,7 +811,36 @@ class ScoreRun:
             adjustment = self.interface.estimate(scene.screen,scene.signals,
                                                  (t.name for t in scene.targets),
                                                  (self._name(c) for c in choices))
-        index = self.policy.choose(state, vectors, *adjustment)
+        allowed_mask = None
+        if (scene.screen == "field" and atlas and not deaths
+                and not scene.bars and self.enemy <= 0 and captured - self.last_danger >= 2.0):
+            has_move = any(
+                c.kind == "play" and c.keys and all(k.startswith("move_") for k in c.keys)
+                for c in choices
+            )
+            if has_move:
+                allow_flask = scene.life < .90
+                allow_attack = bool(scene.motion)
+                mask = [
+                    c.kind == "click"
+                    or (c.keys == ("flask",) and allow_flask)
+                    or (
+                        c.kind == "play"
+                        and c.keys
+                        and all(
+                            k.startswith("move_") or (allow_attack and k == "mouse_right")
+                            for k in c.keys
+                        )
+                    )
+                    for c in choices
+                ]
+                if any(mask):
+                    allowed_mask = mask
+        self.policy.action_mask = allowed_mask
+        try:
+            index = self.policy.choose(state, vectors, *adjustment)
+        finally:
+            self.policy.action_mask = None
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               self.policy.chosen_probability, len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
