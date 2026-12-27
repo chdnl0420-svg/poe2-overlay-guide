@@ -297,9 +297,9 @@ class ScorePolicy:
         if self.action_mask is not None:
             mask = np.asarray(self.action_mask, dtype=bool)
             if mask.shape == (len(probabilities),) and mask.any():
-                probabilities = np.where(mask, probabilities, 0.)
+                probabilities = np.where(mask, probabilities, 0.).astype(np.float64)
                 total = float(probabilities.sum(dtype=np.float64))
-                if total > 0.:
+                if np.isfinite(total) and total > 0.:
                     probabilities = probabilities / total
                 else:
                     probabilities = mask.astype(np.float64) / float(mask.sum())

@@ -189,6 +189,7 @@ class TestV412PeacefulExplore(unittest.TestCase):
         from play_runtime.vision_session import _VISION_HOLD_LEASE_MS, _WalkWire, _score_walk_zone_key
 
         self.assertEqual(_score_walk_zone_key("칼데라", "MapCaldera:2068450017"), "칼데라")
+        self.assertEqual(_score_walk_zone_key("  ", "MapCaldera:2068450017"), "MapCaldera:2068450017")
         self.assertEqual(_score_walk_zone_key("", "MapCaldera:2068450017"), "MapCaldera:2068450017")
 
         with tempfile.TemporaryDirectory() as td:

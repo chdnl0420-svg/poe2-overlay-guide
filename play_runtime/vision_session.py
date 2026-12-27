@@ -5277,7 +5277,7 @@ def _build_combat_exam_ack_metrics(scene):
 
 
 def _score_walk_zone_key(perf_zone_name, instance_key):
-    return perf_zone_name or instance_key
+    return str(perf_zone_name or "").strip() or str(instance_key or "").strip()
 
 
 def _score_decision(run,frame,**context):
