@@ -144,6 +144,34 @@ class TestV413BossBarDetection(unittest.TestCase):
             self.assertIn("IndexError", content)
             self.assertIn("Traceback", content)
 
+    def test_build_combat_exam_observation_handles_empty_or_short_option_point_without_index_error(self) -> None:
+        from play_runtime.vision_score_scene import Option
+        from play_runtime.vision_session import _build_combat_exam_observation
+
+        scene = Scene("field", (), life=1.0, mana=1.0, bars=())
+        run_stub = SimpleNamespace(enemy=0.8)
+
+        for opt in (
+            Option("play", ("move_down",), point=()),
+            Option("play", ("flask",), point=()),
+            Option("wait", (), point=()),
+            SimpleNamespace(point=(100,)),
+        ):
+            count, bar_count, target_xy = _build_combat_exam_observation(
+                scene, run_stub, SimpleNamespace(action=opt)
+            )
+            self.assertEqual(count, 1)
+            self.assertEqual(bar_count, 0)
+            self.assertIsNone(target_xy)
+
+        valid_opt = Option("play", ("mouse_right",), point=(512, 300))
+        count2, bar_count2, target_xy2 = _build_combat_exam_observation(
+            scene, run_stub, SimpleNamespace(action=valid_opt)
+        )
+        self.assertEqual(count2, 1)
+        self.assertEqual(bar_count2, 0)
+        self.assertEqual(target_xy2, (round(512 / 960.0, 4), round(300 / 576.0, 4)))
+
 
 if __name__ == "__main__":
     unittest.main()

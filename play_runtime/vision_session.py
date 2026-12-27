@@ -5261,7 +5261,12 @@ def _build_combat_exam_observation(scene, score_run, decision):
     if bars_now:
         near_bar = min(bars_now, key=lambda b: abs(b[0] - 480) + abs(b[1] - 288))
         perf_target_xy = (round(near_bar[0] / 960.0, 4), round(near_bar[1] / 576.0, 4))
-    elif count > 0 and decision is not None and decision.action.point is not None:
+    elif (
+        count > 0
+        and decision is not None
+        and isinstance(decision.action.point, (tuple, list))
+        and len(decision.action.point) >= 2
+    ):
         perf_target_xy = (
             round(decision.action.point[0] / 960.0, 4),
             round(decision.action.point[1] / 576.0, 4),
