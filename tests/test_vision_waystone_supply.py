@@ -189,6 +189,53 @@ def test_vendor_navigation_uses_map_name_for_movement_but_never_for_clicks(tmp_p
     assert view.offset==(-6,120) and view.targets==(source.Target("supply_vendor",(300,240)),)
 
 
+def test_real_korean_vendor_menu_takes_priority_over_normal_hud_and_never_selects_other_services(tmp_path,monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import vision_waystone_supply as mod,vision_score_scene as source
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=SimpleNamespace(frame=frame,original=frame)
+    s=WaystoneSupply(tmp_path)
+    prepare(s)
+    floor=source.Scene("hideout",inventory_closed=True)
+    rows=[dict(text="도리아니",x=417,y=388,w=33,h=12),dict(text="아이템 구입 및 판매",x=495,y=500,w=64,h=9),
+          dict(text="패시브 스킬 반환",x=504,y=460,w=55,h=9),dict(text="떠나기",x=538,y=526,w=21,h=9)]
+    monkeypatch.setattr(mod,"_dialog_rows",lambda *a:rows)
+    monkeypatch.setattr(mod,"doryani_target",lambda *a:(432,176))
+    def observe(t):
+        return mod.observe_supply_scene(s,reader,frame,floor,None,"",True,ZONE,t)
+    scene=observe(5.)
+    assert scene.screen=="vendor_dialog"
+    assert scene.targets==(source.Target("supply_shop",(527,504)),)
+    assert {c.label for c in source.options(scene,("move_up",)) if c.kind!="wait"}=={"supply_shop"}
+    rows.pop(1)
+    assert not observe(6.).targets
+    monkeypatch.setattr(mod,"_dialog_rows",lambda *a:None)
+    assert observe(7.).screen=="vendor_dialog" and not observe(8.).targets
+
+
+def test_overhead_title_without_dialog_edges_does_not_mask_hideout(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import inventory,vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import _glyph
+    frame=np.full((576,960,3),20,np.uint8)
+    name=_glyph(38,"0 0 0 7e7911008 400929008 400905008 407905808 7e4105008 4121008 7d391c8 ff0101008 101008 0 0")
+    frame[215:229,505:543]=name[:,:,None]
+    monkeypatch.setattr(inventory,"_dialog_exit_point",lambda f:None)
+    def read(f,box,scale):
+        if box[0]<505:
+            return [dict(text="도리아니",x=11,y=8,w=33,h=12)]
+        return [dict(text="아이템 구입 및 판매",x=25,y=33,w=64,h=9),dict(text="떠나기",x=68,y=58,w=21,h=9)]
+    reader=SimpleNamespace(region=read)
+    assert mod._dialog_rows(reader,frame)==()
+    frame[239,386:650]=5
+    assert mod._dialog_rows(reader,frame)==()
+    frame[371,386:650]=40
+    assert len(mod._dialog_rows(reader,frame))==3
+    assert mod._dialog_rows(SimpleNamespace(region=lambda *a:[]),frame) is None
+
+
 def test_available_activated_portal_invalidates_purchase_before_dispatch(tmp_path):
     supply = WaystoneSupply(tmp_path)
     prepare(supply)

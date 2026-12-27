@@ -287,6 +287,26 @@ def test_codex_reads_only_public_play_status_and_recent_log(tmp_path, monkeypatc
     assert "error" in server.handle_request(dict(id=8, method="tools/call", params=dict(name="removed_legacy_cmd", arguments=dict(command="anything"))))
 
 
+def test_play_status_reads_live_session_metrics_in_one_snapshot(tmp_path,monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA",str(tmp_path))
+    root=tmp_path/"Poe2Guide"/"training"
+    root.mkdir(parents=True)
+    server=Poe2GuideMCPServer(base_dir=tmp_path)
+    status=dict(running=True,state="running",stage="running",mode="practice",inputs=dict(frames=777),
+                updated_at="2026-12-28T00:31:48+09:00",score_policy=dict(instance="HideoutShrine:1",
+                action="move_down",device_tier=1,deaths=6,cleared=2,returned=1,cycles=1,updates=42585,secret="hidden"))
+    file=root/"vision_session_status.json"
+    file.write_text(json.dumps(status),encoding="utf8")
+    out=server._play_status()
+    assert out["running"] and out["frames"]==777 and out["deaths"]==6
+    assert out["currentZone"]=="HideoutShrine:1" and out["updatedAt"]==status["updated_at"]
+    assert out["expedition"]["cycles"]==1 and out["expedition"]["updates"]==42585
+    assert "hidden" not in str(out)
+    file.write_text(json.dumps(dict(status,running=False,state="stopped")),encoding="utf8")
+    stopped=server._play_status()
+    assert stopped["stage"]=="stopped" and not stopped["running"]
+
+
 def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(tmp_path):
     import time
     from concurrent.futures import ThreadPoolExecutor

@@ -11,6 +11,7 @@ import numpy as np
 
 
 _WAYSTONE_LEVELS = (65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80)
+_SHOP_NAMES = {"아이템구입및판매","구매및판매","아이템구매및판매","구매또는판매","buyorsellitems"}
 
 
 def strict_waystone_level(lines,tier):
@@ -230,8 +231,7 @@ class WaystoneSupply:
             point = _unique_point(rows, {"도리아니", "doryani"}, (65,45,890,435))
             return (Target("supply_vendor", point),) if point else ()
         if screen == "vendor_dialog" and merchant_confirmed is True:
-            point = _unique_point(rows, {"구매및판매","아이템구매및판매","구매또는판매","buyorsellitems"},
-                                  (65,50,890,460))
+            point = _unique_point(rows, _SHOP_NAMES, (65,50,890,538))
             return (Target("supply_shop", point),) if point else ()
         if (screen != "vendor" or merchant_confirmed is not True or purchase_tab is not True or
                 other_cost is not False or captured - self.device_at > 180. or
@@ -376,12 +376,39 @@ def _absolute_rows(reader,frame,box):
 
 def _dialog_rows(reader,frame):
     from .inventory import _dialog_exit_point
+    from .vision_score_scene import _glyph
+    name = _glyph(38,"0 0 0 7e7911008 400929008 400905008 407905808 7e4105008 4121008 7d391c8 ff0101008 101008 0 0")
+    gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    scores = cv2.matchTemplate(cv2.threshold(gray,88,255,cv2.THRESH_BINARY)[1],name,cv2.TM_CCOEFF_NORMED)
+    _,confidence,_,(x,y) = cv2.minMaxLoc(scores)
+    framed=False
+    if confidence>=.58 and 119<=x<=800 and 35<=y<=413:
+        panel=gray[y:y+163,x-119:x+145].astype(np.int16)
+        edges=(np.abs(np.diff(panel,axis=0))>8).mean(axis=1)
+        framed=(np.count_nonzero(edges[21:27]>.71)>=2 and np.count_nonzero(edges[153:162]>.78)>=2
+                and np.mean(panel[40:141,11:255]<55)>.86)
+    if framed:
+        title = _absolute_rows(reader,frame,(x-9,y-7,x+49,y+22))
+        speaker = _unique_point(title,{"도리아니"},(x+13,y+1,x+25,y+14))
+        if not speaker:
+            return None
+        box=x+55,y+81,x+160,y+155
+        rows=_absolute_rows(reader,frame,box)
+        shop=_unique_point(rows,_SHOP_NAMES,(x+105,y+113,x+120,y+124))
+        leave=_unique_point(rows,{"떠나기"},(x+126,y+138,x+142,y+150))
+        if not shop or not leave or not 20<=leave[1]-shop[1]<=30:
+            return None
+        check=[dict(r,x=r["x"]+box[0],y=r["y"]+box[1]) for r in reader.region(frame,box,3.)]
+        second=_unique_point(check,_SHOP_NAMES,box)
+        if second and math.dist(shop,second)<=2:
+            return title+rows
+        return None
     if _dialog_exit_point(frame) is None:
         return ()
     box = (200,76,764,485)
     rows = _absolute_rows(reader,frame,box)
     speaker = _unique_point(rows,{"도리아니","doryani"},box)
-    shop = _unique_point(rows,{"아이템구매및판매","구매및판매","구매또는판매","buyorsellitems"},box)
+    shop = _unique_point(rows,_SHOP_NAMES,box)
     if speaker and shop and abs(speaker[0]-shop[0]) <= 125 and 10 <= shop[1]-speaker[1] <= 200:
         return rows
     return ()
@@ -561,17 +588,6 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
     if supply.zone != zone or (captured-supply.stash_at > 180. and not supply.pending):
         supply.observe(screen,zone,captured)
         return scene
-    if screen == "hideout" and scene.inventory_closed and not detail:
-        supply.observe(screen,zone,captured)
-        supply.shop_at = -math.inf
-        if captured-supply.device_at > 180. and not supply.pending:
-            return replace(scene,targets=tuple(t for t in scene.targets if t.name=="device"),
-                           signals=scene.signals+("supply_check_device",))
-        if not supply.pending:
-            point = doryani_target(frame,reader,supply,captured)
-            return replace(scene,targets=(Target("supply_vendor",point),) if point else (),
-                           offset=landmark_offset(reader.original,"doryani"),signals=scene.signals+("supply_seek_vendor",))
-        return scene
     if screen not in ("","hideout","stash","vendor","vendor_dialog"):
         supply.observe(screen,zone,captured)
         return scene
@@ -620,10 +636,21 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         return Scene("vendor",targets,signals=(f"supply_lower_tier_{lower}",) if lower else ())
     if scene is None or screen in ("hideout","vendor_dialog"):
         rows = _dialog_rows(reader,frame)
-        if rows:
-            targets = supply.observe("vendor_dialog",zone,captured,merchant_confirmed=True,rows=rows)
+        if rows or rows is None:
+            targets = supply.observe("vendor_dialog",zone,captured,merchant_confirmed=bool(rows),rows=rows or ())
             if targets:
                 supply.dialog_at = captured
             return Scene("vendor_dialog",targets)
+    if screen == "hideout" and scene.inventory_closed and not detail:
+        supply.observe(screen,zone,captured)
+        supply.shop_at = -math.inf
+        if captured-supply.device_at > 180. and not supply.pending:
+            return replace(scene,targets=tuple(t for t in scene.targets if t.name=="device"),
+                           signals=scene.signals+("supply_check_device",))
+        if not supply.pending:
+            point = doryani_target(frame,reader,supply,captured)
+            return replace(scene,targets=(Target("supply_vendor",point),) if point else (),
+                           offset=landmark_offset(reader.original,"doryani"),signals=scene.signals+("supply_seek_vendor",))
+        return scene
     supply.observe(screen,zone,captured)
     return scene

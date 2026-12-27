@@ -276,16 +276,25 @@ class Poe2GuideMCPServer:
         rest_sched = vision_status.get("rest_schedule")
         if not isinstance(rest_sched, dict):
             rest_sched = {}
-        active = bool(vision_status.get("active", False))
+        active = vision_status.get("running", vision_status.get("active")) is True
+        inputs = vision_status.get("inputs")
+        inputs = inputs if isinstance(inputs, dict) else {}
+        score = vision_status.get("score_policy")
+        score = score if isinstance(score, dict) else {}
+        expedition = {name: score[name] for name in ("cleared", "returned", "cycles", "updates",
+                      "discoveries", "device_tier", "atlas_points", "atlas_allocated")
+                      if type(score.get(name)) is int and score[name] >= 0}
         return {
             "version": load_version_config(self.base_dir)["version"],
             "running": active,
             "pureVisionAi": bool(vision_status.get("pure_vision_ai", True)),
             "mode": str(vision_status.get("mode") or ("vision_practice" if active else "idle")),
-            "stage": str(vision_status.get("stage") or ""),
-            "currentZone": str(vision_status.get("zone") or ""),
-            "frames": int(vision_status.get("frames", 0) or 0),
-            "deaths": int(vision_status.get("deaths", 0) or 0),
+            "stage": str(vision_status.get("state") or vision_status.get("stage") or ""),
+            "currentZone": str(vision_status.get("zone") or score.get("instance") or ""),
+            "frames": int(inputs.get("frames", vision_status.get("frames", 0)) or 0),
+            "deaths": int(score.get("deaths", vision_status.get("deaths", 0)) or 0),
+            "updatedAt": str(vision_status.get("updated_at") or ""),
+            "expedition": expedition,
             "resting": bool(rest_sched.get("resting", False)),
             "restRemainingSec": int(rest_sched.get("rest_remaining_sec", 0) or 0),
             "nextRestInSec": int(rest_sched.get("next_rest_in_sec", 0) or 0),
