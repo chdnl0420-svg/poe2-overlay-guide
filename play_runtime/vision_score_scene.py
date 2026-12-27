@@ -966,6 +966,10 @@ class Reader:
                                 for row in self.region(frame, (420,1,540,36), 4.))
                 if title in ("순간이동", "waypoint", "teleport"):
                     return self.waypoint(frame, cursor)
+                if title=="아틀라스스킬" and kind=="hideout" and private_hub and detail in ("","메뉴 또는 패널"):
+                    close=_close_button(frame,(585,5,632,43))
+                    if close:
+                        return Scene("atlas_tree",(Target("close",close),),signals=("atlas_close_ready",))
                 if title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
                     obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                     return self.atlas(frame, obs, cursor)

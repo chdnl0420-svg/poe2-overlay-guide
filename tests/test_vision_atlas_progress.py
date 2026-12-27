@@ -194,6 +194,51 @@ def test_proven_unsent_atlas_allocation_releases_reservation_before_next_observa
     assert not p.cancel_unsent() and p.pending is not None
 
 
+def test_visible_korean_tree_survives_recheck_and_restart_without_points(monkeypatch):
+    from play_runtime import vision_score_scene as vision,vision_atlas_mapping as mapping
+    f=np.zeros((576,960,3),np.uint8)
+    reader=vision.Reader()
+    reader.bind(f,f,1.)
+    monkeypatch.setattr(mapping,"_detect_atlas_top_chrome",lambda *args:True)
+    monkeypatch.setattr(mapping,"_detect_inventory_panel_header",lambda *a,**k:False)
+    monkeypatch.setattr(vision,"_close_button",lambda frame,box:(600,14))
+    def region(frame,box,scale):
+        return [row("아틀라스 스킬",33,12,53,10)] if box==(420,1,540,36) else []
+    monkeypatch.setattr(reader,"region",region)
+    actual=reader.read(f,"hideout","",None,False,False,private_hub=True)
+    assert actual and actual.screen=="atlas_tree" and actual.targets==(vision.Target("close",(600,14)),)
+    assert reader.read(f,"hideout","",None,False,False,private_hub=False) is None
+    p=AtlasProgress()
+    assert p.panel(reader,f,actual,None,"") is actual and not p.requested
+    assert {a.label for a in vision.options(actual,())}=={"","close","close_atlas_tree"}
+    p.requested=True
+    p._missing_since=1.
+    checked=p.panel(reader,f,actual,None,"")
+    assert checked and checked.targets==actual.targets and not p.offered and p.points is None
+    assert p._missing_since is None
+    monkeypatch.setattr(reader,"region",lambda f,b,s:region(f,b,s) if b[0] else [row("남은 포인트: 2",450,31)])
+    assert p.panel(reader,f,actual,None,"").screen=="atlas_tree" and p.points==2
+    monkeypatch.setattr(reader,"region",region)
+    monkeypatch.setattr(vision,"_close_button",lambda *args:None)
+    assert reader.read(f,"hideout","",None,False,False,private_hub=True) is None
+    reader.close()
+
+
+def test_pending_tree_does_not_hide_the_verified_world_screen():
+    from types import SimpleNamespace
+    from play_runtime.vision_score_scene import Scene,Target
+    p=AtlasProgress()
+    p.requested=True
+    f=np.zeros((576,960,3),np.uint8)
+    actual=Scene("atlas",(Target("node",(482,100)),Target("close",(600,16))),signals=("atlas",))
+    reader=SimpleNamespace(region=lambda *args: [row("세계",472,11)])
+    assert p.panel(reader,f,None,None,"메뉴 또는 패널") is None
+    assert p.requested
+    assert p.panel(reader,f,actual,None,"메뉴 또는 패널")==actual
+    assert not p.requested and not p.allocated and p.points is None
+    assert not p.accepted((482,100))
+
+
 def test_unopened_tree_returns_to_verified_hideout_and_keeps_hotkey_checked(monkeypatch):
     from play_runtime import vision_atlas_progress as progress
     from play_runtime.vision_score_scene import Scene

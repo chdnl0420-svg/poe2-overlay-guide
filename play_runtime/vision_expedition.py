@@ -154,7 +154,7 @@ class Expedition:
         self.cleared = set(data.get("cleared", ()))
         self.returned = set(data.get("returned", ()))
         self.stages = set(data.get("stages", ()))
-        self.paid_stages = set(data.get("paid_stages", self.stages)).intersection((*self.hub_events, "supplied"))
+        self.paid_stages = set(data.get("paid_stages", self.stages)).intersection((*self.hub_events, "supplied", "repeat_map"))
         self.supplied = data.get("supplied",False)
         if self.supplied:
             self.paid_stages.add("supplied")
@@ -256,6 +256,11 @@ class Expedition:
         elif "not_sampled" not in signals:
             self.streak = self.streak + 1 if "complete" in signals else 0
         if atlas:
+            if (changed and zone in self.seen and self.kind=="hideout" and self.zone==self.private_hub
+                    and zone==self.unfinished==self.overtime_return and not deaths
+                    and "portal_entry" in signals and "repeat_map" not in self.paid_stages):
+                reward["repeat_map"]=-.3
+                self.paid_stages.add("repeat_map")
             if changed and zone not in self.seen:
                 valid_entry = (self.kind=="hideout" and self.zone==self.private_hub and not deaths and "activated" in self.stages
                                and "portal_entry" in signals and self.slot_tier==self.desired_tier)
@@ -316,7 +321,7 @@ class Expedition:
                         stage_changed = True
                         break
             if zone==self.private_hub and not self.supplied and "supplied" in signals:
-                if not self.unfinished and "supplied" not in self.paid_stages:
+                if (not self.unfinished or self.unfinished==self.overtime_return) and "supplied" not in self.paid_stages:
                     reward["supplied"]=1.
                     self.paid_stages.add("supplied")
                 self.supplied=True

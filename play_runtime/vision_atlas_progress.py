@@ -171,6 +171,11 @@ class AtlasProgress:
         header = reader.region(frame,(0,0,960,96),2.)
         rows = list(header)
         short = [r for r in header if _short_title(r)]
+        if (not short and scene is not None and scene.screen=="atlas_tree"
+                and not any(_text(r) in _TITLES or _text(r) in _OPEN for r in header)):
+            center=reader.region(frame,(420,1,540,36),4.)
+            short=[dict(r,x=r["x"]+420,y=r["y"]+1) for r in center if _text(r)=="아틀라스스킬"]
+            rows.extend(short)
         close = _close_button(frame,(585,5,632,43)) if len(short)==1 else None
         if cursor and any(_POINTS.fullmatch(_text(r)) for r in header):
             x,y=cursor
@@ -183,6 +188,10 @@ class AtlasProgress:
                         rows.append(item)
         observation=self.observe(frame,rows,cursor,short_title=bool(close))
         if not observation.tree_open:
+            if scene is not None and scene.screen=="atlas" and "atlas" in scene.signals:
+                self.requested=False
+                self._missing_since=None
+                return scene
             if scene is not None and scene.screen == "hideout" and scene.inventory_closed and not detail:
                 now = time.monotonic()
                 if self._missing_since is None:

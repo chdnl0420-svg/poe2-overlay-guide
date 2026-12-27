@@ -607,6 +607,66 @@ def test_staying_on_same_hub_stage_costs_time_not_button_count(tmp_path):
     run.close()
 
 
+@pytest.mark.parametrize("screen",["atlas_tree","stash"])
+@pytest.mark.parametrize("gap",[False,True])
+def test_repeat_closed_panel_costs_only_the_original_opening_after_actual_return(tmp_path,monkeypatch,screen,gap):
+    run=ScoreRun(tmp_path,FakeEncoder(),"panel-trip")
+    zone=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    f=np.zeros((576,960,3),np.uint8)
+    floor=Scene("hideout",(Target("stash",(473,205)),) if screen=="stash" else (),
+                signals=("atlas_check_available",),inventory_closed=True)
+    panel=Scene(screen,(Target("close",(600,15)),))
+    def step(t,view,index):
+        monkeypatch.setattr(run.policy,"choose",lambda *args:index)
+        p=run.offer(f,scene=view,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
+        run.ack(p,True,t+.03)
+    def roundtrip(t,changed=False):
+        step(t,floor,2 if screen=="stash" else 1)
+        if gap:run.unverified(t+.18,zone,0)
+        view=Scene(screen,panel.targets,signals=("stock",)) if changed else panel
+        step(t+1.,view,1)
+        if gap:run.unverified(t+1.3,zone,0)
+        step(t+3.,floor,0)
+    roundtrip(1.)
+    assert not run.totals["repeat_view"]
+    roundtrip(5.)
+    loss=run.totals["repeat_view"]
+    assert loss<0
+    roundtrip(9.,True)
+    run.recover(zone,12.15,"focus_lost")
+    roundtrip(13.,True)
+    assert run.totals["repeat_view"]==loss
+    run.close()
+    records=[json.loads(row) for row in run.log_path.read_bytes().splitlines()]
+    assert [r["captured"] for r in records if "repeat_view" in r["scores"]]==[5.]
+    assert not [r for r in records if r["captured"] in (5.,6.) and "delay" in r["scores"]]
+
+
+def test_verified_progress_in_hideout_does_not_cost_delay_or_reward_retracing(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"approach")
+    zone=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.closest[zone]=8.
+    monkeypatch.setattr(run.policy,"choose",lambda *args:1)
+    def take(t,y):
+        p=run.offer(np.full((576,960,3),25,np.uint8),scene=Scene("hideout",offset=(0,y)),
+                    captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=("move_up",))
+        run.ack(p,True,t+.02)
+    take(1.,68)
+    take(2.,43)
+    assert not run.last_rewards
+    take(3.,68)
+    assert run.last_rewards["delay"]<0
+    take(4.,43)
+    assert not run.last_rewards
+    take(5.,43)
+    assert run.last_rewards["delay"]<0 and not run.totals["approach"]
+    take(6.,-30)
+    assert run.last_rewards["delay"]<0
+    run.close()
+
+
 def test_empty_panel_round_trip_has_cost_no_rewards_for_reopening(tmp_path):
     run = ScoreRun(tmp_path,FakeEncoder(),"round_trip")
     run.book.private_hub = "HideoutA:1"
@@ -1833,6 +1893,29 @@ def test_only_observed_supply_advance_counts_and_does_not_force_a_hub_input(tmp_
     assert run.totals["approach"]==before
     assert run.landmark.previous==(0,7)
     run.close()
+
+
+@pytest.mark.parametrize("receipt,approved",[(True,True),(False,True),(True,False)])
+def test_vendor_supply_after_overtime_credits_only_the_verified_original_payment(tmp_path,monkeypatch,receipt,approved):
+    run=ScoreRun(tmp_path,FakeEncoder(),"supply")
+    key=run.book.private_hub=run.book.zone="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.overtime_return=run.book.unfinished="MapD:1"
+    def visit(t,targets=(),signals=()):
+        monkeypatch.setattr(run.policy,"choose",lambda *args:int(bool(targets)))
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=Scene("vendor",targets,signals=signals),
+                         zone=key,kind="hideout",atlas=False,deaths=0,captured=t,bound=())
+    purchase=visit(1.,(Target("buy_t1",(98,118)),))
+    run.ack(purchase,approved,1.1)
+    waiting=visit(2.)
+    run.ack(waiting,True,2.1)
+    proof=("supplied","purchase_verified","purchased_tier_1") if receipt else ()
+    visit(3.,signals=proof)
+    visit(4.,signals=proof)
+    run.close()
+    rows=[json.loads(row) for row in run.log_path.read_bytes().splitlines()]
+    paid=[(r["action"],r["scores"]["supplied"]) for r in rows if "supplied" in r["scores"]]
+    assert paid==([("transfer/buy_t1",1.)] if receipt and approved else [])
 
 
 @pytest.mark.parametrize("unfinished", ["", "MapD:1"])

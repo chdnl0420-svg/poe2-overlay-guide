@@ -155,6 +155,22 @@ def test_first_finished_attempts_update_the_reference_before_restart(tmp_path):
     assert Expedition(tmp_path).mean_duration()==150.
 
 
+def test_reentering_same_overdue_map_only_reverses_the_exit_score_once(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    b=Expedition(tmp_path)
+    zone="MapTrial:5"
+    hub=b.private_hub=b.zone="HideoutA:1"
+    b.kind="hideout"
+    b.overtime_return=b.unfinished=zone
+    b.seen.add(zone)
+    b.play_seconds[zone]=1250.
+    assert b.observe(zone,"combat",True,0,{"portal_entry"})=={"repeat_map":-.3}
+    assert b.play_seconds[zone]==1250. and not b.cycles
+    b.observe(hub,"hideout",False,0,{"voluntary_return"})
+    assert not b.observe(zone,"combat",True,0,{"portal_entry"})
+    assert not b.cleared and not b.returned
+
+
 def test_starting_in_the_middle_of_a_map_cannot_create_a_short_clear_time(tmp_path):
     from play_runtime.vision_expedition import Expedition
     book=Expedition(tmp_path)
