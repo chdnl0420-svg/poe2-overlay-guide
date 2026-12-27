@@ -348,12 +348,21 @@ class ScoreRun:
             return False
         return self.activation is None
 
-    def _in_private_hub(self, scene, zone):
-        return (bool(zone) and zone == self.book.private_hub) or "personal" in getattr(scene, "signals", ())
+    @property
+    def raw_frame(self):
+        return self.reader.original
+
+    @property
+    def needs_supply(self):
+        return not self.book.supplied
+
+    def is_private_hub(self, scene, zone):
+        signals = getattr(scene, "signals", ()) or ()
+        return (bool(zone) and zone == self.book.private_hub) or "personal" in signals
 
     def verify_insertion(self, scene, zone, captured):
         dead_ring = self._is_dead_ring(zone, captured)
-        if scene.screen == "hideout" and self._in_private_hub(scene, zone):
+        if scene.screen == "hideout" and self.is_private_hub(scene, zone):
             drop_targets = {"waypoint"}
             if self.book.supplied:
                 drop_targets.add("stash")
@@ -617,8 +626,8 @@ class ScoreRun:
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
         dead_ring = self._is_dead_ring(zone, captured)
-        supply = (scene.screen=="hideout" and bool(zone) and zone==self.book.private_hub
-                  and not self.book.supplied
+        supply = (scene.screen=="hideout" and self.is_private_hub(scene, zone)
+                  and self.needs_supply
                   and "bag_unmarked" in scene.signals and ("ring" not in visible or dead_ring))
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
@@ -934,9 +943,12 @@ class ScoreRun:
                                                  (t.name for t in scene.targets),
                                                  (self._name(c) for c in choices))
         allowed_mask = None
-        if (scene.screen == "waypoint" and self._in_private_hub(scene, zone)
-                and any(c.kind == "click" and c.label == "close" for c in choices)):
-            mask = [c.kind == "click" and c.label == "close" for c in choices]
+        if scene.screen == "waypoint" and self.is_private_hub(scene, zone):
+            has_close = any(c.kind == "click" and c.label == "close" for c in choices)
+            mask = [
+                c.kind == "click" and c.label == "close" if has_close else c.kind == "wait"
+                for c in choices
+            ]
             if any(mask):
                 allowed_mask = mask
         elif (scene.screen == "stash" and "bag_unmarked" in scene.signals
@@ -947,7 +959,8 @@ class ScoreRun:
                 mask = [c.kind != "wait" and c.label != "close" for c in choices]
                 if any(mask):
                     allowed_mask = mask
-        elif scene.screen == "hideout":
+        elif (scene.screen == "hideout" and self.activation is None
+                and bool(getattr(scene, "inventory_closed", True))):
             has_action = any(
                 c.kind == "click"
                 or (c.kind == "play" and c.keys and any(k.startswith("move_") for k in c.keys))

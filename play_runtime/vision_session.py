@@ -5353,9 +5353,11 @@ def _should_probe_tab_map_in_hideout(
     *,
     private_hub: bool,
     need_supply: bool,
-    overlay_crop_fn=None,
+    overlay_open_fn=None,
 ) -> bool:
     if scene is None or getattr(scene, "screen", None) != "hideout":
+        return False
+    if raw_frame is None or overlay_open_fn is None:
         return False
     if not getattr(scene, "inventory_closed", False):
         return False
@@ -5368,7 +5370,7 @@ def _should_probe_tab_map_in_hideout(
         return False
     if getattr(scene, "offset", None) is not None or getattr(scene, "supply_offset", None) is not None:
         return False
-    if overlay_crop_fn is not None and raw_frame is not None and overlay_crop_fn(raw_frame) is not None:
+    if overlay_open_fn(raw_frame):
         return False
     return True
 
@@ -5388,36 +5390,54 @@ def _maybe_toggle_tab_overlay_map(
     raw_frame=None,
     private_hub: bool = False,
     need_supply: bool = False,
-    overlay_crop_fn=None,
+    overlay_open_fn=None,
 ) -> Optional[str]:
+    if tab_map_guard is None:
+        return None
+
+    def reset_streak() -> None:
+        fn = getattr(tab_map_guard, "reset_streak", None)
+        if callable(fn):
+            fn()
+
     if (
         not pure_vision_ai
         or screen_check_exc is not None
         or (panel_veto is not None and panel_veto(frame))
-        or tab_map_guard is None
         or not callable(getattr(bot, "count_tab_overlay_wall_pixels_bgr", None))
     ):
+        reset_streak()
         return None
-    if overlay_crop_fn is None:
-        try:
-            from .vision_score_scene import _overlay_crop as overlay_crop_fn
-        except Exception:
-            overlay_crop_fn = None
     if zone_kind in ("field", "combat"):
-        pass
+        if score_scene is not None and getattr(score_scene, "screen", None) != "field":
+            reset_streak()
+            return None
     elif zone_kind == "hideout":
-        if score_scene is not None:
-            if not _should_probe_tab_map_in_hideout(
+        if score_scene is None or raw_frame is None:
+            reset_streak()
+            return None
+        if overlay_open_fn is None:
+            try:
+                from .vision_score_scene import has_tab_overlay_map as overlay_open_fn
+            except Exception:
+                reset_streak()
+                return None
+        try:
+            should_probe = _should_probe_tab_map_in_hideout(
                 score_scene,
                 raw_frame,
                 private_hub=private_hub,
                 need_supply=need_supply,
-                overlay_crop_fn=overlay_crop_fn,
-            ):
-                return None
-        elif overlay_crop_fn is not None and overlay_crop_fn(frame) is not None:
+                overlay_open_fn=overlay_open_fn,
+            )
+        except Exception:
+            reset_streak()
+            return None
+        if not should_probe:
+            reset_streak()
             return None
     else:
+        reset_streak()
         return None
     try:
         wall_px = bot.count_tab_overlay_wall_pixels_bgr(frame)
@@ -5433,7 +5453,7 @@ def _maybe_toggle_tab_overlay_map(
                 )
                 return action
     except Exception:
-        pass
+        reset_streak()
     return None
 
 
@@ -7087,9 +7107,9 @@ def _play(
                         bot=bot,
                         diag=diag,
                         score_scene=scene,
-                        raw_frame=score_run.reader.original,
-                        private_hub=score_run.private_hub(zone_tracker.instance_key, after),
-                        need_supply=not score_run.book.supplied,
+                        raw_frame=score_run.raw_frame,
+                        private_hub=score_run.is_private_hub(scene, zone_tracker.instance_key),
+                        need_supply=score_run.needs_supply,
                     )
                     def available_controls():
                         bound = set(bindings.values())
@@ -7613,7 +7633,7 @@ def _play(
                         perf_prev_deaths = _perf_deaths_now
                         _perf_z_name = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
                         _trusted_pre_changed = bool(pre_changed and _perf_z_name and pre_kind != "unknown")
-                        if pre_changed and tab_map_guard is not None:
+                        if _trusted_pre_changed and tab_map_guard is not None:
                             tab_map_guard.reset_for_zone()
                         if pre_changed or _perf_deaths_delta or pre_kind not in ("field", "combat") or screen_check_exc is not None:
                             interrupt_walk()
@@ -9466,17 +9486,18 @@ def _play(
                             if cur_moves:
                                 hub_recent_moves.append(cur_moves)
 
-                        _maybe_toggle_tab_overlay_map(
-                            pure_vision_ai=pure_vision_ai,
-                            zone_kind=zone_kind,
-                            screen_check_exc=screen_check_exc,
-                            panel_veto=panel_veto,
-                            frame=frame,
-                            after=after,
-                            tab_map_guard=tab_map_guard,
-                            bot=bot,
-                            diag=diag,
-                        )
+                        if zone_kind in ("field", "combat"):
+                            _maybe_toggle_tab_overlay_map(
+                                pure_vision_ai=pure_vision_ai,
+                                zone_kind=zone_kind,
+                                screen_check_exc=screen_check_exc,
+                                panel_veto=panel_veto,
+                                frame=frame,
+                                after=after,
+                                tab_map_guard=tab_map_guard,
+                                bot=bot,
+                                diag=diag,
+                            )
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
                         if vision_portal_rl is not None:
                             try:

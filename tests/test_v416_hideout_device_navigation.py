@@ -137,6 +137,28 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 p_other = probs_log[-1]
                 hideout_indices = [i for i, c in enumerate(raw) if c.label == "hideout"]
                 self.assertTrue(all(float(p_other[i]) > 0.0 for i in hideout_indices))
+
+                # 개인 은신처 안에서 waypoint 창의 close 가 일시적으로 안 잡히면 wait 만 허용해 오이동을 막는다.
+                wp_no_close = Scene("waypoint", (Target("hideout", (940, 210)), Target("unread", (940, 250))))
+                raw_no_close = options(wp_no_close, ())
+                d_no_close = run.offer(
+                    frame,
+                    scene=wp_no_close,
+                    captured=12.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=(),
+                )
+                self.assertIsNotNone(d_no_close)
+                self.assertEqual(d_no_close.action.kind, "wait")
+                p_no_close = probs_log[-1]
+                for i, c in enumerate(raw_no_close):
+                    if c.kind == "wait":
+                        self.assertGreater(float(p_no_close[i]), 0.0)
+                    else:
+                        self.assertEqual(float(p_no_close[i]), 0.0)
             finally:
                 run.close()
 
@@ -205,6 +227,35 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     bound=(),
                 )
                 self.assertEqual(d3.action.kind, "wait")
+
+                # 포탈 활성화 직후 대기 중(self.activation is not None) 또는 inventory_closed=False 면 wait 를 마스킹하지 않는다.
+                run.activation = ("HideoutShrine:1", 12.5, 0)
+                run.offer(
+                    frame,
+                    scene=move_only,
+                    captured=13.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_up", "move_right"),
+                )
+                wait_indices_act = [i for i, c in enumerate(raw_move) if c.kind == "wait"]
+                self.assertTrue(all(float(probs_log[-1][i]) > 0.0 for i in wait_indices_act))
+
+                run.activation = None
+                inv_open = Scene("hideout", (), inventory_closed=False)
+                run.offer(
+                    frame,
+                    scene=inv_open,
+                    captured=14.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_up", "move_right"),
+                )
+                self.assertTrue(all(float(probs_log[-1][i]) > 0.0 for i in wait_indices_act))
             finally:
                 run.close()
 
@@ -253,12 +304,31 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     raw_frame=raw_frame,
                     private_hub=True,
                     need_supply=False,
-                    overlay_crop_fn=lambda _r: None,
+                    overlay_open_fn=lambda _r: False,
                 )
         self.assertEqual(calls, [])
 
-        # panel_veto=True 일 때도 차단
+        # panel_veto=True 일 때도 차단 및 연속 카운터 초기화
         floor_empty = Scene("hideout", (), inventory_closed=True)
+        for step in range(4):
+            _maybe_toggle_tab_overlay_map(
+                pure_vision_ai=True,
+                zone_kind="hideout",
+                screen_check_exc=None,
+                panel_veto=lambda _f: False,
+                frame=frame,
+                after=18.0 + step * 0.2,
+                tab_map_guard=guard,
+                bot=bot,
+                diag=diag,
+                score_scene=floor_empty,
+                raw_frame=raw_frame,
+                private_hub=True,
+                need_supply=False,
+                overlay_open_fn=lambda _r: False,
+            )
+        self.assertEqual(guard._closed_streak, 4)
+
         for step in range(6):
             _maybe_toggle_tab_overlay_map(
                 pure_vision_ai=True,
@@ -274,16 +344,90 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 raw_frame=raw_frame,
                 private_hub=True,
                 need_supply=False,
-                overlay_crop_fn=lambda _r: None,
+                overlay_open_fn=lambda _r: False,
             )
         self.assertEqual(calls, [])
+        self.assertEqual(guard._closed_streak, 0)
 
-        # 2. 이미 device 또는 ring 또는 (보급 필요 시) stash 가 보이면 Tab을 누르지 않음
+        # raw_frame is None 또는 score_scene is None 이면 차단 및 연속 카운터 초기화
+        for step in range(3):
+            _maybe_toggle_tab_overlay_map(
+                pure_vision_ai=True,
+                zone_kind="hideout",
+                screen_check_exc=None,
+                panel_veto=lambda _f: False,
+                frame=frame,
+                after=27.0 + step * 0.2,
+                tab_map_guard=guard,
+                bot=bot,
+                diag=diag,
+                score_scene=floor_empty,
+                raw_frame=raw_frame,
+                private_hub=True,
+                need_supply=False,
+                overlay_open_fn=lambda _r: False,
+            )
+        self.assertEqual(guard._closed_streak, 3)
+        _maybe_toggle_tab_overlay_map(
+            pure_vision_ai=True,
+            zone_kind="hideout",
+            screen_check_exc=None,
+            panel_veto=lambda _f: False,
+            frame=frame,
+            after=28.0,
+            tab_map_guard=guard,
+            bot=bot,
+            diag=diag,
+            score_scene=floor_empty,
+            raw_frame=None,
+            private_hub=True,
+            need_supply=False,
+            overlay_open_fn=lambda _r: False,
+        )
+        self.assertEqual(guard._closed_streak, 0)
+        _maybe_toggle_tab_overlay_map(
+            pure_vision_ai=True,
+            zone_kind="hideout",
+            screen_check_exc=None,
+            panel_veto=lambda _f: False,
+            frame=frame,
+            after=28.5,
+            tab_map_guard=guard,
+            bot=bot,
+            diag=diag,
+            score_scene=None,
+            raw_frame=raw_frame,
+            private_hub=True,
+            need_supply=False,
+            overlay_open_fn=lambda _r: False,
+        )
+        self.assertEqual(guard._closed_streak, 0)
+        self.assertEqual(calls, [])
+
+        # field/combat 에서 score_scene.screen == "death" 면 카운터를 0으로 초기화하고 누르지 않음
+        guard._closed_streak = 4
+        _maybe_toggle_tab_overlay_map(
+            pure_vision_ai=True,
+            zone_kind="field",
+            screen_check_exc=None,
+            panel_veto=lambda _f: False,
+            frame=frame,
+            after=29.0,
+            tab_map_guard=guard,
+            bot=bot,
+            diag=diag,
+            score_scene=Scene("death", ()),
+        )
+        self.assertEqual(guard._closed_streak, 0)
+        self.assertEqual(calls, [])
+
+        # 2. 이미 device 또는 ring 또는 (보급 필요 시) stash 가 보이면 Tab을 누르지 않고 streak 도 0 리셋
         for visible_scene, need_sup in (
             (Scene("hideout", (Target("device", (460, 220)),), inventory_closed=True), False),
             (Scene("hideout", (Target("ring", (510, 250)),), inventory_closed=True), False),
             (Scene("hideout", (Target("stash", (370, 175)),), inventory_closed=True), True),
         ):
+            guard._closed_streak = 3
             for step in range(6):
                 _maybe_toggle_tab_overlay_map(
                     pure_vision_ai=True,
@@ -299,11 +443,13 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     raw_frame=raw_frame,
                     private_hub=True,
                     need_supply=need_sup,
-                    overlay_crop_fn=lambda _r: None,
+                    overlay_open_fn=lambda _r: False,
                 )
+            self.assertEqual(guard._closed_streak, 0)
         self.assertEqual(calls, [])
 
-        # 3. _overlay_crop 이 이미 열려 있으면(not None) Tab을 누르지 않음
+        # 3. _overlay_crop 이 이미 열려 있으면(True) Tab을 누르지 않고 streak 초기화
+        guard._closed_streak = 4
         for step in range(6):
             _maybe_toggle_tab_overlay_map(
                 pure_vision_ai=True,
@@ -319,8 +465,9 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 raw_frame=raw_frame,
                 private_hub=True,
                 need_supply=False,
-                overlay_crop_fn=lambda _r: ("crop", "hsv"),
+                overlay_open_fn=lambda _r: True,
             )
+        self.assertEqual(guard._closed_streak, 0)
         self.assertEqual(calls, [])
 
         # 4. 순수 은신처 바닥 + 목표 미검출 + _overlay_crop 없음 연속 5프레임 -> Tab 1회 개방 + 쿨다운 준수
@@ -339,10 +486,34 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 raw_frame=raw_frame,
                 private_hub=True,
                 need_supply=False,
-                overlay_crop_fn=lambda _r: None,
+                overlay_open_fn=lambda _r: False,
             )
         self.assertEqual(calls, [("press_key", {"keys": "tab", "holdMs": 45})])
         self.assertEqual(gates, ["tab_overlay_map_open"])
+
+    def test_v416_public_helpers_and_trusted_zone_reset_wiring(self) -> None:
+        from play_runtime.vision_score_scene import has_tab_overlay_map
+
+        blank = np.zeros((1351, 2560, 3), np.uint8)
+        self.assertFalse(has_tab_overlay_map(blank))
+
+        with tempfile.TemporaryDirectory() as td:
+            run = self._make_run(td)
+            try:
+                self.assertTrue(run.needs_supply)
+                run.book.supplied = True
+                self.assertFalse(run.needs_supply)
+                self.assertIsNone(run.raw_frame)
+                self.assertFalse(run.is_private_hub(SimpleNamespace(signals=None), ""))
+                self.assertTrue(run.is_private_hub(SimpleNamespace(signals=("personal",)), ""))
+            finally:
+                run.close()
+
+        src = (Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py").read_text(encoding="utf-8")
+        self.assertIn("if _trusted_pre_changed and tab_map_guard is not None:", src)
+        self.assertNotIn("score_run.reader.original", src)
+        self.assertNotIn("score_run.book.supplied", src)
+        self.assertNotIn("_overlay_crop", src)
 
 
 if __name__ == "__main__":

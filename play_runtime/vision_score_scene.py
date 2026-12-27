@@ -79,6 +79,10 @@ def _overlay_crop(raw,half_width=375,half_height=264):
     return crop,hsv
 
 
+def has_tab_overlay_map(raw) -> bool:
+    return _overlay_crop(raw) is not None
+
+
 def experience_edge(raw):
     if raw is None or raw.ndim != 3:
         return None

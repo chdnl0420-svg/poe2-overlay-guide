@@ -1231,6 +1231,9 @@ class TabOverlayMapGuard:
         self._pending_verify_at_mono: float = 0.0
         self._restored_once: bool = False
 
+    def reset_streak(self) -> None:
+        self._closed_streak = 0
+
     def reset_for_zone(self) -> None:
         self._closed_streak = 0
         self._pending_verify_before_px = None
