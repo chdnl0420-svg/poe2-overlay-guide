@@ -369,6 +369,26 @@ def test_combined_shop_needs_current_portrait_both_close_buttons_and_two_titles(
     assert not mod._combined_shop(reader,f)
 
 
+def test_merchant_face_uses_opaque_pixels_as_the_background_changes(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import panels,skill_bar,vision_waystone_supply as mod
+    f=np.zeros((576,960,3),np.uint8)
+    f[41:61,197:217]=113
+    reader=SimpleNamespace(frame=f,original=f,region=lambda *a:[dict(text="구매 또는 판매")])
+    monkeypatch.setattr(panels,"close_point",lambda *a:True)
+    def face(samples):
+        if np.all(samples[0]==113):
+            return [mod._DORYANI_PORTRAIT]
+        return [np.zeros_like(mod._DORYANI_PORTRAIT)]
+    monkeypatch.setattr(skill_bar,"fingerprints",face)
+    assert mod._combined_shop(reader,f)
+    f[:41,197:217]=199
+    assert mod._combined_shop(reader,f)
+    f[44:,197:217]=0
+    assert not mod._combined_shop(reader,f)
+
+
 def test_single_tier_one_gold_offer_requires_a_highlight_coin_exact_amount_and_no_other_cost():
     import numpy as np
     from types import SimpleNamespace

@@ -435,9 +435,9 @@ def _bag_gold(reader,frame):
 
 
 _DORYANI_PORTRAIT = np.frombuffer(bytes.fromhex(
-    "b7e413d0320dd8051192584cf9ccb87b9a61e039fa363716fe5e6ed3638e17b3"
-    "d534b375af987d6ce3489bfe525ab9380fad4e7d3260cb48c2aa89eef30025b7"
-    "dde620fb2ca2fe0364caa67379681dc52ac260b113a0d382f9105103ab0b2776"
+    "e9da08335c449db766097bbe51b7f80447ee0c81ac5a7212184099154b15cd36"
+    "98fcd13af4d690c105fca30acdc65e170160522d7d8e6fa91c932f920ff9eb9f"
+    "53557d5cc67b6060ef7f699c8347665aa3f949f6891caf2b5eb192a17cf7c6c4"
 ),dtype=np.uint8)
 
 
@@ -454,7 +454,7 @@ def _combined_shop(reader,frame,covered=False):
     if (reader.frame is not frame or frame.shape!=(576,960,3)
             or not close_point(frame,475,105) or not close_point(frame,944,36)):
         return False
-    face=fingerprints([frame[32:52,197:217]])[0]
+    face=fingerprints([frame[41:61,197:217]])[0]
     if cv2.norm(face,_DORYANI_PORTRAIT,cv2.NORM_HAMMING)>10:
         if not covered or cv2.norm(fingerprints([frame[15:35,197:217]])[0],_DORYANI_HELM,cv2.NORM_HAMMING)>32:
             return False
