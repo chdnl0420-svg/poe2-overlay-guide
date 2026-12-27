@@ -1112,6 +1112,50 @@ def test_combat_keeps_measured_route_in_model_without_scoring_evasion(tmp_path):
     run.close()
 
 
+@pytest.mark.parametrize("case",["ready","wrong_tier","unknown","no_stone","rejected","not_selected","inactive","stale"])
+def test_verified_replacement_setup_rewards_the_original_decisions_once(tmp_path,monkeypatch,case):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"recovery")
+    zone=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    old=run.book.unfinished="MapFailed:8"
+    run.book.run_deaths=1
+    run.book.seen.add(old)
+    run.book.play_seconds[old]=114.
+    run.book.supplied=case!="no_stone"
+    run.book.stages.update(("atlas","selected"))
+    frame=np.zeros((576,960,3),np.uint8)
+    def take(t,scene,label=None):
+        choices=options(scene,())
+        idx=next(i for i,a in enumerate(choices) if a.label==label) if label else 0
+        monkeypatch.setattr(run.policy,"choose",lambda *args:idx)
+        p=run.offer(frame,scene=scene,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
+        run.ack(p,case!="rejected",t+.05)
+    home=Scene("hideout",(Target("device",(505,181)),))
+    panel=Scene("atlas",(Target("node",(421,194)),),signals=("atlas",))
+    signals=("atlas","selected","slot_empty")
+    if case=="wrong_tier":
+        signals+=("tier_incompatible",)
+    if case=="unknown":
+        signals+=("bag_unmarked",)
+    ready=Scene("atlas",(Target("unread",(675,358)),),signals=signals)
+    for start in (1.,35.):
+        take(start,home,"device")
+        take(start+1,panel,"node" if case!="inactive" else None)
+        if run.selection and case!="not_selected":
+            run.selection=(zone,start+1.05,2)
+        t=start+(25. if case=="stale" else 2.)
+        take(t,ready)
+        if start==1.:
+            assert not run.totals["atlas"] and not run.totals["selected"]
+        take(t+1,ready)
+    run.close()
+    results=[(r["action"],k) for r in map(json.loads,run.log_path.read_bytes().splitlines())
+             for k in r["scores"] if k in ("atlas","selected","inserted","entered","cycle")]
+    assert sorted(results)==([("click/device","atlas"),("click/node","selected")] if case=="ready" else [])
+    assert not run.book.cycles and not run.book.cleared
+
+
 @pytest.mark.parametrize("with_wait",[False,True])
 def test_fresh_entry_after_overtime_credits_the_ring_across_loading(tmp_path,monkeypatch,with_wait):
     run=ScoreRun(tmp_path,FakeEncoder(),"reentry")

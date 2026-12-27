@@ -221,6 +221,11 @@ class Expedition:
             return 0.
         return -.02 * min(elapsed,max(0.,previous+elapsed-mean))
 
+    def _replacement(self):
+        zone = self.unfinished
+        return bool(zone and (zone == self.overtime_return or
+                    (self.run_deaths > 0 and zone in self.seen and self.play_seconds.get(zone,0.) > 0.)))
+
     def mark_depleted(self):
         if not self.supplied:
             return False
@@ -237,6 +242,10 @@ class Expedition:
         if deaths:
             reward["death"] = DEATH_PENALTY * deaths
         if not zone or kind == "unknown":
+            if (deaths and self.zone==self.unfinished and self.zone in self.seen
+                    and (not zone or zone==self.zone) and self.zone in self.play_seconds):
+                self.run_deaths += deaths
+                self.save()
             self.streak = 0
             self._empty_slot_frames = 0
             return reward
@@ -266,12 +275,13 @@ class Expedition:
                            and not deaths and "portal_entry" in signals)
                 if arrival:
                     self.play_seconds.setdefault(zone,0.)
+                replacement = self._replacement()
                 confirmed = "activated" in self.stages
                 if (arrival and not confirmed and "activation_entry" in signals
                         and "inserted" in self.stages and self.slot_tier==self.desired_tier):
                     confirmed = True
                     if ("activated" not in self.paid_stages
-                            and (not self.unfinished or self.overtime_return==self.unfinished)):
+                            and (not self.unfinished or replacement)):
                         reward["activated"] = self.points["activated"]
                 valid_entry = arrival and confirmed and self.slot_tier==self.desired_tier
                 self.active_tier = self.desired_tier if valid_entry else None
@@ -283,7 +293,7 @@ class Expedition:
                         self.cycles += 1
                         self.last_clear = ""
                         reward["cycle"] = 3.
-                elif valid_entry and self.overtime_return == self.unfinished:
+                elif valid_entry and replacement:
                     reward["entered"] = 2.
                 self.overtime_return = ""
                 self.seen.add(zone)
@@ -305,6 +315,8 @@ class Expedition:
                 self.last_clear = zone
                 reward["clear"] = 5.
         elif kind == "hideout" and "unverified_hub" not in signals:
+            if hub and changed and deaths and self.zone==self.unfinished and self.zone in self.seen:
+                self.run_deaths += deaths
             if zone == self.private_hub and changed and self.active_tier == self.desired_tier:
                 if self.zone == self.unfinished and (deaths or self.run_deaths):
                     self.desired_tier = max(1,self.desired_tier-1)
@@ -336,7 +348,7 @@ class Expedition:
                             reward["overtime_return"] = .3
                     else:
                         reward["early_exit"] = -2.25
-            replacement=bool(self.overtime_return and self.overtime_return==self.unfinished)
+            replacement=self._replacement()
             verified_slot=(not replacement or ("occupied" in signals and not deaths))
             if hub and verified_slot and not invalid_slot and "inserted" in signals and (
                     f"slot_tier_{self.desired_tier}" in signals or
@@ -350,8 +362,9 @@ class Expedition:
                         self.desired_tier = tier
                         stage_changed = True
                         break
-            if zone==self.private_hub and not self.supplied and "supplied" in signals:
-                if (not self.unfinished or self.unfinished==self.overtime_return) and "supplied" not in self.paid_stages:
+            if (zone==self.private_hub and not self.supplied and "supplied" in signals
+                    and (not deaths or "purchase_verified" in signals)):
+                if not deaths and (not self.unfinished or (replacement and hub)) and "supplied" not in self.paid_stages:
                     reward["supplied"]=1.
                     self.paid_stages.add("supplied")
                 self.supplied=True
@@ -361,6 +374,9 @@ class Expedition:
                 if reopened and (not hub or deaths or self.slot_tier!=self.desired_tier
                                  or (name=="inserted" and not verified_slot)):
                     continue
+                if (replacement and hub and self._empty_slot_frames==2 and name in ("atlas","selected")
+                        and name+"_setup" in signals):
+                    reopened=True
                 if (name in signals and (name not in self.stages or (reopened and name not in self.paid_stages))
                         and not (invalid_slot and name in ("inserted","activated"))
                         and (not index or self.hub_events[index - 1] in self.stages)):

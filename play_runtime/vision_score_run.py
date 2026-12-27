@@ -1201,6 +1201,16 @@ class ScoreRun:
             if cost and self.pending and self.pending.screen=="field" and self.pending.zone==zone:
                 self.rewards["map_overtime"]+=cost
         self._timed_frame=active
+        if (scene.screen=="atlas" and zone and zone==self.book.private_hub and not deaths
+                and self.selection and self.selection[0]==zone and self.selection[2]>=2
+                and self.book.supplied and "slot_empty" in signals and self._empty_compatible_slot(signals)
+                and {"bag_tier_mismatch","bag_unmarked"}.isdisjoint(signals)
+                and self.book.stages.isdisjoint(("inserted","activated")) and not self._device_receipt
+                and {"stone","unread"}.intersection(visible)):
+            for stage in ("atlas","selected"):
+                link=self.ui_actions.get(stage)
+                if link and link[0].zone==zone and 0<captured-link[1]<=20. and link[1]<=self.selection[1]:
+                    signals.add(stage+"_setup")
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
         purchase=self.ui_actions.get("purchase")
         if purchase and (deaths or not zone or zone!=purchase[0].zone or zone!=self.book.private_hub

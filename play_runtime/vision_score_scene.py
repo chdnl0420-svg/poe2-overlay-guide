@@ -270,6 +270,11 @@ def landmark_offset(raw, label):
 
 
 def portal_group_offset(raw):
+    group = _portal_group(raw)
+    return group[0] if group else None
+
+
+def _portal_group(raw):
     overlay = _overlay_crop(raw)
     if overlay is None:
         return None
@@ -305,7 +310,9 @@ def portal_group_offset(raw):
             continue
         if found is not None:
             return None
-        found = (round(center[0])-crop.shape[1]//2,round(center[1])-crop.shape[0]//2)
+        origin = crop.shape[1]//2, crop.shape[0]//2
+        offset = round(center[0])-origin[0], round(center[1])-origin[1]
+        found = offset, tuple((int(x)-origin[0],int(y)-origin[1]) for x,y in marks)
     return found
 
 
@@ -1003,6 +1010,11 @@ class Reader:
                 points = (Target("waypoint",waypoint),) if waypoint else ()
                 return Scene("hideout",points,inventory_closed=True,offset=offset)
             hub = self.hub(frame,kind)
+            if (private_hub and kind=="hideout" and frame is self.frame
+                    and not any(t.name=="ring" for t in hub.targets)):
+                portals=tuple(Target("ring",p) for p in self._portal_captions(frame)
+                              if all(np.linalg.norm(np.subtract(p,t.point))>65 for t in hub.targets if t.name=="waypoint"))
+                hub=replace(hub,targets=hub.targets+portals)
             if private_hub and kind=="hideout" and self.missing_mark:
                 supply = self.supply_position(self.original,offset) if frame is self.frame else None
                 hub = replace(hub,signals=("bag_unmarked",),supply_offset=supply)
@@ -1371,6 +1383,41 @@ class Reader:
                     text="".join("".join(r["text"].split()) for r in rows)
                 if re.fullmatch(r"\W*보관함\W*",text):
                     yield Target("stash",(x,y))
+
+    def _portal_captions(self, frame):
+        group=_portal_group(self.original)
+        if group is None:
+            return ()
+        # Project each map marker into a small search area. Only the visible text is a target.
+        groups={}
+        for dx,dy in group[1]:
+            cx,cy=round(480+4.75*dx),round(144+4.3*dy)
+            if not (30<=cx<930 and 20<=cy<454):
+                continue
+            box=max(0,cx-74),max(0,cy-26),min(960,cx+74),cy+26
+            matches=[]
+            for row in self.region(frame,box,2.5):
+                name="".join(row["text"].split())
+                if not re.fullmatch(r"[가-힣]{2,16}",name) or not 6<=row["h"]<=15 or not 12<=row["w"]<=120:
+                    continue
+                x=box[0]+round(row["x"]+row["w"]/2)
+                y=box[1]+round(row["y"]+row["h"]/2)
+                if not (65<=x<895 and 35<=y<435 and abs(x-cx)<=39 and abs(y-cy)<=21):
+                    continue
+                title=frame[y-5:y+6,x-14:x+14].max(axis=2)
+                if (title<73).mean()<.5 or (title>120).sum()<30:
+                    continue
+                b,_,r=frame[y+4:y+128,x-36:x+36].astype(np.int16).transpose(2,0,1)
+                if np.count_nonzero((b>175)&(b>r+28))>=75:
+                    matches.append((name,x,y))
+            if len(matches)==1:
+                name,x,y=matches[0]
+                points=groups.setdefault(name,[])
+                if all((u-x)**2+(v-y)**2>35**2 for u,v in points):
+                    points.append((x,y))
+        clusters=[pts for pts in groups.values() if len(pts)>=3
+                  and cv2.contourArea(cv2.convexHull(np.asarray(pts,np.int32)))>1200]
+        return tuple(p for p in clusters[0] if p[1]>=60) if len(clusters)==1 else ()
 
     def hub(self, frame, kind):
         def caption(x,y):

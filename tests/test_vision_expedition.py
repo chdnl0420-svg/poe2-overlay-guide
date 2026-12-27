@@ -131,6 +131,109 @@ def test_average_overtime_returns_to_fresh_map_without_fake_completion(tmp_path)
     assert book.mean_duration()==800.
 
 
+def test_new_map_after_death_pays_only_for_observed_progress_once(tmp_path):
+    from play_runtime.vision_expedition import Expedition, DEATH_PENALTY
+    b=Expedition(tmp_path)
+    hub=b.zone=b.private_hub="HideoutA:1"
+    b.kind="hideout"
+    old="MapFailed:7"
+    b.observe(old,"combat",True,0,{"portal_entry"})
+    b.record_time(old,1.)
+    assert b.observe(old,"combat",True,1,set())=={"death":DEATH_PENALTY}
+    assert not b.observe(hub,"hideout",False,0,set())
+    b=Expedition(tmp_path)
+    assert not b.observe(hub,"hideout",False,0,{"atlas","selected"})
+    evidence={"inserted","slot_tier_1","occupied"}
+    for missing in ("slot_tier_1","occupied"):
+        assert not b.observe(hub,"hideout",False,0,evidence-{missing})
+    earned=b.observe(hub,"hideout",False,0,{"supplied"})
+    assert earned=={"supplied":1.}
+    assert not b.observe(hub,"hideout",False,0,{"supplied"})
+    earned.update(b.observe(hub,"hideout",False,0,evidence))
+    assert earned.get("inserted")==1.25
+    assert not b.observe(hub,"hideout",False,0,evidence)
+    b=Expedition(tmp_path)
+    earned.update(b.observe(hub,"hideout",False,0,{"activated"}))
+    assert earned.get("activated")==2.
+    assert not b.observe(hub,"hideout",False,0,{"activated"})
+    assert not b.observe(old,"combat",True,0,{"portal_entry"})
+    assert not b.observe(hub,"hideout",False,0,set())
+    assert not b.observe(hub,"hideout",False,0,evidence|{"activated"})
+    earned.update(b.observe("MapNext:8","combat",True,0,{"portal_entry"}))
+    assert earned.get("entered")==2. and sum(earned.values()) < -DEATH_PENALTY
+    assert not b.cycles and not b.cleared and not b.returned and not b.overtime_return
+    assert not b.run_deaths
+
+
+def test_first_death_at_home_transition_qualifies_only_the_departed_map(tmp_path):
+    from play_runtime.vision_expedition import Expedition, DEATH_PENALTY
+    b=Expedition(tmp_path)
+    hub=b.zone=b.private_hub="HideoutA:1"
+    b.kind="hideout"
+    b.observe("MapFailed:7","combat",True,0,{"portal_entry"})
+    b.record_time("MapFailed:7",1.)
+    assert b.observe(hub,"hideout",False,1,{"supplied"})=={"death":DEATH_PENALTY}
+    b=Expedition(tmp_path)
+    assert b.run_deaths==1
+    assert b.observe(hub,"hideout",False,0,{"supplied"})=={"supplied":1.}
+    assert not b.cycles and not b.returned and not b.overtime_return
+
+
+def test_death_in_loading_after_a_verified_map_does_not_consume_the_next_receipt(tmp_path):
+    from play_runtime.vision_expedition import Expedition, DEATH_PENALTY
+    b=Expedition(tmp_path)
+    hub=b.zone=b.private_hub="HideoutA:1"
+    b.kind="hideout"
+    b.observe("MapFailed:7","combat",True,0,{"portal_entry"})
+    b.record_time("MapFailed:7",1.)
+    assert b.observe("","unknown",False,1,set())=={"death":DEATH_PENALTY}
+    b=Expedition(tmp_path)
+    assert b.run_deaths==1
+    assert not b.observe(hub,"hideout",False,0,set())
+    assert b.observe(hub,"hideout",False,0,{"supplied"})=={"supplied":1.}
+    assert not b.cycles and not b.returned and not b.overtime_return
+
+
+def test_death_in_first_loading_window_counts_without_paying_for_zero_duration(tmp_path):
+    from play_runtime.vision_expedition import Expedition, DEATH_PENALTY
+    b=Expedition(tmp_path)
+    hub=b.zone=b.private_hub="HideoutA:1"
+    b.kind="hideout"
+    b.desired_tier=b.slot_tier=2
+    b.stages.update(b.hub_events)
+    b.observe("MapFailed:7","combat",True,0,{"portal_entry"})
+    assert b.observe("","unknown",False,1,{"supplied"})=={"death":DEATH_PENALTY}
+    b=Expedition(tmp_path)
+    assert b.run_deaths==1 and not b.supplied
+    assert not b.observe(hub,"hideout",False,0,set())
+    assert b.desired_tier==1 and b.active_tier is None
+    assert not b.observe(hub,"hideout",False,0,{"supplied"})
+
+
+def test_death_never_erases_a_verified_purchase_or_duplicates_its_credit(tmp_path):
+    from play_runtime.vision_expedition import Expedition, DEATH_PENALTY
+    b=Expedition(tmp_path)
+    hub=b.zone=b.private_hub="HideoutA:1"
+    b.kind="hideout"
+    b.observe("MapFailed:7","combat",True,0,{"portal_entry"})
+    b.record_time("MapFailed:7",1.)
+    proof={"supplied","purchase_verified","purchased_tier_1"}
+    assert b.observe(hub,"hideout",False,1,proof)=={"death":DEATH_PENALTY}
+    b=Expedition(tmp_path)
+    assert b.supplied and not b.observe(hub,"hideout",False,0,proof)
+
+
+def test_unverified_or_untracked_death_does_not_qualify_a_replacement(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    b=Expedition(tmp_path)
+    hub=b.private_hub="HideoutA:1"
+    b.observe("MapUnknown:4","combat",True,1,set())
+    assert not b.observe(hub,"hideout",False,0,{"atlas","selected","supplied"})
+    assert not b.observe(hub,"hideout",False,0,{"inserted","occupied","slot_tier_1"})
+    assert not b.observe(hub,"hideout",False,0,{"activated"})
+    assert not b.observe("MapNext:5","combat",True,0,{"portal_entry"})
+
+
 def test_short_or_unverified_stays_cannot_make_a_farming_threshold(tmp_path):
     from play_runtime.vision_expedition import Expedition
     book=Expedition(tmp_path)
