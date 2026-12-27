@@ -7122,7 +7122,12 @@ def _play(
                             _movement_cleanup(score_run,zone_tracker.instance_key,bindings,created)==cleanup):
                         result=bot.call_worker("release_interrupted_movement",
                                                dict(keys=list(cleanup),inputSeq=seq[0],mouseSeq=seq[1]))
-                        diag.record_gate("movement_released" if result.get("ok") else "movement_release_failed")
+                        if result.get("ok"):
+                            diag.record_gate("movement_released")
+                        elif result.get("error"):
+                            diag.record_gate("movement_release_request_error")
+                        else:
+                            diag.record_gate("movement_release_refused")
                     _require_idle_keyboard()
                 if had_recovery:
                     predictor.reset()

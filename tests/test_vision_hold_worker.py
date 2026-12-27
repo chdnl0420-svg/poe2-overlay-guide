@@ -84,6 +84,33 @@ def _run_ps_function_harness(tmp_path: Path, body_ps: str) -> dict:
     return json.loads(lines[-1])
 
 
+def test_interrupted_movement_request_reaches_native_handler_in_windows_powershell(tmp_path):
+    source=_read_worker_source()
+    parts=[line for line in source.splitlines() if line.startswith("$MUTATING_ACTIONS =")]
+    for name in ("Test-StrictInt","Handle-Action"):
+        parts.append(re.search(r"(?s)(function "+name+r"\b.*?\r?\n\})",source).group(1))
+    script=tmp_path/"isolated_release.ps1"
+    script.write_text("""$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition 'public class AgComputerUseNative {
+    public static bool IsGame(long hwnd,uint pid) { return true; }
+    public static bool ReleaseInterruptedMovement(long hwnd,uint pid,ushort[] keys,int inputSeq,int mouseSeq)
+    {
+        return keys.Length == 2 && keys[0] == 68 && keys[1] == 87 && inputSeq == 2 && mouseSeq == 3;
+    }
+}'
+$GameHwnd=1
+$GamePid=2
+$StateDir=$PSScriptRoot
+"""+"\n".join(parts)+"""
+$request='{"action":"release_interrupted_movement","params":{"keys":[68,87],"inputSeq":2,"mouseSeq":3}}'|ConvertFrom-Json
+Handle-Action $request.action $request.params|ConvertTo-Json
+""",encoding="utf-8-sig")
+    proc=subprocess.run(["powershell","-NoProfile","-File",str(script)],
+                        capture_output=True,timeout=20,creationflags=subprocess.CREATE_NO_WINDOW)
+    assert proc.returncode==0,proc.stderr
+    assert json.loads(proc.stdout)=={"ok":True}
+
+
 def test_recovery_only_releases_interrupted_directions():
     body=_extract_cs_code(_read_worker_source()).split("public static bool ReleaseInterruptedMovement(",1)[1].split("public static bool VisionHold(",1)[0]
     assert "IsGame(" in body and "IsVisionEmergencyStopped()" in body

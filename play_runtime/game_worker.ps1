@@ -3040,7 +3040,7 @@ function Handle-Action([string]$action, $p) {
   switch ($action) {
     'release_interrupted_movement' {
       if (-not (Test-StrictInt $p.inputSeq) -or -not (Test-StrictInt $p.mouseSeq)) { throw 'INVALID_SEQ' }
-      $ok = [AgComputerUseNative]::ReleaseInterruptedMovement($GameHwnd, $GamePid, [ushort[]]$p.keys, [int]$p.inputSeq, [int]$p.mouseSeq)
+      $ok = [AgComputerUseNative]::ReleaseInterruptedMovement($GameHwnd, $GamePid, [uint16[]]$p.keys, [int]$p.inputSeq, [int]$p.mouseSeq)
       return @{ ok = $ok }
     }
     'focus_window' {
