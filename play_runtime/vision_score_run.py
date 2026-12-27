@@ -886,7 +886,7 @@ class ScoreRun:
                   and "bag_unmarked" in scene.signals and ("ring" not in visible or dead_ring))
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
-        key = zone+"/supply" if supply else zone
+        key = zone+"/vendor" if "supply_seek_vendor" in scene.signals else zone+"/supply" if supply else zone
         self.enemy = 0.
         self.xp = None
         self.killed = False

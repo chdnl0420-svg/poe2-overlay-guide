@@ -170,6 +170,25 @@ def test_chat_during_area_change_invalidates_stock_before_any_stash_target(tmp_p
     assert not s.zone and s.stash_at<0 and s.device_at<0
 
 
+def test_vendor_navigation_uses_map_name_for_movement_but_never_for_clicks(tmp_path,monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import vision_waystone_supply as mod,vision_score_scene as source
+    f=np.zeros((576,960,3),np.uint8)
+    reader=SimpleNamespace(frame=f,original=f)
+    supply=WaystoneSupply(tmp_path)
+    prepare(supply)
+    floor=source.Scene("hideout",inventory_closed=True,offset=(50,-110))
+    monkeypatch.setattr(mod,"doryani_target",lambda *a:None)
+    monkeypatch.setattr(source,"landmark_offset",lambda raw,label:(-6,120) if label=="doryani" else None)
+    view=mod.observe_supply_scene(supply,reader,f,floor,None,"",True,ZONE,5.)
+    assert view.offset==(-6,120) and not view.targets
+    assert all(a.kind in ("play","wait") for a in source.options(view,("move_up","move_down")))
+    monkeypatch.setattr(mod,"doryani_target",lambda *a:(300,240))
+    view=mod.observe_supply_scene(supply,reader,f,floor,None,"",True,ZONE,6.)
+    assert view.offset==(-6,120) and view.targets==(source.Target("supply_vendor",(300,240)),)
+
+
 def test_available_activated_portal_invalidates_purchase_before_dispatch(tmp_path):
     supply = WaystoneSupply(tmp_path)
     prepare(supply)

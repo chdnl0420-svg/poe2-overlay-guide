@@ -58,6 +58,8 @@ def _glyph(width, rows):
 
 
 _TEXT = {
+    "doryani": _glyph(45, "0 0 0 1f87308c030 3fcfb3cc830 3001b26c830 3007b66c830 3fcfb66e833 "
+                           "1f88326c837 60ff3ccff4 3fcfb18c630 7fe0300c030 1008090 180 300"),
     "stash": _glyph(30, "40 7d846 1867dbfe 1fe058e7 1fe35d16 18631996 feff8e6 30218fc 1fe210fe 3ff3f086 bf8fc"),
     "waypoint": _glyph(27, "0 0 0 19f60 7d9f60 d84e0 98ee0 1f9b60 119120 618fe0 c18c60 18c60 8fe0 0 0 0"),
     "device": _glyph(47, "0 0 0 18fc1f6118 7f9fe1f67d8 119800477d8 119800e6198 199fe1b6198 "

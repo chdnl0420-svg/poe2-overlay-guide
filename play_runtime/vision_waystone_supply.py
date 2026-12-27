@@ -474,7 +474,7 @@ def _lower_stock(supply, items, point, tier, total, frame):
 
 def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zone,captured):
     from . import inventory
-    from .vision_score_scene import Scene, Target, stash_border_only
+    from .vision_score_scene import Scene, Target, stash_border_only, landmark_offset
     chat = detail=="채팅 입력창"
     if (supply.tier is None or private_hub is not True or not zone or not zone.startswith("Hideout") or
             detail not in ("","메뉴 또는 패널","NPC 대화","채팅 입력창") or frame is not reader.frame or reader.original is None):
@@ -567,11 +567,10 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         if captured-supply.device_at > 180. and not supply.pending:
             return replace(scene,targets=tuple(t for t in scene.targets if t.name=="device"),
                            signals=scene.signals+("supply_check_device",))
-        point = doryani_target(frame,reader,supply,captured)
-        if point and not supply.pending:
-            return replace(scene,targets=(Target("supply_vendor",point),),signals=scene.signals+("supply_seek_vendor",))
         if not supply.pending:
-            return replace(scene,targets=(),offset=None,signals=scene.signals+("supply_seek_vendor",))
+            point = doryani_target(frame,reader,supply,captured)
+            return replace(scene,targets=(Target("supply_vendor",point),) if point else (),
+                           offset=landmark_offset(reader.original,"doryani"),signals=scene.signals+("supply_seek_vendor",))
         return scene
     if screen not in ("","hideout","stash","vendor","vendor_dialog"):
         supply.observe(screen,zone,captured)
