@@ -76,3 +76,17 @@ def test_elemental_deficit_requires_same_build_and_verified_fatal_damage_before_
     r=build_death_review([death],zone=ZONE,death_time=100.,build=dict(b,fatal_hit=hit),
                          options=[option(b,stats=dict(b["stats"],armour=3000))],balances={"엑잘티드 오브":10})
     assert not r["gear_options"] and r["currency_action"]=="save_currency"
+
+
+def test_review_uses_marked_death_time_full_window_and_the_accepted_repeated_capture():
+    b=build()
+    b["fatal_hit"]=dict(session="s",instance=ZONE,build_id=b["id"],verified=True,single_type=True,
+                        resistance_only=True,t=100.5,damage_type="fire",unmitigated_damage=2000,
+                        damage_taken=1600,available_pool=1500,resistance_pct=20)
+    rows=[row(85.5,action="dodge"),row(98.,action="flask",ack=False),row(98.1,captured=97.,action="flask"),
+          row(100.,event="result",scores={"death":-12})]
+    r=build_death_review(rows,zone=ZONE,death_time=101.,build=b)
+    assert r["death_time"]==100. and r["stats"]["flask_inputs"]==r["stats"]["dodge_inputs"]==1
+    assert r["cause"]=="unconfirmed"
+    b["fatal_hit"].update(t=99.9,unmitigated_damage=5000,damage_taken=4000,available_pool=2500)
+    assert build_death_review(rows,zone=ZONE,death_time=100.,build=b)["cause"]=="unconfirmed"

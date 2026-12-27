@@ -200,3 +200,29 @@ def test_uncertain_allocation_can_close_verified_tree_without_another_spend(monk
     panel=p.panel(reader,f,None,None,"")
     assert "atlas_close_ready" in panel.signals and panel.targets == ()
     assert p.pending and not p.accepted((358,250)) and not p.cancel_unsent()
+
+
+def test_multiple_targets_keep_hover_for_second_frame_and_points_read_once():
+    from types import SimpleNamespace
+    f,rows=scene(2)
+    cv2.line(f,(300,243),(300,199),(100,161,201),2)
+    cv2.circle(f,(300,190),9,(104,108,111),2)
+    rows[1]["y"]=75
+    p=AtlasProgress()
+    p.requested=True
+    p.inspected.add((358,250))
+    def region(_frame,box,_scale):
+        return [dict(r,x=r["x"]-box[0],y=r["y"]-box[1]) for r in rows
+                if box[0]<=r["x"]<box[2] and box[1]<=r["y"]<box[3]]
+    reader=SimpleNamespace(region=region)
+    first=p.panel(reader,f,None,(358,250),"")
+    assert first.targets==() and "atlas_close_ready" not in first.signals
+    second=p.panel(reader,f.copy(),None,(358,250),"")
+    assert [(t.name,t.point) for t in second.targets] == [("atlas_allocate",(358,250))]
+
+
+def test_atlas_icon_too_close_to_edges_is_not_classified():
+    from play_runtime.vision_atlas_progress import _icon_pattern
+    gray=np.zeros((576,960),np.uint8)
+    for pt in ((0,120),(958,120),(208,0),(208,575)):
+        assert _icon_pattern(gray,pt,12.) is None

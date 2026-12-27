@@ -126,11 +126,15 @@ def test_preapproved_other_slot_tier_cannot_activate_after_target_changes(monkey
     slot = mod.Target("unread", (398, 278))
     current = mod.Scene("atlas", (slot,), signals=("atlas", "selected", "occupied"))
     monkeypatch.setattr(r, "read", lambda *args, **kwargs: current)
+    f[274:284,394:404]=165
+    reference=f.copy()
     for tag in ("slot_tier_1", "slot_tier_one", "slot_tier_3"):
         approved = mod.Scene("atlas", (slot,), signals=current.signals + ("inserted", tag))
-        assert r.recheck_activation(f, "", approved) is None
+        assert r.recheck_activation(f, "", approved, reference) is None
     ok = mod.Scene("atlas", (slot,), signals=current.signals + ("inserted", "slot_tier_2"))
-    assert r.recheck_activation(f, "", ok) == current
+    assert r.recheck_activation(f, "", ok, reference) == current
+    r.desired_tier=1
+    assert r.recheck_activation(f,"",mod.Scene("atlas",(slot,),signals=current.signals+("inserted",)),reference) is None
 
 
 @pytest.mark.parametrize("reply,undo",[
@@ -185,7 +189,7 @@ def test_purchase_settles_only_after_two_matching_reads_and_closes_verified_vend
     from play_runtime import inventory,vision_waystone_supply as supplymod
     from tests.test_vision_waystone_supply import ZONE,POINT,prepare,quote
     f=np.zeros((576,960,3),np.uint8)
-    reader=SimpleNamespace(frame=f,original=f,region=lambda *a:[dict(text="아이템 구매")])
+    reader=SimpleNamespace(frame=f,original=f,region=lambda *a:[dict(text="도리아니"),dict(text="아이템 구매")])
     supply=supplymod.WaystoneSupply(tmp_path)
     prepare(supply)
     assert not quote(supply,5.) and quote(supply,6.)
@@ -229,3 +233,55 @@ def test_doryani_nameplate_needs_two_agreeing_local_reads_and_one_target():
     f[133:141,215:243:2]=153
     assert doryani_target(f,reader) is None
     assert doryani_target(f,reader,cache,5.5) is None
+
+
+@pytest.mark.parametrize("extra",["에센스 1개","영혼 핵","미지의 교환 재료","도리아니 룬","2","추가 결제", "1 Scroll"])
+def test_an_unrecognized_cost_line_always_prevents_purchase(extra):
+    from play_runtime.vision_waystone_supply import _vendor_quote
+    lines=["경로석 (1등급)","몬스터 레벨: 65","가격: 5,000 골드",extra,"수량: 1"]
+    rows=[dict(text=line,x=20,y=5+index*12,w=90,h=10) for index,line in enumerate(lines)]
+    reader=SimpleNamespace(item_tier=lambda *a:1,region=lambda *a:rows)
+    assert not _vendor_quote(reader,None,(212,188))
+
+
+def test_vendor_cannot_spend_after_switching_merchant_or_tab(tmp_path,monkeypatch):
+    from play_runtime import inventory,vision_waystone_supply as supplymod
+    from tests.test_vision_waystone_supply import ZONE,POINT,prepare
+    f=np.zeros((576,960,3),np.uint8)
+    headings=[dict(text="도리아니"),dict(text="아이템 구매")]
+    reader=SimpleNamespace(frame=f,original=f,region=lambda *a:headings)
+    supply=supplymod.WaystoneSupply(tmp_path)
+    prepare(supply)
+    supply.shop_at=5.
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(supplymod,"_vendor_stock",lambda *a:(POINT,))
+    monkeypatch.setattr(supplymod,"_bag_stock",lambda *a:(0,41,()))
+    monkeypatch.setattr(supplymod,"_bag_gold",lambda *a:15000)
+    monkeypatch.setattr(supplymod,"_vendor_quote",lambda *a:dict(tier=1,level=65,price_gold=5000,quantity=1,item_point=POINT))
+    def inspect(t):
+        return supplymod.observe_supply_scene(supply,reader,f,None,POINT,"메뉴 또는 패널",True,ZONE,t)
+    inspect(5.1)
+    assert any(t.name=="buy_t1" for t in inspect(5.3).targets)
+    headings.append(dict(text="판매"))
+    inspect(5.5)
+    assert not supply.begin_purchase(ZONE,5.6,POINT)
+    assert supply.shop_at < 0
+    headings[:]=[dict(text="다른 상인"),dict(text="아이템 구매")]
+    inspect(5.7)
+    inspect(5.8)
+    assert not supply.begin_purchase(ZONE,5.9,POINT)
+
+
+def test_departure_discards_old_availability_without_losing_pending_receipt(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from tests.test_vision_waystone_supply import ZONE,POINT,prepare,quote
+    run=ScoreRun(tmp_path,SimpleNamespace(encode=lambda frame:[0.]*96),"trip")
+    run.zone=run.book.private_hub=ZONE
+    prepare(run.supply)
+    assert not quote(run.supply,5.) and quote(run.supply,5.3)
+    assert run.supply.begin_purchase(ZONE,5.4,POINT)
+    run.offer(np.zeros((576,960,3),np.uint8),scene=mod.Scene("field",life=1.),captured=6.,
+              zone="MapCliffside:50",kind="combat",atlas=True,deaths=0,bound=("move_up",))
+    assert run.supply.stash_at < 0 and run.supply.device_at < 0 and run.supply.quote is None
+    assert run.supply.pending and run.supply.path.exists()
+    run.close()

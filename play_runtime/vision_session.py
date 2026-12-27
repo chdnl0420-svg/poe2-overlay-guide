@@ -7300,7 +7300,7 @@ def _play(
                         if choice.label == "activate":
                             if pre_kind != "hideout" or not score_run.private_hub(zone_id, after):
                                 return None
-                            return score_run.reader.recheck_activation(last_frame, detail, scene)
+                            return score_run.reader.recheck_activation(last_frame, detail, scene, frame)
                         return read_scene(last_frame, current, detail)
 
                     def allow():

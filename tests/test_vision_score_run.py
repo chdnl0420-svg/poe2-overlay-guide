@@ -1,5 +1,6 @@
 import json
 import numpy as np
+import pytest
 from types import SimpleNamespace
 
 from play_runtime.vision_score_scene import Scene, Target
@@ -121,6 +122,8 @@ def test_obscured_title_does_not_erase_slot_evidence_or_credit_an_opening(tmp_pa
     assert not run.book.stages and not run.totals and not run.rewards.get("atlas")
     button = Target("activate",(414,381))
     panel = Scene("atlas",(button,),signals=("atlas","selected","occupied"))
+    assert not run.verify_insertion(panel,zone,11.4).targets
+    panel = Scene("atlas",(button,),signals=panel.signals+("slot_tier_1",))
     assert run.verify_insertion(panel,zone,11.5).targets == (button,)
     run.verify_insertion(covered,"HideoutB:2",12.)
     assert run._device_receipt is None
@@ -537,7 +540,7 @@ def test_cycle_reward_follows_the_two_approved_portal_actions(tmp_path,monkeypat
     assert run.totals["return"]==2. and run.book.cycles==0
     visit(6.,hub,"atlas",("atlas",),"node")
     visit(7.,hub,"atlas",("atlas","selected"),"stone",(682,330))
-    visit(8.,hub,"atlas",("atlas","selected","occupied","inserted"),"activate")
+    visit(8.,hub,"atlas",("atlas","selected","occupied","inserted","slot_tier_1"),"activate")
     visit(9.,hub,"hideout",target="ring")
     visit(10.,hub,"hideout",target="ring")
     run.unverified(10.25,hub,0)
@@ -914,10 +917,43 @@ def test_atlas_pixels_cannot_activate_or_credit_an_unexecuted_waystone(tmp_path)
     assert "inserted" not in run.verify_insertion(obs,key,8.).signals
     run.arm_verification(SimpleNamespace(screen="atlas",zone=key,action=Option("transfer",label="stone")),9.)
     assert not run.verify_insertion(obs,key,9.1).targets
-    good = run.verify_insertion(obs,key,9.3)
+    assert not run.verify_insertion(obs,key,9.3).targets
+    run.book.private_hub=key
+    from dataclasses import replace
+    verified=replace(obs,signals=obs.signals+("slot_tier_one",))
+    run.verify_insertion(verified,key,9.4)
+    good = run.verify_insertion(verified,key,9.5)
     assert "inserted" in good.signals and good.targets == obs.targets
     run.verify_insertion(Scene("hideout"),key,10.)
     assert not run.verify_insertion(obs,key,10.2).targets
+    run.close()
+
+
+def test_existing_failed_map_does_not_outrank_a_new_verified_portal(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"new_ring")
+    zone=run.book.private_hub="HideoutA:1"
+    run.book.unfinished="MapOld:5"
+    run.book.stages.update(("inserted","activated"))
+    ring=Target("ring",(482,180))
+    floor=Scene("hideout",(Target("device",(471,182)),ring,Target("stash",(276,302))),inventory_closed=True)
+    assert run.verify_insertion(floor,zone,6.).targets==(ring,)
+    run.close()
+
+
+def test_death_frame_keeps_all_recent_decisions_when_results_are_frequent(tmp_path):
+    from dataclasses import replace
+    import time
+    run=ScoreRun(tmp_path,FakeEncoder(),"long_death")
+    offer=step(run,1.)
+    now=time.time()
+    for i in range(222):
+        run.recent_combat.append(dict(t=now-14+i/16,session=run.session,instance=offer.zone,source="score_policy",
+                                      captured=float(i),event="decision",screen="field",ack=True,
+                                      action="flask" if not i else "move_left",signals=[]))
+    run._log(replace(offer,screen="death"),"result",True,{"death":-12.})
+    report=json.loads((run.log_path.parent/"death_review_latest.json").read_text(encoding="utf8"))
+    assert report["death_verified"] and report["stats"]["flask_inputs"]==1
+    assert report["stats"]["decision_frames"]==222
     run.close()
 
 
@@ -1222,6 +1258,38 @@ def test_incompatible_selected_node_cannot_discard_a_confirmed_device_receipt(tm
     run.close()
 
 
+def test_mismatched_occupied_item_cancels_transfer_and_cannot_rearm(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"changed_item")
+    zone=run.book.private_hub=run._device_receipt="HideoutA:1"
+    run.selection=run.insertion=(zone,1.,2)
+    run.activation=(zone,1.,0)
+    scene=Scene("atlas",(Target("activate",(398,385)),Target("close",(601,21))),
+                signals=("atlas","selected","occupied","tier_incompatible"))
+    for t in (2.,3.):
+        fresh=run.verify_insertion(scene,zone,t)
+        assert not any(target.name=="activate" for target in fresh.targets)
+        assert not run._device_receipt and not run.insertion and not run.activation
+    assert not run.verify_insertion(Scene("atlas",(scene.targets[0],),
+                                      signals=("selected","occupied","slot_tier_1")),zone,4.).targets
+    run.close()
+
+
+def test_mismatched_bag_prompts_stash_and_a_new_action_cancels_old_activation(tmp_path):
+    from play_runtime.vision_score_scene import Option
+    run=ScoreRun(tmp_path,FakeEncoder(),"not_in_bag")
+    zone=run.book.private_hub="HideoutA:1"
+    run.selection=(zone,1.,2)
+    run.verify_insertion(Scene("atlas",signals=("selected","slot_empty","bag_tier_mismatch")),zone,2.)
+    floor=Scene("hideout",(Target("stash",(461,331)),Target("device",(401,251))),inventory_closed=True)
+    assert run.verify_insertion(floor,zone,3.).targets==(floor.targets[0],)
+    for label in ("node","close","stone"):
+        run.activation=(zone,4.,0)
+        run.arm_verification(SimpleNamespace(screen="atlas",zone=zone,action=Option(
+            "transfer" if label=="stone" else "click",label=label)),5.)
+        assert not run.activation
+    run.close()
+
+
 def test_insertion_receipt_survives_log_growth_and_rotation_within_one_visit(tmp_path):
     run = ScoreRun(tmp_path, FakeEncoder(), "long_visit")
     zone = run.book.zone = run.book.private_hub = "HideoutA:1"
@@ -1247,6 +1315,8 @@ def test_insertion_receipt_survives_log_growth_and_rotation_within_one_visit(tmp
         assert run._device_receipt == zone and not run.book.stages and not run.totals
     empty = dict(transfer, t=13., action="wait")
     for barrier in (record(dict(transfer, t=13., action="click/activate")),
+                    record(dict(empty,signals=["selected","occupied","tier_incompatible"])),
+                    record(dict(empty,ack=False,signals=["selected","occupied","tier_incompatible"])),
                     record(dict(transfer, t=13., action="click/activate", ack=False, reason="late_ack")),
                     record(dict(transfer, t=13., action="click/activate", ack=False, reason="worker_timeout")),
                     record(dict(transfer, t=13., instance="MapTrial:9")),
@@ -1481,11 +1551,12 @@ def test_only_observed_supply_advance_counts_and_does_not_force_a_hub_input(tmp_
     run.close()
 
 
-def test_supply_requires_verified_transfer_and_does_not_pay_again_before_clear(tmp_path,monkeypatch):
+@pytest.mark.parametrize("unfinished", ["", "MapD:1"])
+def test_supply_requires_verified_transfer_and_does_not_pay_again_before_clear(tmp_path,monkeypatch,unfinished):
     run=ScoreRun(tmp_path,FakeEncoder(),"stock")
     key="HideoutA:1"
     run.book.private_hub=key
-    run.book.unfinished="MapD:1"
+    run.book.unfinished=unfinished
     def take(t,signals,points=()):
         monkeypatch.setattr(run.policy,"choose",lambda *a:int(bool(points)))
         return run.offer(np.zeros((576,960,3),np.uint8),scene=Scene("stash",points,signals=signals),
@@ -1500,12 +1571,12 @@ def test_supply_requires_verified_transfer_and_does_not_pay_again_before_clear(t
         take(start+.31,full)
         assert not run.rewards["supplied"]
         take(start+1.,full)
-        assert run.totals["supplied"]==(1. if start==1. else 0.)
+        assert run.totals["supplied"]==(1. if start==1. and not unfinished else 0.)
         assert run.book.supplied
         assert not run.totals["entered"]
         run.close()
         run=ScoreRun(tmp_path,FakeEncoder(),"stock_again")
-    assert run.book.unfinished=="MapD:1"
+    assert run.book.unfinished==unfinished
     run.close()
 
 

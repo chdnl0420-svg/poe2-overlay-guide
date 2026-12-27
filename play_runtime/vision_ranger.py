@@ -89,22 +89,23 @@ def combat_preferences(scene,choices,controls):
     if scene.life <= .66:
         return weights
     frozen = bool({"frozen_focus","boss_frozen"}.intersection(scene.signals))
+    available = {controls.get(c.keys[-1]) for c in choices if c.keys}
     for i, choice in enumerate(choices):
         if not choice.keys:
             continue
         skill = controls.get(choice.keys[-1])
         if skill == "Barrage" and frozen:
             weights[i] = 18.
-        elif skill == "Snipe" and frozen:
+        elif skill == "Snipe" and frozen and "Barrage" not in available:
             weights[i] = 12.
         elif skill == "Ice_Shot" and "q_primed" in scene.signals and not frozen:
             weights[i] = 10.
-        elif skill in ("Snipe","Ice_Shot") and {"q_primed","barrage_primed"}.intersection(scene.signals):
+        elif skill == "Snipe" and "barrage_primed" in scene.signals:
             weights[i] = 6.
-        elif skill == "weapon_q":
-            weights[i] = 5.
-        elif skill == "Ice-Tipped_Arrows":
-            weights[i] = 6.
+        elif skill == "weapon_q" and not {"Freezing_Mark","Ice-Tipped_Arrows"}.intersection(available):
+            weights[i] = 10.
+        elif skill == "Ice-Tipped_Arrows" and "Freezing_Mark" not in available:
+            weights[i] = 10.
         elif skill == "Freezing_Mark":
             weights[i] = 10.
     return weights

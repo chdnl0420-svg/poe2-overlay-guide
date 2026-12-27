@@ -84,6 +84,8 @@ def _nodes(frame, contours):
 def _icon_pattern(gray, point, radius):
     x, y = point
     half = max(2, round(radius * 0.52))
+    if not (half <= x < gray.shape[1]-half and half <= y < gray.shape[0]-half):
+        return None
     icon = cv2.resize(
         gray[y - half : y + half + 1, x - half : x + half + 1], (5, 5), interpolation=cv2.INTER_AREA
     )
@@ -165,7 +167,11 @@ class AtlasProgress:
             x,y=cursor
             box=(max(0,x-260),max(65,y-180),min(960,x+260),min(576,y+180))
             if box[1] < box[3] and box[0] < box[2]:
-                rows.extend(dict(r,x=r["x"]+box[0],y=r["y"]+box[1]) for r in reader.region(frame,box,2.))
+                for r in reader.region(frame,box,2.):
+                    item = dict(r,x=r["x"]+box[0],y=r["y"]+box[1])
+                    if not any(_text(item)==_text(h) and abs(item["x"]-h["x"])<=3
+                               and abs(item["y"]-h["y"])<=3 for h in header):
+                        rows.append(item)
         observation=self.observe(frame,rows,cursor)
         if not observation.tree_open:
             if scene is not None and scene.screen == "hideout" and scene.inventory_closed and not detail:
@@ -187,7 +193,7 @@ class AtlasProgress:
         targets=()
         if observation.allocate_point:
             targets=(Target("atlas_allocate",observation.allocate_point),)
-        elif self.pending is None:
+        elif self.pending is None and self.last is None:
             targets=tuple(Target("unread",p) for p in observation.inspect_points if p not in self.inspected)
         flags=("atlas_point_verified",) if observation.verified else ()
         if not targets and self.pending is None and self.last is None:

@@ -341,26 +341,26 @@ def _bag_stock(reader, frame, cursor, desired=1, supply=None):
     free = 60-len(occupied)
     if desired != 1:
         points = occupied
-        if supply is not None:
-            current = {}
-            for y,y2 in zip(ys,ys[1:]):
-                for x,x2 in zip(xs,xs[1:]):
-                    center = (round((int(x)+int(x2))*480/w),round((int(y)+int(y2))*288/h))
-                    if center in occupied:
-                        tile = raw[y+6:y2-6,x+6:x2-6]
-                        current[center] = cv2.resize(tile,(16,16),interpolation=cv2.INTER_AREA).tobytes()
-            if cursor:
-                cell = next((p for p in current if max(abs(a-b) for a,b in zip(cursor,p)) <= 5),None)
-                if cell:
-                    value = _inspected_item(reader,frame,cursor)
-                    if value is not None:
-                        supply.bag_readings[cell] = (current[cell], value)
-            known = {p:supply.bag_readings[p][1] for p,stamp in current.items()
-                     if p in supply.bag_readings and supply.bag_readings[p][0] == stamp}
-            unknown = tuple(p for p in current if p not in known)
-            if not unknown:
-                return sum(t == desired for t in known.values()),int(free),()
-            return None,int(free),unknown
+    if supply is not None and (desired != 1 or len(points) > 1):
+        current = {}
+        for y,y2 in zip(ys,ys[1:]):
+            for x,x2 in zip(xs,xs[1:]):
+                center = (round((int(x)+int(x2))*480/w),round((int(y)+int(y2))*288/h))
+                if center in points:
+                    tile = raw[y+6:y2-6,x+6:x2-6]
+                    current[center] = cv2.resize(tile,(16,16),interpolation=cv2.INTER_AREA).tobytes()
+        if cursor:
+            cell = next((p for p in current if max(abs(a-b) for a,b in zip(cursor,p)) <= 5),None)
+            if cell:
+                value = _inspected_item(reader,frame,cursor)
+                if value is not None:
+                    supply.bag_readings[cell] = (current[cell], value)
+        known = {p:supply.bag_readings[p][1] for p,stamp in current.items()
+                 if p in supply.bag_readings and supply.bag_readings[p][0] == stamp}
+        unknown = tuple(p for p in current if p not in known)
+        if not unknown:
+            return sum(t == desired for t in known.values()),int(free),()
+        return None,int(free),unknown
     if not points:
         return 0,int(free),()
     if len(points) == 1 and cursor and max(abs(a-b) for a,b in zip(cursor,points[0])) <= 6:
@@ -428,10 +428,11 @@ def _vendor_quote(reader,frame,point,desired=1):
     box = (max(0,x-150),max(0,y-250),min(958,x+150),min(575,y+80))
     rows = _absolute_rows(reader,frame,box)
     lines = [r["text"] for r in rows]
+    check = [r["text"] for r in reader.region(frame,box,2.)]
+    if len(lines)!=4 or sorted("".join(t.split()) for t in lines)!=sorted("".join(t.split()) for t in check):
+        return {}
     level = strict_waystone_level(lines,desired)
     if level is None:
-        return {}
-    if desired != 1 and strict_waystone_level(reader.region(frame,box,2.),desired) != level:
         return {}
     names = [r for r in rows if re.fullmatch(rf"(?:경로석\({desired}등급\)|waystone\(tier{desired}\))","".join(r["text"].lower().split()))]
     levels = [r for r in rows if _tooltip_level(r["text"]) == level]
@@ -564,10 +565,16 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
     vendor = inventory.vendor_open(frame,{"inventory"}) if recent_shop or supply.pending else False
     labeled_shop = (vendor and any("".join(r["text"].split()).casefold() in ("도리아니","doryani")
                                    for r in reader.region(frame,(10,14,370,110),4.)))
-    if vendor and (recent_shop or labeled_shop):
-        supply.shop_at = captured
+    if vendor:
         header = [r["text"].strip().lower() for r in reader.region(frame,(56,25,280,108),4.)]
-        purchase = any(re.fullmatch(r"아이템\s*구매|구매|purchase items|buy items",text) for text in header)
+        purchase = (labeled_shop and sum(bool(re.fullmatch(r"아이템\s*구매|구매|purchase items|buy items",text))
+                                        for text in header)==1
+                    and not any(re.fullmatch(r"(?:아이템\s*)?판매|sell(?: items)?",text) for text in header))
+        if not purchase:
+            supply.shop_at = supply.dialog_at = -math.inf
+            supply.observe("vendor",zone,captured)
+            return Scene("vendor")
+        supply.shop_at = captured
         count_tier = supply.tier
         if supply.pending:
             try:

@@ -154,7 +154,10 @@ class Expedition:
         self.cleared = set(data.get("cleared", ()))
         self.returned = set(data.get("returned", ()))
         self.stages = set(data.get("stages", ()))
+        self.paid_stages = set(data.get("paid_stages", self.stages)).intersection((*self.hub_events, "supplied"))
         self.supplied = data.get("supplied",False)
+        if self.supplied:
+            self.paid_stages.add("supplied")
         self.portals = set(data.get("portals", ()))
         self.cycles = data.get("cycles", 0)
         self.last_clear = data.get("last_clear", "")
@@ -163,7 +166,11 @@ class Expedition:
         self.unfinished = data.get("unfinished", self.zone if self.zone in self.seen - self.cleared else "")
         tier = data.get("desired_tier",1)
         self.desired_tier = tier if type(tier) is int and 1 <= tier <= 16 else 1
-        self.slot_tier = data.get("slot_tier")
+        slot_tier = data.get("slot_tier")
+        self.slot_tier = slot_tier if type(slot_tier) is int and slot_tier == self.desired_tier else None
+        if slot_tier is not None and self.slot_tier is None:
+            self.stages.difference_update(("inserted","activated"))
+        self._empty_slot_frames = 0
         self.active_tier = data.get("active_tier")
         self.run_deaths = data.get("run_deaths",0)
         self.streak = 0
@@ -175,7 +182,7 @@ class Expedition:
                     returned=sorted(self.returned), stages=sorted(self.stages), supplied=self.supplied,
                     portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear,
                     private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished,
-                    desired_tier=self.desired_tier,slot_tier=self.slot_tier,
+                    desired_tier=self.desired_tier,slot_tier=self.slot_tier,paid_stages=sorted(self.paid_stages),
                     active_tier=self.active_tier,run_deaths=self.run_deaths)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
@@ -197,29 +204,37 @@ class Expedition:
             reward["death"] = DEATH_PENALTY * deaths
         if not zone or kind == "unknown":
             self.streak = 0
+            self._empty_slot_frames = 0
             return reward
         changed = self.zone != zone
         stage_changed = False
+        prior_tier = self.desired_tier
+        hub = not atlas and kind == "hideout" and zone == self.private_hub and "unverified_hub" not in signals
+        empty = hub and "slot_empty" in signals and "occupied" not in signals and not deaths
+        if changed or not empty:
+            self._empty_slot_frames = 0
+        if empty:
+            self._empty_slot_frames = min(2, self._empty_slot_frames + 1)
         if deaths or changed or not atlas:
             self.streak = 0
         elif "not_sampled" not in signals:
             self.streak = self.streak + 1 if "complete" in signals else 0
         if atlas:
             if changed and zone not in self.seen:
-                valid_entry = (self.zone==self.private_hub and "activated" in self.stages
+                valid_entry = (self.kind=="hideout" and self.zone==self.private_hub and not deaths and "activated" in self.stages
                                and "portal_entry" in signals and self.slot_tier==self.desired_tier)
                 self.active_tier = self.desired_tier if valid_entry else None
                 self.run_deaths = 0
                 self.slot_tier = None
                 if self.kind == "hideout" and not deaths and not self.unfinished:
                     reward["entered"] = 2.
-                    if (self.last_clear in self.returned and "activated" in self.stages
-                            and "portal_entry" in signals):
+                    if valid_entry and self.last_clear in self.cleared and self.last_clear in self.returned:
                         self.cycles += 1
                         self.last_clear = ""
                         reward["cycle"] = 3.
                 self.seen.add(zone)
                 self.stages.clear()
+                self.paid_stages.clear()
             self.run_deaths += deaths
             if zone not in self.cleared:
                 self.unfinished = zone
@@ -228,6 +243,7 @@ class Expedition:
                 self.supplied = False
                 self.unfinished = ""
                 self.stages.clear()
+                self.paid_stages.clear()
                 self.last_clear = zone
                 reward["clear"] = 5.
         elif kind == "hideout" and "unverified_hub" not in signals:
@@ -236,7 +252,13 @@ class Expedition:
                     self.desired_tier = max(1,self.desired_tier-1)
                     self.active_tier = None
                     self.supplied = False
-            if zone == self.private_hub and "inserted" in signals and (
+            invalid_slot = hub and (self._empty_slot_frames == 2
+                                    or ("occupied" in signals and "tier_incompatible" in signals))
+            if invalid_slot and "activated" not in self.stages:
+                stage_changed = self.slot_tier is not None or "inserted" in self.stages
+                self.slot_tier = None
+                self.stages.discard("inserted")
+            if hub and not invalid_slot and "inserted" in signals and (
                     f"slot_tier_{self.desired_tier}" in signals or
                     (self.desired_tier == 1 and "slot_tier_one" in signals)):
                 stage_changed = self.slot_tier != self.desired_tier
@@ -249,8 +271,11 @@ class Expedition:
                         stage_changed = True
                         break
             if zone==self.private_hub and not self.supplied and "supplied" in signals:
-                reward["supplied"]=1.
+                if not self.unfinished and "supplied" not in self.paid_stages:
+                    reward["supplied"]=1.
+                    self.paid_stages.add("supplied")
                 self.supplied=True
+                stage_changed = True
             if changed and not deaths:
                 if (self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear
                         and "voluntary_return" in signals):
@@ -267,11 +292,13 @@ class Expedition:
                     reward["early_exit"] = -2.25
             for index, name in enumerate(self.hub_events):
                 if (name in signals and name not in self.stages
+                        and not (invalid_slot and name in ("inserted","activated"))
                         and (not index or self.hub_events[index - 1] in self.stages)):
                     self.stages.add(name)
                     stage_changed = True
-                    if not self.unfinished:
+                    if not self.unfinished and name not in self.paid_stages:
                         reward[name] = self.points[name]
+                        self.paid_stages.add(name)
         elif (kind == "town" and changed and self.kind == "combat" and not self.seen
               and not deaths and "town" not in self.stages):
             reward["town"] = 1.
@@ -287,6 +314,10 @@ class Expedition:
             reward["portal_visible"] = .35
             self.portals.add(zone)
         self.zone, self.kind = zone, kind
+        if self.desired_tier != prior_tier:
+            self.slot_tier = None
+            self.stages.difference_update(("inserted","activated"))
+            stage_changed = True
         if changed or reward or stage_changed:
             self.save()
         return reward

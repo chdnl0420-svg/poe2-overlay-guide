@@ -96,7 +96,7 @@ class ScoreRun:
         self.supply = WaystoneSupply(root)
         self.atlas_progress = AtlasProgress()
         self.supply.tier = self.reader.desired_tier = self.book.desired_tier
-        self.recent_combat = deque(maxlen=192)
+        self.recent_combat = deque()
         self.death_summary = ""
         self.survey = Survey(folder)
         self.exploration = Exploration()
@@ -148,7 +148,7 @@ class ScoreRun:
         self._landmark_rebased = set()
         self._next_boss_restore = 0.
         self._depleted_streak = 0
-        self._empty_device_zone = None
+        self._empty_device = None
         self._device_receipt = None
         self._receipt_empty_frames = 0
         self._dead_ring_zone = ""
@@ -337,6 +337,9 @@ class ScoreRun:
             self.ui_actions["early_exit"] = (offer,now,None)
         if offer.action.label == "ring" and offer.screen == "hideout":
             self.ui_actions["entered"] = (offer,now,None)
+        if offer.screen == "atlas" and offer.action.label in ("node","close","stone"):
+            self.activation = None
+            self.ui_actions.pop("activated",None)
         if offer.screen == "atlas" and offer.action.label == "activate":
             self._device_receipt = None
             self._receipt_empty_frames = 0
@@ -408,7 +411,7 @@ class ScoreRun:
                 and {"personal","bag_unmarked"}.issubset(previous.signals)
                 and ("stock" in previous.signals or "tab" in previous.targets)):
             return -.35
-        if previous.screen=="atlas" and {"bag_unmarked","tier_incompatible","travel_only"}.intersection(getattr(previous,"signals",())):
+        if previous.screen=="atlas" and {"bag_unmarked","bag_tier_mismatch","tier_incompatible","travel_only"}.intersection(getattr(previous,"signals",())):
             return 0.
         if (previous.screen != "atlas" or scene.screen not in ("hideout","stash")
                 or previous.action.label != "close" or self.activation is not None):
@@ -453,6 +456,12 @@ class ScoreRun:
         if self._device_receipt != zone:
             self._device_receipt = None
             self._receipt_empty_frames = 0
+        if scene.screen=="atlas" and {"occupied","tier_incompatible"}.issubset(scene.signals):
+            self._device_receipt = self.insertion = self.activation = None
+            self._receipt_empty_frames = 0
+            self.ui_actions.pop("inserted",None)
+            self.ui_actions.pop("activated",None)
+            return replace(scene,targets=tuple(t for t in scene.targets if t.name=="close"))
         if scene.screen == "atlas" and "covered_title" in scene.signals:
             if self.selection and self.selection[0] != zone:
                 self.selection = None
@@ -460,13 +469,14 @@ class ScoreRun:
                 self.insertion = None
             return scene
         stock_seen = not {"occupied", "bag_marked", "supplied"}.isdisjoint(scene.signals)
-        if zone != self._empty_device_zone or stock_seen:
-            self._empty_device_zone = None
+        if stock_seen or (self._empty_device and zone != self._empty_device[0]):
+            self._empty_device = None
         if scene.screen == "hideout" and self.is_private_hub(scene, zone):
             drop_targets = {"waypoint"}
             if self.book.supplied:
                 drop_targets.add("stash")
-            elif (self._empty_device_zone == zone and scene.inventory_closed and "bag_unmarked" in scene.signals
+            elif (zone and self._empty_device and scene.inventory_closed
+                  and ("bag_unmarked" in scene.signals or self._empty_device[1]=="bag_tier_mismatch")
                   and "supply_check_device" not in scene.signals
                   and self.insertion is None and self.activation is None
                   and self.book.stages.isdisjoint(("inserted", "activated"))
@@ -477,7 +487,7 @@ class ScoreRun:
         if scene.screen == "hideout" and dead_ring:
             scene = replace(scene, targets=tuple(t for t in scene.targets if t.name != "ring"))
         elif (scene.screen == "hideout" and "activated" in self.book.stages
-                and not self.book.unfinished
+                and zone and zone==self.book.private_hub
                 and any(t.name == "ring" for t in scene.targets)):
             scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("device", "stash", "waypoint")))
         if (scene.screen == "stash" and "inserted" in self.book.stages and "activated" not in self.book.stages):
@@ -512,8 +522,9 @@ class ScoreRun:
                 seen = min(2,seen+1) if "selected" in scene.signals else 0
                 self.selection = (source,at,seen)
                 ready = seen == 2
-        if ready and zone == self.book.private_hub and "bag_unmarked" in scene.signals and not stock_seen:
-            self._empty_device_zone = zone
+        if (ready and zone == self.book.private_hub and not stock_seen
+                and {"bag_unmarked","bag_tier_mismatch"}.intersection(scene.signals)):
+            self._empty_device = zone, "bag_tier_mismatch" if "bag_tier_mismatch" in scene.signals else "bag_unmarked"
         if zone and self._device_receipt == zone:
             empty_slot = ready and self._empty_compatible_slot(scene.signals)
             self._receipt_empty_frames = self._receipt_empty_frames + 1 if empty_slot else 0
@@ -536,8 +547,6 @@ class ScoreRun:
                         self._device_receipt = zone
                         self._receipt_empty_frames = 0
                     self.insertion = (source, at, min(2, seen+1))
-                    if seen >= 1 and self.book.desired_tier == 1:
-                        return self._prune_atlas_close(replace(scene, signals=scene.signals + ("inserted",)))
                 elif seen:
                     self.insertion = None
         return self._prune_atlas_close(replace(scene, targets=tuple(t for t in scene.targets if t.name != "activate")))
@@ -597,6 +606,9 @@ class ScoreRun:
                 if row["t"] < started or row["instance"] != zone:
                     return False
                 if row["action"] == "click/activate":
+                    return False
+                if (row.get("screen")=="atlas"
+                        and {"occupied","tier_incompatible"}.issubset(row.get("signals",()))):
                     return False
                 late_transfer = (row.get("reason") == "late_ack" and row.get("action") == "transfer/stone"
                                  and row.get("screen") == "atlas")
@@ -825,6 +837,8 @@ class ScoreRun:
             self.ranger = RangerCombat()
         if zone!=self.zone and self.zone:
             self.atlas_progress = AtlasProgress()
+            self.supply.observe("",zone,captured)
+            self.reader._bag_tiers.clear()
         if zone!=self.zone or deaths or scene.screen!="field":
             self.focus = EnemyFocus()
         if zone != self.zone:
@@ -1031,7 +1045,9 @@ class ScoreRun:
             signals.add("activated")
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
         if self.reader.desired_tier != self.book.desired_tier:
-            self.insertion = self.selection = self._device_receipt = None
+            self.insertion = self.selection = self._device_receipt = self.activation = None
+            self._empty_device = None
+            self.ui_actions.pop("activated",None)
             self.reader.desired_tier = self.supply.tier = self.book.desired_tier
         if "supplied" in signals or scores.get("supplied", 0.) > 0.:
             self._bad_atlas_nodes.clear()
@@ -1407,7 +1423,9 @@ class ScoreRun:
         self.combat.observe(record)
         self.interface.observe(record)
         self.journal.append(record)
-        if offer.screen == "field":
+        while self.recent_combat and self.recent_combat[0]["t"] < record["t"]-15.:
+            self.recent_combat.popleft()
+        if (offer.screen == "field" and event=="decision") or (ack and rewards.get("death",0)<0):
             self.recent_combat.append(record)
         if ack and rewards.get("death",0) < 0:
             from .vision_death_review import build_death_review, save_death_review

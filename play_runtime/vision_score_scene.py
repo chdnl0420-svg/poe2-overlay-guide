@@ -1188,20 +1188,36 @@ class Reader:
             targets.append(Target("unread",(x,y)))
         return targets
 
-    def recheck_activation(self, frame, detail, approved):
+    def recheck_activation(self, frame, detail, approved, approved_frame):
         if (approved.screen != "atlas" or "inserted" not in approved.signals
                 or not self._matches_desired_tier(self.desired_tier)):
             return None
         confirmed = {str(s) for s in approved.signals if re.fullmatch(r"slot_tier_\d+",str(s))}
         if ("slot_tier_one" in approved.signals and not self._matches_desired_tier(1)
                 or confirmed and confirmed != {f"slot_tier_{self.desired_tier}"}
-                or self.desired_tier != 1 and not confirmed):
+                or not confirmed and "slot_tier_one" not in approved.signals):
             return None
         current = self.read(frame,"hideout",detail,None,False,False,private_hub=True)
         if current is None or current.screen != "atlas" or not {"selected","occupied"}.issubset(current.signals):
             return None
         slots = [target for target in approved.targets if target.name == "unread"]
         if len(slots) != 1 or slots[0] not in current.targets:
+            return None
+        x,y = slots[0].point
+        if (not (10<=x<=942 and 9<=y<=556)
+                or any(getattr(p,"shape",None)!=(576,960,3) or p.dtype!=np.uint8 for p in (frame,approved_frame))):
+            return None
+        area = np.s_[y-9:y+20,x-10:x+18]
+        before,after = approved_frame[area].astype(np.int16),frame[area].astype(np.int16)
+        blue,green,red = (before-after).transpose(2,0,1)
+        bright = np.maximum(before.max(axis=2),after.max(axis=2))>85
+        if (np.abs(red).max()>5 or np.abs(blue+green).max()>10
+                or np.any(np.maximum(np.abs(blue),np.abs(green)) > np.where(bright,5,28))):
+            return None
+        def ink(patch):
+            return (patch.min(axis=2)>80) & (np.ptp(patch,axis=2)<35)
+        reference = ink(before)
+        if np.count_nonzero(reference)<20 or not np.array_equal(reference,ink(after)):
             return None
         return current
 

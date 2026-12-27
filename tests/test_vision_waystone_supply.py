@@ -162,7 +162,9 @@ def test_observer_requires_acknowledged_doryani_dialog_and_purchase_tab(tmp_path
     monkeypatch.setattr(mod,"_vendor_quote",lambda *a:dict(tier=1,level=65,price_gold=5000,quantity=1,item_point=POINT))
     header.append(dict(text="판매"))
     assert inspect(5.3).targets == ()
-    header[:] = [dict(text="아이템 구매")]
+    assert inspect(5.31).screen=="vendor_dialog"
+    supply.shop_opened(ZONE,5.32)
+    header[:] = [dict(text="도리아니"),dict(text="아이템 구매")]
     assert [t.name for t in inspect(5.4).targets] == ["unread"]
     assert [t.name for t in inspect(5.5).targets] == ["buy_t1"]
     assert inspect(5.5) is None
@@ -302,3 +304,24 @@ def test_verified_ordinary_english_bag_items_do_not_hold_high_tier_scan(kind):
     assert _inspected_item(reader,None,(700,360)) == 0
     reader.region = lambda *a:[dict(text=f"Item Class: {kind}"),dict(text="Waystone (Tier 2)")]
     assert _inspected_item(reader,None,(700,360)) is None
+
+
+def test_multiple_tier_marks_in_t1_bag_are_audited_once_per_unchanged_item(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod, vision_score_scene as scene
+    frame=np.zeros((576,960,3),np.uint8)
+    xs=np.arange(650,910,20)
+    ys=np.arange(320,440,20)
+    points=((660,330),(680,330))
+    frame[324:335,654:665]=150
+    frame[324:335,674:685]=160
+    reader=SimpleNamespace(original=frame,item_tier=lambda _,pt:1 if pt==points[1] else 2)
+    supply=WaystoneSupply(tmp_path)
+    monkeypatch.setattr(scene,"_grid_axis",lambda a,b,c,n:xs if n==12 else ys)
+    monkeypatch.setattr(scene,"_tier_marks",lambda *unused:points)
+    assert mod._bag_stock(reader,frame,None,1,supply)[0] is None
+    assert mod._bag_stock(reader,frame,points[0],1,supply)[2] == (points[1],)
+    assert mod._bag_stock(reader,frame,points[1],1,supply)[0] == 1
+    frame[324:335,654:665]=30
+    assert mod._bag_stock(reader,frame,None,1,supply)[0] is None

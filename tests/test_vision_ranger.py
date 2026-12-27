@@ -202,6 +202,31 @@ def test_channel_can_shorten_renewal_lease_but_never_extend_it():
     assert not session._valid_vision_hold_params(dict(hold,attack="right"))
 
 
+def test_freeze_prior_ranks_the_skill_across_moving_and_still_variants(tmp_path):
+    from play_runtime.vision_ranger import RangerCombat,combat_preferences
+    from play_runtime.vision_score_policy import ScorePolicy
+    from play_runtime.vision_score_scene import features,STATE_DIM,ACTION_DIM,action_groups
+    policy=ScorePolicy(tmp_path,STATE_DIM,ACTION_DIM,seed=1,group_by=action_groups)
+    ranger=RangerCombat()
+    frame=np.zeros((576,960,3),np.uint8)
+    controls={"skill_5":"Barrage","skill_6":"Snipe","mouse_right":"Ice_Shot","move_left":"","dodge":""}
+    bar=(533,192,48)
+    enemy=Scene("field",life=1.,mana=1.,bars=(bar,),focus=bar,signals=("frozen_focus",))
+    def distribution(at):
+        scene,bound=ranger.prepare(enemy,controls,at)
+        actions=options(scene,bound)
+        policy.skill_prior=combat_preferences(scene,actions,bound)
+        state,vectors=features(frame,scene,actions,[0.]*96,None)
+        p=policy.probabilities(state,vectors)
+        assert p.sum()==pytest.approx(1.) and np.all(p>0)
+        return {key:sum(v for v,c in zip(p,actions) if key in c.keys) for key in controls}
+    first=distribution(1.)
+    assert first["skill_5"]>first["skill_6"]
+    ranger.accepted("Barrage",1.1)
+    second=distribution(1.7)
+    assert second["skill_6"]>second["mouse_right"] and second["skill_5"]==0
+
+
 def test_channel_lease_includes_time_spent_rechecking_the_shot(monkeypatch):
     import threading
     monkeypatch.setattr(session,"_hands_off",lambda **kw:None)

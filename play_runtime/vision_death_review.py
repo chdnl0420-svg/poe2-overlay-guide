@@ -37,7 +37,9 @@ def _stats(rows,at):
     decisions = {}
     for r in rows:
         if r.get("event") == "decision" and r.get("screen") == "field" and _number(r.get("captured")):
-            decisions.setdefault(r["captured"],r)
+            previous = decisions.get(r["captured"])
+            if previous is None or (previous.get("ack") is not True and r.get("ack") is True):
+                decisions[r["captured"]]=r
     ordered = sorted(decisions.values(),key=lambda r:r["captured"])
     inputs = [r for r in ordered if r.get("ack") is True]
     life = [(r["captured"],r["life"]) for r in ordered if "life_confirmed" in (r.get("signals") or ())
@@ -55,7 +57,7 @@ def _stats(rows,at):
                 max_drop_pct_points=round(max(drops),1) if drops else None)
 
 
-def _resist_evidence(build,zone,session,at):
+def _resist_evidence(build,zone,session,at,max_pool):
     hit = build.get("fatal_hit")
     if (not isinstance(hit,dict) or not session or hit.get("session")!=session or hit.get("instance")!=zone or
             hit.get("build_id") != build.get("id") or
@@ -74,7 +76,8 @@ def _resist_evidence(build,zone,session,at):
     cap = min(90.,max(50.,cap))
     res = max(-100.,min(cap,stats[f"{element}_res_pct"]+bonus))
     raw,actual,pool = (hit[k] for k in ("unmitigated_damage","damage_taken","available_pool"))
-    if (res != hit["resistance_pct"] or res >= cap or not raw > 0 or not actual >= pool > 0
+    if (not math.isclose(res,hit["resistance_pct"],abs_tol=.05,rel_tol=0.) or res >= cap or not raw > 0
+            or not actual >= pool > 0 or pool > max_pool
             or abs(actual-raw*(1.-res/100.))>1 or raw*(1.-cap/100.) >= pool):
         return None
     return dict(damage_type=element,resist_pct=res,cap_pct=cap,observed_damage=actual,
@@ -129,16 +132,18 @@ def build_death_review(rows,*,zone,death_time,build=None,options=(),balances=Non
     if not _number(death_time) or not zone:
         raise ValueError("사망 시각과 지도 인스턴스가 필요합니다.")
     window = [r for r in rows if isinstance(r,dict) and r.get("source")=="score_policy"
-              and r.get("instance")==zone and _number(r.get("t")) and death_time-15 <= r["t"] <= death_time]
-    marker = next((r for r in sorted(window,key=lambda r:r["t"],reverse=True)
-                   if death_time-r["t"]<=2 and _death_entry(r)),None)
+              and r.get("instance")==zone and _number(r.get("t")) and death_time-17 <= r["t"] <= death_time]
+    markers = [r for r in window if death_time-r["t"]<=2 and _death_entry(r)]
+    marker = max(markers,key=lambda r:(r.get("event")!="decision",r["t"]),default=None)
+    if marker:
+        death_time = marker["t"]
     session = marker.get("session") if marker else None
-    relevant = [r for r in window if session and r.get("session")==session and r["t"]<=marker["t"]]
+    relevant = [r for r in window if session and r.get("session")==session and death_time-15<=r["t"]<=death_time]
     earlier = max((r["t"] for r in relevant if _death_entry(r) and r["t"] < marker["t"]-2),default=-math.inf)
     stats = _stats([r for r in relevant if r["t"]>earlier],death_time)
     verified = isinstance(build,dict) and build.get("verified") is True and bool(build.get("id"))
     base = _build_metrics(build.get("stats")) if verified else None
-    proof = _resist_evidence(build,zone,session,death_time) if base else None
+    proof = _resist_evidence(build,zone,session,death_time,base["raw_pool"]) if base else None
     gear,passives = _compare(build,base,options,balances or {},proof) if base else ([],[])
     summary = [f"사망 전 15초에 수락된 생명력 플라스크 입력 {stats['flask_inputs']}회, 구르기 입력 {stats['dodge_inputs']}회입니다."
                if marker and stats["decision_frames"] else "사망 직전의 같은 세션 전투 기록을 확인하지 못했습니다."]

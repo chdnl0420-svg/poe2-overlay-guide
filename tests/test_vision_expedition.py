@@ -111,6 +111,7 @@ def test_no_cycle_for_a_return_without_portal_or_entry_without_approved_action(t
 def test_only_proved_new_map_closes_cycle_without_repeat_credit(tmp_path):
     from play_runtime.vision_expedition import Expedition
     book = Expedition(tmp_path)
+    book.private_hub = "HideoutShrine:1"
     assert not book.observe("G6_4:11", "combat", False, 0, {"complete"})
     assert not book.cleared
     assert not book.observe("G6_4:11", "combat", False, 0, set())
@@ -131,10 +132,99 @@ def test_only_proved_new_map_closes_cycle_without_repeat_credit(tmp_path):
     assert not book.observe("MapPlaza:8", "combat", True, 0, set())
     assert not book.observe("HideoutShrine:1", "hideout", False, 0, set())
     for tag in ("atlas", "selected", "inserted", "activated"):
-        book.observe("HideoutShrine:1", "hideout", False, 0, {tag})
+        signals = {tag, "slot_tier_one"} if tag == "inserted" else {tag}
+        book.observe("HideoutShrine:1", "hideout", False, 0, signals)
     assert book.observe("MapPlaza:12", "combat", True, 0, {"portal_entry"})["cycle"] > 0
     assert book.cycles == 1
     assert not book.observe("MapPlaza:12", "combat", True, 0, set())
+
+
+def test_cycle_requires_private_hub_and_current_matching_slot_tier(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    for i, (source, tier) in enumerate((("HideoutOther", 2), ("HideoutOwn", 1), ("HideoutOwn", None))):
+        book = Expedition(tmp_path / str(i))
+        book.private_hub, book.zone, book.kind = "HideoutOwn", source, "hideout"
+        book.last_clear = "MapCleared:1"
+        book.cleared.add(book.last_clear)
+        book.returned.add(book.last_clear)
+        book.stages.update(book.hub_events)
+        book.desired_tier, book.slot_tier = 2, tier
+        assert "cycle" not in book.observe("MapNext:2", "combat", True, 0, {"portal_entry"})
+        assert book.cycles == 0 and book.active_tier is None
+
+
+def test_confirmed_empty_revokes_unactivated_insert_and_allows_lower_stock_without_repeat_credit(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book = Expedition(tmp_path)
+    book.zone = book.private_hub = "HideoutOwn"
+    book.kind, book.desired_tier = "hideout", 3
+    def visit(*signals):
+        return book.observe(book.zone, "hideout", False, 0, set(signals))
+    assert "inserted" in visit("atlas","selected","inserted","slot_tier_3")
+    visit("atlas","selected","slot_empty")
+    visit("atlas","covered_title")
+    visit("atlas","selected","slot_empty")
+    assert book.slot_tier == 3
+    visit("atlas","selected","slot_empty")
+    book = Expedition(tmp_path)
+    assert book.slot_tier is None and "inserted" not in book.stages
+    visit("supply_lower_tier_2")
+    assert book.desired_tier == 2
+    assert "inserted" not in visit("atlas","selected","inserted","slot_tier_2")
+    assert book.slot_tier == 2 and "inserted" in book.stages
+    visit("atlas","selected","occupied","tier_incompatible")
+    assert book.slot_tier is None and "inserted" not in book.stages
+
+
+def test_consumed_slot_does_not_revoke_portal_pair_or_credit_failed_map(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book = Expedition(tmp_path)
+    hub = book.private_hub = "HideoutOwn"
+    book.unfinished = "MapFailed:1"
+    book.observe(hub,"hideout",False,0,{"atlas","selected","inserted","slot_tier_1"})
+    book.observe(hub,"hideout",False,0,{"activated"})
+    for _ in range(2):
+        book.observe(hub,"hideout",False,0,{"atlas","selected","slot_empty"})
+    assert book.slot_tier == 1 and "activated" in book.stages
+    rewards = book.observe("MapNext:2","combat",True,0,{"portal_entry"})
+    assert book.active_tier == 1 and not {"clear","cycle","entered"}.intersection(rewards)
+
+
+def test_tier_change_invalidates_old_preparation_on_disk(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book = Expedition(tmp_path)
+    book.zone = book.unfinished = "MapFailed:1"
+    book.kind = "combat"
+    book.private_hub = "HideoutOwn"
+    book.desired_tier = book.slot_tier = book.active_tier = 3
+    book.stages.update(book.hub_events)
+    book.observe(book.private_hub,"hideout",False,1,set())
+    book = Expedition(tmp_path)
+    assert book.desired_tier == 2 and book.slot_tier is None
+    assert book.stages.isdisjoint(("inserted","activated"))
+    assert book.unfinished == "MapFailed:1" and not book.cycles
+
+
+def test_resupply_state_survives_depletion_without_farming_reward_or_paying_for_failed_map(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book = Expedition(tmp_path)
+    hub = book.private_hub = "HideoutOwn"
+    def supplied():
+        return book.observe(hub,"hideout",False,0,{"supplied"})
+    assert supplied()["supplied"] == 1.
+    assert book.mark_depleted()
+    book = Expedition(tmp_path)
+    assert "supplied" not in supplied()
+    book = Expedition(tmp_path)
+    assert book.supplied
+    book.observe("MapFailed:1","combat",True,0,set())
+    assert book.mark_depleted()
+    assert "supplied" not in supplied()
+    assert book.unfinished == "MapFailed:1" and Expedition(tmp_path).supplied
+    for _ in range(3):
+        book.observe("MapFailed:1","combat",True,0,{"complete"})
+    book.observe(hub,"hideout",False,0,{"voluntary_return"})
+    assert supplied()["supplied"] == 1.
 
 
 def test_death_respawn_full_bag_and_unknown_transition_are_not_clear(tmp_path):
