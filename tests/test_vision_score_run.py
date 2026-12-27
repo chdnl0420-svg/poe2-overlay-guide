@@ -835,7 +835,9 @@ def test_repeat_closed_panel_costs_only_the_original_opening_after_actual_return
     def roundtrip(t,changed=False):
         step(t,floor,2 if screen=="stash" else 1)
         if gap=="guard" and screen=="atlas_tree":
+            run._hub_delay=zone,(0,84),t,.035
             run.recover(zone,t+.033,"menu_or_edit")
+            assert run._hub_delay is None
             assert run.pending is None and run.deferred is None and run.proposal is None
         if gap:run.unverified(t+.18,zone,0)
         view=Scene(screen,panel.targets,signals=("stock",)) if changed else panel
@@ -931,6 +933,40 @@ def test_background_grading_uses_only_confirmed_hideout_scenes(tmp_path,monkeypa
         run._observe(frame,Scene(screen),float(i+1),zone,kind,False,deaths)
     run.close()
     assert checks==[True,True,False,False,False,False,False,False]
+
+
+@pytest.mark.parametrize("case",["roundtrip","idle","moved","lateral","changed","gap","timeout","old_balance","no_map","other","jump"])
+def test_hub_motion_only_refunds_recorded_time_cost_near_same_landmark(tmp_path,monkeypatch,case):
+    run=ScoreRun(tmp_path,FakeEncoder(),"observed-distance")
+    zone=run.book.zone=run.book.private_hub="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.closest[zone]=8.
+    f=np.full((576,960,3),25,np.uint8)
+    def take(t,y,index=1,where=zone,signals=("tab_map_visible",)):
+        sc=Scene("hideout",offset=y if isinstance(y,tuple) else (0,y),signals=signals)
+        monkeypatch.setattr(run.policy,"choose",lambda *args:index)
+        offer=run.offer(f,scene=sc,captured=t,zone=where,kind="hideout",atlas=False,deaths=0,bound=("move_down","move_up"))
+        run.ack(offer,True,t+.02)
+    take(1.,60)
+    take(2.,84,0 if case in ("idle","moved","timeout","lateral") else 1)
+    loss=run.last_rewards["delay"]
+    assert sum(run.last_rewards.values())==pytest.approx(-.035*.98)
+    if case in ("idle","moved","timeout"):
+        take(37. if case=="timeout" else 3.,75 if case=="moved" else 84)
+    if case=="lateral":
+        take(3.,(50,67))
+    if case=="old_balance":
+        run._hub_delay=zone,(0,84),-27.,-loss
+    if case=="gap":
+        run.recover(zone,2.1,"focus_lost")
+    take(38. if case=="timeout" else 4.,{"jump":-50,"lateral":(40,52)}.get(case,60),
+         where="HideoutB:1" if case=="other" else zone,
+         signals=("tab_map_visible","supply_seek_vendor") if case=="changed"
+                 else () if case=="no_map" else ("tab_map_visible",))
+    assert run.totals["regained"]==pytest.approx({"roundtrip":-loss,"idle":-2*loss}.get(case,0.))
+    assert run.totals["regained"]+run.totals["delay"]<=1e-8
+    assert not run.totals["approach"]
+    run.close()
 
 
 def test_verified_progress_in_hideout_does_not_cost_delay_or_reward_retracing(tmp_path,monkeypatch):

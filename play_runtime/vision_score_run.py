@@ -109,7 +109,7 @@ class ScoreRun:
         self.last_rewards = {}
         self.last_action = ""
         self._previous_ui = None
-        self._start_landmark = self._ready_since = None
+        self._start_landmark = self._ready_since = self._hub_delay = None
         self._timed_frame = None
         self.captures = {}
         self.last_enemy = None
@@ -454,6 +454,34 @@ class ScoreRun:
                 self.book.save()
                 self.destination = None
         return self.book.private_hub == zone
+
+    def _score_hub_motion(self,previous,scene,zone,now):
+        prior,self._hub_delay=self._hub_delay,None
+        if (not zone or zone!=previous.zone or zone!=self.book.private_hub
+                or previous.screen!="hideout" or scene.screen!="hideout"
+                or self._start_landmark!=self.landmark_key or not previous.state[-3] or scene.offset is None
+                or "tab_map_visible" not in previous.signals or "tab_map_visible" not in scene.signals
+                or not 0<now-self.ack_time<=2.8 or previous.offered<=1):
+            return
+        start=np.rint(previous.state[-2:]*160.)
+        shift=np.linalg.norm(start-scene.offset)
+        if shift>=65. or (previous.action.kind!="play" and shift>=4.) or "repeat_view" in self.ui_actions:
+            return
+        balance,since=0.,now
+        if prior:
+            key,after,at,cost=prior
+            if key==self.landmark_key and 0<now-at<=30. and np.linalg.norm(start-after)<4.:
+                balance,since=cost,at
+        progress=float(np.linalg.norm(start)-np.linalg.norm(scene.offset))
+        if progress>=4.:
+            refund=min(balance,max(0.,min(.3,progress/120.)-self.rewards.get("approach",0.)))
+            if refund:
+                self.rewards["regained"]=refund
+                balance-=refund
+        else:
+            balance=min(.3,balance-self.rewards.get("delay",0.))
+        if balance>0:
+            self._hub_delay=self.landmark_key,scene.offset,since,balance
 
     def _score_visit(self, scene, zone, now, deaths, scores):
         visit=self.ui_actions.get("repeat_view")
@@ -876,6 +904,7 @@ class ScoreRun:
         self.interrupt()
 
     def interrupt(self):
+        self._hub_delay=None
         self.ui_actions.pop("recovery",None)
         self.ui_actions.pop("repeat_view",None)
         self._previous_ui = self._map_walls = self._timed_frame = None
@@ -1321,6 +1350,10 @@ class ScoreRun:
                 self._previous_ui = before
             else:
                 self._previous_ui = None
+            if not terminal and scene.screen=="hideout" and not self.rewards.keys()-{"delay","approach"}:
+                self._score_hub_motion(previous,scene,zone,captured)
+            else:
+                self._hub_delay=None
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:
