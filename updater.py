@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -506,7 +507,9 @@ _PYINSTALLER_ENV_KEYS = (
     "QML2_IMPORT_PATH",
     "QT_QPA_PLATFORM_PLUGIN_PATH",
 )
+_PYINSTALLER_ENV_KEYS_UPPER = frozenset(k.upper() for k in _PYINSTALLER_ENV_KEYS)
 _MEI_DIR_RE = re.compile(r"^_MEI(\d+)$", re.I)
+_BINARY_LOCK_SUFFIXES = frozenset((".dll", ".pyd", ".exe"))
 
 
 def _is_mei_path(entry: str, temp_root: Path, active_meipass: Optional[Path]) -> bool:
@@ -540,8 +543,9 @@ def _clean_pyinstaller_env(
         raw_mp = getattr(sys, "_MEIPASS", None)
         if raw_mp:
             meipass = Path(str(raw_mp))
-    for key in _PYINSTALLER_ENV_KEYS:
-        env.pop(key, None)
+    for k in list(env.keys()):
+        if k.upper() in _PYINSTALLER_ENV_KEYS_UPPER:
+            env.pop(k, None)
     for k in list(env.keys()):
         if k.upper() == "PATH":
             entries = [p for p in env[k].split(os.pathsep) if not _is_mei_path(p, temp_root, meipass)]
@@ -567,17 +571,26 @@ def _pid_is_alive(pid: int) -> bool:
     if sys.platform == "win32":
         try:
             import ctypes
+            from ctypes import wintypes
 
-            handle = ctypes.windll.kernel32.OpenProcess(0x00100000 | 0x1000, False, int(pid))
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(0x00100000 | 0x1000, False, int(pid))
             if not handle:
-                return ctypes.GetLastError() == 5
+                return ctypes.get_last_error() == 5
             try:
-                code = ctypes.c_ulong(0)
-                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
                     return code.value == 259
                 return True
             finally:
-                ctypes.windll.kernel32.CloseHandle(handle)
+                kernel32.CloseHandle(handle)
         except Exception:
             return True
     try:
@@ -587,6 +600,52 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
+def _has_locked_binary(dir_path: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        invalid_handle = ctypes.c_void_p(-1).value
+        for walk_root, _, files in os.walk(dir_path, followlinks=False):
+            for fname in files:
+                if os.path.splitext(fname)[1].lower() not in _BINARY_LOCK_SUFFIXES:
+                    continue
+                full = os.path.join(walk_root, fname)
+                if os.path.islink(full):
+                    return True
+                handle = kernel32.CreateFileW(full, 0xC0000000, 0, None, 3, 0x80, None)
+                if not handle or handle == invalid_handle:
+                    return True
+                kernel32.CloseHandle(handle)
+        return False
+    except Exception:
+        return True
+
+
+def _norm_path_variants(p: Path) -> set[str]:
+    variants = {os.path.normcase(os.path.normpath(str(p)))}
+    try:
+        variants.add(os.path.normcase(os.path.normpath(str(p.resolve()))))
+    except OSError:
+        pass
+    return variants
+
+
 def cleanup_stale_mei_dirs(
     temp_dir: Optional[Path] = None,
     *,
@@ -594,6 +653,7 @@ def cleanup_stale_mei_dirs(
     active_meipass: Optional[Path] = None,
     now: Optional[float] = None,
     pid_alive_fn: Optional[Callable[[int], bool]] = None,
+    binary_locked_fn: Optional[Callable[[Path], bool]] = None,
 ) -> int:
     root = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
     if not root.is_dir():
@@ -603,21 +663,22 @@ def cleanup_stale_mei_dirs(
         raw_mp = getattr(sys, "_MEIPASS", None)
         if raw_mp:
             meipass = Path(str(raw_mp))
-    active_norm = os.path.normcase(os.path.normpath(str(meipass))) if meipass is not None else ""
+    active_norms = _norm_path_variants(meipass) if meipass is not None else set()
     now_ts = time.time() if now is None else float(now)
     is_alive = pid_alive_fn or _pid_is_alive
+    is_locked = binary_locked_fn or _has_locked_binary
     removed = 0
     try:
         entries = list(root.iterdir())
     except OSError:
         return 0
     for child in entries:
-        if not child.is_dir():
+        if child.is_symlink() or not child.is_dir():
             continue
         m = _MEI_DIR_RE.match(child.name)
         if not m:
             continue
-        if active_norm and os.path.normcase(os.path.normpath(str(child))) == active_norm:
+        if active_norms and (active_norms & _norm_path_variants(child)):
             continue
         try:
             age = now_ts - child.stat().st_mtime
@@ -627,9 +688,12 @@ def cleanup_stale_mei_dirs(
             continue
         digits = m.group(1)
         candidate_pids = [int(digits)]
-        if len(digits) > 1:
-            candidate_pids.append(int(digits[:-1]))
+        for trim in (1, 2, 3):
+            if len(digits) > trim:
+                candidate_pids.append(int(digits[:-trim]))
         if any(is_alive(p) for p in candidate_pids if p > 0):
+            continue
+        if is_locked(child):
             continue
         try:
             shutil.rmtree(child, ignore_errors=False)
@@ -658,28 +722,36 @@ def launch_installed_overlay(install_dir: Path) -> bool:
                     creationflags=flags,
                 )
                 return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).warning("launch_installed_overlay admin Popen failed: %s", exc)
         import ctypes
 
+        saved_env = dict(os.environ)
         try:
-            rc = ctypes.windll.shell32.ShellExecuteW(
-                None,
-                "runas",
-                str(exe),
-                None,
-                str(exe.parent),
-                1,
-            )
-            if rc > 32:
+            os.environ.clear()
+            os.environ.update(clean_env)
+            try:
+                rc = ctypes.windll.shell32.ShellExecuteW(
+                    None,
+                    "runas",
+                    str(exe),
+                    None,
+                    str(exe.parent),
+                    1,
+                )
+                if rc > 32:
+                    return True
+            except Exception as exc:
+                logging.getLogger(__name__).warning("launch_installed_overlay ShellExecuteW failed: %s", exc)
+            try:
+                os.startfile(str(exe))
                 return True
-        except Exception:
-            pass
-        try:
-            os.startfile(str(exe))
-            return True
-        except Exception:
-            return False
+            except Exception as exc:
+                logging.getLogger(__name__).warning("launch_installed_overlay startfile failed: %s", exc)
+                return False
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
 
     subprocess.Popen([str(exe)], cwd=str(exe.parent), env=clean_env, close_fds=True)
     return True

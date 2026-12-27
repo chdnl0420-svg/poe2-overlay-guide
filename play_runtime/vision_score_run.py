@@ -324,6 +324,7 @@ class ScoreRun:
 
     def verify_insertion(self, scene, zone, captured):
         if (scene.screen == "hideout" and "activated" in self.book.stages
+                and not self.book.unfinished
                 and any(t.name == "ring" for t in scene.targets)):
             scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("device", "stash", "waypoint")))
         if (scene.screen == "stash" and "inserted" in self.book.stages and "activated" not in self.book.stages):
@@ -613,15 +614,6 @@ class ScoreRun:
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
         evading = field and captured-self.last_danger<2.
         self.policy.distance_enabled = not evading
-        if scene.screen == "field":
-            in_danger = bool(scene.bars or evading or (captured - self.last_danger < 2.0))
-            unfinished_atlas = bool(
-                atlas
-                and zone not in self.book.cleared
-                and not {"complete", "clear_verified"}.intersection(signals)
-            )
-            if in_danger or unfinished_atlas:
-                scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("button", "ring")))
         if field and scene.goal_id is not None:
             key=f"{zone}/frontier/{scene.goal_id}"
         elif field and self.landmark_key.startswith(zone+"/frontier/"):
@@ -678,6 +670,15 @@ class ScoreRun:
             scene=replace(scene,signals=scene.signals+("map_cleared",),offset=None,remaining=None,goal_id=None)
             self.policy.set_surface(None)
             self.policy.distance_enabled=False
+        if scene.screen == "field":
+            in_danger = bool(scene.bars or evading or (captured - self.last_danger < 2.0))
+            unfinished_atlas = bool(
+                atlas
+                and zone not in self.book.cleared
+                and "clear_verified" not in scene.signals
+            )
+            if in_danger or unfinished_atlas:
+                scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("button", "ring")))
         if deaths:
             self.ui_actions.pop("revive",None)
             self.revive_due=False
@@ -744,6 +745,9 @@ class ScoreRun:
         if holding and not recovered:
             return None
         choices = options(scene, bound() if callable(bound) else bound)
+        if (scene.screen == "stash" and "inventory_only" in scene.signals
+                and any(c.kind == "click" and c.label == "close" for c in choices)):
+            choices = [c for c in choices if c.kind != "wait"]
         embedding = self.encoder.encode(frame) if encoded is None else encoded
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         for offer,event,amount in recovered:
@@ -773,7 +777,9 @@ class ScoreRun:
                 if loss:
                     self.rewards["lost_stage"] = loss
             if (not terminal and scene.screen in ("town", "hideout", "waypoint", "stash", "atlas")
-                    and not self.rewards and previous.offered > 1 and not self.transfer_progress(previous,scene)):
+                    and not self.rewards and previous.offered > 1 and not self.transfer_progress(previous,scene)
+                    and not (previous.screen == "stash" and "inventory_only" in previous.signals
+                             and previous.action.label == "close" and scene.screen == "hideout")):
                 self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()

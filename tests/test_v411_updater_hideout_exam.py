@@ -82,6 +82,129 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
             self.assertTrue(active_cur.exists())
             self.assertTrue(unrelated.exists())
 
+    def test_clean_pyinstaller_env_strips_mixed_case_keys(self) -> None:
+        base = {
+            "path": r"C:\Windows\System32;C:\Users\X\AppData\Local\Temp\_MEI1278162",
+            "_pyi_archive_file": r"C:\app\Poe2GuideOverlay.exe",
+            "_MeIpAsS": r"C:\Users\X\AppData\Local\Temp\_MEI1278162",
+            "qt_plugin_path": r"C:\Users\X\AppData\Local\Temp\_MEI1278162\PySide6\plugins",
+            "SYSTEMROOT": r"C:\Windows",
+        }
+        cleaned = updater._clean_pyinstaller_env(
+            base,
+            temp_dir=Path(r"C:\Users\X\AppData\Local\Temp"),
+            active_meipass=Path(r"C:\Users\X\AppData\Local\Temp\_MEI1278162"),
+        )
+        lower_keys = {k.lower() for k in cleaned}
+        self.assertNotIn("_pyi_archive_file", lower_keys)
+        self.assertNotIn("_meipass", lower_keys)
+        self.assertNotIn("qt_plugin_path", lower_keys)
+        self.assertEqual(cleaned.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+
+    def test_cleanup_stale_mei_dirs_skips_locked_binary_without_partial_delete_and_multi_digit_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            locked_dir = root / "_MEI444442"
+            locked_dir.mkdir()
+            (locked_dir / "keep_me.txt").write_bytes(b"intact")
+            (locked_dir / "python314.dll").write_bytes(b"dll")
+
+            counter2_dir = root / "_MEI6666612"
+            counter2_dir.mkdir()
+            (counter2_dir / "a.dll").write_bytes(b"a")
+
+            counter3_dir = root / "_MEI77777123"
+            counter3_dir.mkdir()
+            (counter3_dir / "b.dll").write_bytes(b"b")
+
+            dead_dir = root / "_MEI333331"
+            dead_dir.mkdir()
+            (dead_dir / "c.dll").write_bytes(b"c")
+
+            now = 1_000_000.0
+            old_ts = now - 10_000.0
+            for d in (locked_dir, counter2_dir, counter3_dir, dead_dir):
+                os.utime(d, (old_ts, old_ts))
+
+            removed = updater.cleanup_stale_mei_dirs(
+                root,
+                min_age_sec=7200.0,
+                now=now,
+                pid_alive_fn=lambda pid: pid in (66666, 77777),
+                binary_locked_fn=lambda p: p.name == "_MEI444442",
+            )
+            self.assertEqual(removed, 1)
+            self.assertFalse(dead_dir.exists())
+            self.assertTrue(locked_dir.exists())
+            self.assertTrue((locked_dir / "keep_me.txt").exists())
+            self.assertTrue((locked_dir / "python314.dll").exists())
+            self.assertTrue(counter2_dir.exists())
+            self.assertTrue(counter3_dir.exists())
+
+    def test_has_locked_binary_detects_real_windows_file_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            dll = d / "sample.dll"
+            dll.write_bytes(b"MZ")
+            self.assertFalse(updater._has_locked_binary(d))
+            with open(dll, "rb+") as fh:
+                self.assertTrue(updater._has_locked_binary(d))
+            self.assertFalse(updater._has_locked_binary(d))
+
+    def test_cleanup_stale_mei_dirs_skips_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sym_dir = root / "_MEI222221"
+            sym_dir.mkdir()
+            now = 1_000_000.0
+            old_ts = now - 10_000.0
+            os.utime(sym_dir, (old_ts, old_ts))
+            orig_is_symlink = Path.is_symlink
+
+            def fake_is_symlink(self_path: Path) -> bool:
+                if self_path.name == "_MEI222221":
+                    return True
+                return orig_is_symlink(self_path)
+
+            with mock.patch.object(Path, "is_symlink", fake_is_symlink):
+                removed = updater.cleanup_stale_mei_dirs(
+                    root,
+                    min_age_sec=7200.0,
+                    now=now,
+                    pid_alive_fn=lambda pid: False,
+                    binary_locked_fn=lambda p: False,
+                )
+            self.assertEqual(removed, 0)
+            self.assertTrue(sym_dir.exists())
+
+    def test_launch_installed_overlay_fallback_uses_clean_os_environ_and_restores_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            install_dir = Path(td)
+            (install_dir / updater.OVERLAY_EXE_NAME).write_bytes(b"MZ")
+            seen_env: dict[str, str] = {}
+
+            def fake_shell_exec(*args, **kwargs):
+                seen_env.update(os.environ)
+                return 42
+
+            fake_shell32 = mock.Mock()
+            fake_shell32.ShellExecuteW.side_effect = fake_shell_exec
+            fake_windll = mock.Mock()
+            fake_windll.shell32 = fake_shell32
+
+            with mock.patch.dict(os.environ, {"_MEIPASS": r"C:\Temp\_MEI123451", "_PYI_ARCHIVE_FILE": "x"}, clear=False), \
+                 mock.patch.object(updater, "_is_admin", return_value=True), \
+                 mock.patch.object(updater.subprocess, "Popen", side_effect=OSError("boom")), \
+                 mock.patch("ctypes.windll", fake_windll, create=True), \
+                 self.assertLogs(updater.__name__, level="WARNING") as logs:
+                ok = updater.launch_installed_overlay(install_dir)
+                self.assertTrue(ok)
+                self.assertNotIn("_MEIPASS", seen_env)
+                self.assertNotIn("_PYI_ARCHIVE_FILE", seen_env)
+                self.assertEqual(seen_env.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+                self.assertEqual(os.environ.get("_MEIPASS"), r"C:\Temp\_MEI123451")
+                self.assertTrue(any("boom" in msg for msg in logs.output))
+
     def test_launch_installed_overlay_uses_clean_popen_when_already_admin(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             install_dir = Path(td)
@@ -95,7 +218,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 self.assertIn("env", kwargs)
                 self.assertEqual(kwargs["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
 
-    def test_score_run_verify_insertion_drops_close_during_atlas_and_drops_device_after_activated_ring(self) -> None:
+    def test_score_run_verify_insertion_drops_close_during_atlas_and_guards_activated_hideout_by_unfinished(self) -> None:
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as td:
@@ -123,17 +246,186 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                         Target("ring", (510, 260)),
                     ),
                 )
+                run.book.unfinished = ""
                 filtered_hub = run.verify_insertion(hideout_scene, "HideoutShrine:1", 12.0)
-                hub_names = [t.name for t in filtered_hub.targets]
-                self.assertEqual(hub_names, ["ring"])
+                self.assertEqual([t.name for t in filtered_hub.targets], ["ring"])
+
+                run.book.unfinished = "MapCaldera:5"
+                unblocked_hub = run.verify_insertion(hideout_scene, "HideoutShrine:1", 13.0)
+                self.assertEqual([t.name for t in unblocked_hub.targets], ["device", "stash", "ring"])
             finally:
                 run.close()
 
-    def test_vision_session_passes_real_bar_count_target_xy_and_continuous_xp_to_perf_events(self) -> None:
-        vs_path = Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py"
-        src = vs_path.read_text(encoding="utf-8")
-        self.assertNotIn("xp_fill=score_run.xp if score_run.killed else None", src)
-        self.assertNotIn("target_xy=None,", src.split("observe_combat_state(")[1].split(")")[0])
+    def test_vision_session_combat_exam_helpers_enforce_zero_enemy_and_real_healthbar(self) -> None:
+        from types import SimpleNamespace
+        from play_runtime.vision_session import _build_combat_exam_ack_metrics, _build_combat_exam_observation
+
+        decision_with_pt = SimpleNamespace(action=SimpleNamespace(point=(320, 240)))
+        idle_scene = Scene("field", (), life=1.0, bars=())
+        idle_run = SimpleNamespace(enemy=0.0)
+        count, bar_count, target_xy = _build_combat_exam_observation(idle_scene, idle_run, decision_with_pt)
+        self.assertEqual(count, 0)
+        self.assertEqual(bar_count, 0)
+        self.assertIsNone(target_xy)
+
+        engaged_no_bar_run = SimpleNamespace(enemy=0.45)
+        count2, bar_count2, target_xy2 = _build_combat_exam_observation(idle_scene, engaged_no_bar_run, decision_with_pt)
+        self.assertEqual(count2, 1)
+        self.assertEqual(bar_count2, 0)
+        self.assertEqual(target_xy2, (round(320 / 960.0, 4), round(240 / 576.0, 4)))
+
+        bars_scene = Scene("field", (), life=0.9, bars=((470, 280, 40), (120, 120, 30)))
+        count3, bar_count3, target_xy3 = _build_combat_exam_observation(bars_scene, engaged_no_bar_run, decision_with_pt)
+        self.assertEqual(count3, 2)
+        self.assertEqual(bar_count3, 2)
+        self.assertEqual(target_xy3, (round(470 / 960.0, 4), round(280 / 576.0, 4)))
+
+        ack_bars0, had_hb0, enemy_cnt0 = _build_combat_exam_ack_metrics(idle_scene)
+        self.assertEqual(ack_bars0, 0)
+        self.assertFalse(had_hb0)
+        self.assertEqual(enemy_cnt0, 1)
+
+        ack_bars2, had_hb2, enemy_cnt2 = _build_combat_exam_ack_metrics(bars_scene)
+        self.assertEqual(ack_bars2, 2)
+        self.assertTrue(had_hb2)
+        self.assertEqual(enemy_cnt2, 2)
+
+    def test_inventory_only_stash_scene_forces_close_without_wait_and_no_delay_penalty(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            enc = SimpleNamespace(encode=lambda frame: [0.02] * 96)
+            run = ScoreRun(Path(td), enc, "v411_inv_only")
+            frame = np.full((576, 960, 3), 25, np.uint8)
+            try:
+                inv_scene = Scene("stash", (Target("close", (943, 35)),), signals=("inventory_only",))
+                d = run.offer(
+                    frame,
+                    scene=inv_scene,
+                    captured=10.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertIsNotNone(d)
+                self.assertEqual(d.action.kind, "click")
+                self.assertEqual(d.action.label, "close")
+                run.ack(d, True, 10.1)
+                d2 = run.offer(
+                    frame,
+                    scene=Scene("hideout", (Target("device", (460, 220)),)),
+                    captured=11.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertIsNotNone(d2)
+                self.assertNotIn("delay", run.last_rewards)
+            finally:
+                run.close()
+
+    def test_score_run_e2e_requires_two_complete_signals_before_portal_and_records_voluntary_return(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            enc = SimpleNamespace(encode=lambda frame: [0.02] * 96)
+            run = ScoreRun(Path(td), enc, "v411_e2e_clear")
+            run.book.private_hub = "HideoutShrine:1"
+            frame = np.full((576, 960, 3), 25, np.uint8)
+            try:
+                d0 = run.offer(
+                    frame,
+                    scene=Scene("field", (Target("button", (752, 523)), Target("ring", (512, 226))), life=1.0),
+                    captured=10.0,
+                    zone="MapCaldera:2",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertNotIn("button", d0.targets)
+                self.assertNotIn("ring", d0.targets)
+
+                d1 = run.offer(
+                    frame,
+                    scene=Scene(
+                        "field",
+                        (Target("button", (752, 523)), Target("ring", (512, 226))),
+                        life=1.0,
+                        signals=("complete",),
+                    ),
+                    captured=11.0,
+                    zone="MapCaldera:2",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertNotIn("MapCaldera:2", run.book.cleared)
+                self.assertNotIn("button", d1.targets)
+                self.assertNotIn("ring", d1.targets)
+
+                d2 = run.offer(
+                    frame,
+                    scene=Scene(
+                        "field",
+                        (Target("button", (752, 523)), Target("ring", (512, 226))),
+                        life=1.0,
+                        signals=("complete",),
+                    ),
+                    captured=12.0,
+                    zone="MapCaldera:2",
+                    kind="combat",
+                    atlas=True,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertIn("MapCaldera:2", run.book.cleared)
+                self.assertIn("button", d2.targets)
+                self.assertIn("ring", d2.targets)
+
+                ring_choice = SimpleNamespace(kind="click", label="ring", point=(512, 226), keys=(), duration=0.4)
+                d2_ring = SimpleNamespace(
+                    captured=12.0,
+                    state=d2.state,
+                    action=ring_choice,
+                    vector=d2.vector,
+                    probability=d2.probability,
+                    offered=d2.offered,
+                    screen="field",
+                    zone="MapCaldera:2",
+                    targets=("ring",),
+                    signals=d2.signals,
+                    mana=d2.mana,
+                    life=d2.life,
+                    bars=(),
+                    xp=None,
+                    remaining=None,
+                    combat_value=None,
+                    context_weight=0.0,
+                    goal_id=None,
+                )
+                run.proposal = d2_ring
+                run.ack(d2_ring, True, 12.2)
+
+                d3 = run.offer(
+                    frame,
+                    scene=Scene("hideout", (Target("device", (460, 220)),)),
+                    captured=14.0,
+                    zone="HideoutShrine:1",
+                    kind="hideout",
+                    atlas=False,
+                    deaths=0,
+                    bound=("move_right",),
+                )
+                self.assertIsNotNone(d3)
+                self.assertIn("MapCaldera:2", run.book.returned)
+            finally:
+                run.close()
 
     def test_field_blocks_portal_when_unfinished_atlas_or_in_danger_and_allows_when_cleared_safe(self) -> None:
         from types import SimpleNamespace
