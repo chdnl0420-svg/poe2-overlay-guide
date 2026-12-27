@@ -28,6 +28,33 @@ def scene(points=1, linked=True, allocated=False):
     return f, rows
 
 
+def test_korean_live_atlas_header_with_visible_close_has_no_inferred_allocation(monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import vision_score_scene as vision
+    f=np.zeros((576,960,3),np.uint8)
+    rows=[row("아틀라스 스킬",453,13,52,10),row("0/75",470,466,30,10)]
+    reader=SimpleNamespace(region=lambda *args:rows)
+    p=AtlasProgress()
+    p.requested=True
+    assert p.panel(reader,f,None,None,"") is None
+    monkeypatch.setattr(vision,"_close_button",lambda frame,box:(600,15))
+    observed=p.panel(reader,f,None,None,"")
+    assert observed and observed.screen=="atlas_tree" and p.points is None
+    choices=vision.options(observed,())
+    assert any(c.kind=="wait" for c in choices)
+    assert any(c.label=="close" and c.point==(600,15) for c in choices)
+    assert not any(c.label=="atlas_allocate" for c in choices)
+    assert "atlas_close_ready" in observed.signals
+    rows.extend([row("아틀라스 스킬",90,44), row("0/75",490,50)])
+    assert p.panel(reader,f,None,None,"").screen=="atlas_tree" and p.points is None
+    rows.append(row("캐릭터 패시브 트리",390,14))
+    assert p.panel(reader,f,None,None,"") is None
+    rows[:]=[row("아틀라스 스킬",452,42,52,10)]
+    assert p.panel(reader,f,None,None,"") is None
+    rows[:]=[row("아틀라스 스킬",110,13,52,10)]
+    assert p.panel(reader,f,None,None,"") is None
+
+
 def test_only_dedicated_control_can_open_and_quest_is_observed():
     p = AtlasProgress()
     f = np.zeros((576, 960, 3), np.uint8)

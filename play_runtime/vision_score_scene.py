@@ -342,7 +342,7 @@ _ALLOWED = {
     "hideout": {"device", "ring", "stash", "waypoint", "supply_vendor"},
     "vendor_dialog": {"supply_shop", "close"},
     "vendor": {"buy_t1", "unread", "close"},
-    "atlas_tree": {"atlas_allocate","unread"},
+    "atlas_tree": {"atlas_allocate","unread","close"},
     "atlas": {"node", "activate", "unread", "stone", "close", "inventory"},
     "death": {"revive"},
     "waypoint": {"hideout", "unread", "close"},

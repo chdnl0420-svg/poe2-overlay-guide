@@ -47,6 +47,11 @@ def _center(row):
     return row["x"] + row["w"] // 2, row["y"] + row["h"] // 2
 
 
+def _short_title(row):
+    x,y=_center(row)
+    return _text(row)=="아틀라스스킬" and 420<=x<=540 and 0<=y<38
+
+
 def _boxes(contours):
     result = set()
     for contour in contours:
@@ -149,7 +154,7 @@ class AtlasProgress:
         self._pending_since = None
 
     def panel(self, reader, frame, scene, cursor, detail):
-        from .vision_score_scene import Scene,Target
+        from .vision_score_scene import Scene,Target,_close_button
         if detail not in ("","메뉴 또는 패널","HUD 미감지","생명력 확인 실패"):
             self._leave_panel()
             return None if self.requested else scene
@@ -160,8 +165,13 @@ class AtlasProgress:
                 if any("선도자탑으로이동하기" in _text(r) for r in rows):
                     self.quest="선도자 탑으로 이동하기"
             return scene
+        if frame is None or frame.shape!=(576,960,3):
+            self._leave_panel()
+            return None
         header = reader.region(frame,(0,0,960,96),2.)
         rows = list(header)
+        short = [r for r in header if _short_title(r)]
+        close = _close_button(frame,(585,5,632,43)) if len(short)==1 else None
         if cursor and any(_POINTS.fullmatch(_text(r)) for r in header):
             x,y=cursor
             box=(max(0,x-260),max(65,y-180),min(960,x+260),min(576,y+180))
@@ -171,7 +181,7 @@ class AtlasProgress:
                     if not any(_text(item)==_text(h) and abs(item["x"]-h["x"])<=3
                                and abs(item["y"]-h["y"])<=3 for h in header):
                         rows.append(item)
-        observation=self.observe(frame,rows,cursor)
+        observation=self.observe(frame,rows,cursor,short_title=bool(close))
         if not observation.tree_open:
             if scene is not None and scene.screen == "hideout" and scene.inventory_closed and not detail:
                 now = time.monotonic()
@@ -196,6 +206,8 @@ class AtlasProgress:
         elif (self.pending is not None and self._pending_since is not None and
               time.monotonic()-self._pending_since >= 2. and not self.confirmations):
             flags+=("atlas_close_ready",)
+        if close and "atlas_close_ready" in flags:
+            targets+=(Target("close",close),)
         return Scene("atlas_tree",targets,signals=flags)
 
     def _leave_panel(self):
@@ -222,7 +234,7 @@ class AtlasProgress:
         self.confirmations = 0
         return True
 
-    def observe(self, frame, rows, cursor=None):
+    def observe(self, frame, rows, cursor=None, *, short_title=False):
         self._unsent_allocation = None
         quest = next(
             (
@@ -232,7 +244,8 @@ class AtlasProgress:
             ),
             "",
         )
-        titles = [r for r in rows if _text(r) in _TITLES or _text(r) in _OPEN]
+        titles = [r for r in rows if _text(r) in _TITLES or _text(r) in _OPEN
+                  or (short_title and _short_title(r))]
         if (
             len(titles) != 1
             or any(
