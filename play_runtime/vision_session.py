@@ -5286,11 +5286,14 @@ def _score_ui(offer, shot, view, send, *, frames=None):
     from .vision_score_scene import options, tracked_point
     action = offer.action
     point = action.point
+    landmark = (offer.screen=="hideout" and action.kind=="click" and action.label in ("device","stash"))
 
     def visible(*, before_aim=False):
         nonlocal point
         scene = view()
         if scene is None or scene.screen != offer.screen:
+            return False
+        if landmark and (not scene.inventory_closed or sum(t.name==action.label for t in scene.targets)!=1):
             return False
         current = options(scene, ())
         if point == action.point and action in current:
@@ -5310,13 +5313,19 @@ def _score_ui(offer, shot, view, send, *, frames=None):
     if action.kind not in ("click", "hover", "transfer") or not visible(before_aim=True):
         return False
     l, t, w, h = shot["client"]
-    x = l + round(w * point[0] / 960)
-    y = t + round(h * point[1] / 576)
-    if send("mouse_curve", dict(x=x, y=y, duration=55)).get("ok") is not True:
-        return False
-    if action.kind == "hover":
-        return True
-    if not visible():
+    for attempt in range(2):
+        aimed=point
+        x = l + round(w * point[0] / 960)
+        y = t + round(h * point[1] / 576)
+        if send("mouse_curve", dict(x=x, y=y, duration=55)).get("ok") is not True:
+            return False
+        if action.kind == "hover":
+            return True
+        if not visible(before_aim=landmark and not attempt):
+            return False
+        if point==aimed:
+            break
+    else:
         return False
     params = dict(x=x, y=y, button="left", holdMs=40, aimed=True)
     if action.kind == "transfer":

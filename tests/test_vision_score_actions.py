@@ -365,6 +365,19 @@ def test_life_text_beats_orb_area_and_single_ocr_failure_is_not_healing(monkeypa
     assert r.life_ratio(f,.043)==pytest.approx(300/1426)
 
 
+def test_loading_atlas_does_not_offer_the_close_button_before_terrain_arrives():
+    from play_runtime.vision_score_scene import Reader
+    from play_runtime.vision_atlas_mapping import AtlasObservation
+    im=np.zeros((576,960,3),np.uint8)
+    im[9:22,594:607]=(18,33,199)
+    reader=Reader()
+    reader.bind(im,im)
+    obs=AtlasObservation(zone_kind="hideout",atlas_ui_open=True,inventory_open=False)
+    assert reader.atlas(im,obs,None) is None
+    im[125:340,280:560]=(41,60,76)
+    assert reader.atlas(im,obs,None).targets==(Target("close",(600,15)),)
+
+
 def test_waypoint_close_is_a_choice_only_when_red_x_is_present():
     from play_runtime.vision_score_scene import Reader
     r = Reader()

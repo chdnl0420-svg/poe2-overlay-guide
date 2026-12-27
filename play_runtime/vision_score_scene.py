@@ -971,6 +971,10 @@ class Reader:
         return waystone_tier(lines+[row["text"] for row in text])
 
     def atlas(self, frame, obs, cursor):
+        if frame is self.frame and not obs.atlas_node_selected and not obs.atlas_nodes:
+            terrain=cv2.cvtColor(frame[90:440,135:612],cv2.COLOR_BGR2GRAY)
+            if np.mean(terrain<9)>.995:
+                return None
         targets = []
         signals = ["atlas"]
         if obs.atlas_node_selected:

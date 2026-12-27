@@ -60,6 +60,41 @@ def test_score_fresh_camera_barrier_rejects_old_and_pre_mouse_frames():
     assert session._score_frame_barrier(5.,6.,5.9999)==5.9999
 
 
+def test_only_the_same_unique_hub_label_can_be_reaimed_once_after_motion():
+    glyph=np.random.default_rng(82).integers(0,230,(11,25,3),np.uint8)
+    def frame(point):
+        image=np.zeros((576,960,3),np.uint8)
+        x,y=point
+        image[y-5:y+6,x-12:x+13]=glyph
+        return image
+    start=(456,329)
+    first=(507,296)
+    last=(548,264)
+    original=frame(start)
+    choice=Option("click",point=start,label="device")
+    def check(final,labels=("device",)):
+        calls=[]
+        positions=iter([first,last,final])
+        def view():
+            nonlocal latest
+            point=next(positions)
+            latest=frame(point)
+            return Scene("hideout",tuple(Target(k,point) for k in (labels if point==last else ("device",))),
+                         inventory_closed=True)
+        def send(name,params):
+            calls.append((name,params["x"],params["y"]))
+            return {"ok":True}
+        latest=original
+        success=session._score_ui(SimpleNamespace(action=choice,screen="hideout"),
+                                  {"client":(0,0,960,576)},view,send,frames=lambda:(original,latest))
+        return success,calls
+    ok,calls=check(last)
+    assert ok and calls==[("mouse_curve",*first),("mouse_curve",*last),("click",*last)]
+    for p,names in (((633,307),("device",)),(last,("stash",)),(last,("device","device"))):
+        success,calls=check(p,names)
+        assert not success and all(name=="mouse_curve" for name,_,_ in calls)
+
+
 def test_no_action_on_wait_or_when_point_disappeared():
     calls = []
     action = Option("click",point=(720,522),label="button")
