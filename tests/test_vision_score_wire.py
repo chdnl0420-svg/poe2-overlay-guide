@@ -128,6 +128,22 @@ def test_ui_only_clicks_policy_target_verified_on_two_fresh_frames():
     assert "ctrl" not in calls[-1][1]
 
 
+def test_sample_error_releases_current_turn_and_is_recoverable_without_reissuing_an_action():
+    import pytest
+    from unittest.mock import Mock
+    run=SimpleNamespace(offer=Mock(side_effect=[ValueError("invalid probabilities"),"next"]))
+    with pytest.raises(session._Stop) as err:
+        session._score_decision(run,None,zone="A")
+    assert err.value.code=="score_frame_invalid"
+    assert err.value.code not in session._STICKY_STOP_CODES | session._FATAL_CODES
+    assert run.offer.call_count==1
+    assert session._score_decision(run,None,zone="A")=="next"
+    run.offer.side_effect=session._Stop(code="escape")
+    with pytest.raises(session._Stop) as esc:
+        session._score_decision(run,None,zone="A")
+    assert esc.value.code=="escape"
+
+
 def test_pure_score_route_is_exclusive_and_blocks_legacy_input():
     import inspect
     program = inspect.getsource(session._play)

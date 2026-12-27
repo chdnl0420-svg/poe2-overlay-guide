@@ -5254,6 +5254,15 @@ def _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_role
         )
 
 
+def _score_decision(run,frame,**context):
+    import cv2
+    try:
+        return run.offer(frame,**context)
+    except (ValueError,ArithmeticError,cv2.error) as error:
+        raise _Stop("현재 화면 판단을 다시 시도합니다.",code="score_frame_invalid",
+                    category="guard",detail=type(error).__name__) from error
+
+
 def _score_frame_barrier(previous,now,completed):
     return max(previous,completed,now-.016)
 
@@ -6933,7 +6942,7 @@ def _play(
                     zone_id = zone_tracker.instance_key
                     had_clear = zone_id in score_run.book.cleared
                     planning = time.monotonic()
-                    decision = score_run.offer(
+                    decision = _score_decision(score_run,
                         frame, scene=scene, captured=after, zone=zone_id, kind=pre_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
                         encoded=encoded,
@@ -10913,7 +10922,7 @@ def _play(
                         kind="system",
                         force=True,
                     )
-                if score_run is not None and code in ("focus_lost","focus_failed","focus_waiting_unrelated","hands_off","mouse_held"):
+                if score_run is not None and code in ("focus_lost","focus_failed","focus_waiting_unrelated","hands_off","mouse_held","score_frame_invalid"):
                     delay=.10
                 wait_cancellable(delay)
 
