@@ -7,6 +7,43 @@ def sample():
     return np.full((1351,2560,3),38,np.uint8)
 
 
+def test_empty_life_flask_requires_known_hud_and_two_distinct_empty_frames():
+    from play_runtime.vision_score_scene import LifeFlaskHud, Scene, options
+    sensor = LifeFlaskHud()
+    raw = np.zeros((1351, 2560, 3), np.uint8)
+    hud = raw[-148:-12, 290:358]
+    hud[8:43:2, 13:58] = (20, 105, 195)
+    shades = (42 + .22 * (np.arange(31) - 14)**2).astype(np.uint8)
+    hud[55:116, 15:46] = np.stack((shades * .8, shades * .85, shades), axis=-1).astype(np.uint8)
+    empty = raw.copy()
+    assert sensor.read(empty, 1.) is None
+    hud[56:118, 15:46] = (10, 18, 190)
+    assert sensor.read(raw, 2.) == "flask_liquid"
+    partial = empty.copy()
+    partial[-148:-12, 290:358][105:118, 15:46] = (10, 18, 190)
+    assert sensor.read(partial, 3.) == "flask_liquid"
+    assert sensor.read(empty, 4.) is None
+    assert sensor.read(empty.copy(), 4.) is None
+    assert sensor.read(empty.copy(), 4.2) == "flask_empty"
+    occluded = empty.copy()
+    occluded[-148:-12, 290:358][54:120, 14:47] = 30
+    assert sensor.read(occluded, 5.) is None
+    assert sensor.read(occluded, 5.2) is None
+    assert sensor.read(raw[:, :, :1], 6.) is None
+    assert sensor.read(np.zeros_like(raw), 6.1) is None
+    assert sensor.read(raw, 7.) == "flask_liquid"
+    raw[:] = empty
+    assert sensor.read(raw, 8.) is None
+    assert sensor.read(raw, 8.2) == "flask_empty"
+    raw[-148:-12, 290:358][56:118, 15:46] = (10, 18, 190)
+    assert sensor.read(raw, 8.4) == "flask_liquid"
+    unknown = Scene("field", life=.2, signals=())
+    assert any(c.keys == ("flask",) for c in options(unknown, ("flask",)))
+    blocked = Scene("field", life=.2, signals=("flask_empty",))
+    assert not any("flask" in c.keys for c in options(blocked, ("flask", "move_right")))
+    assert any(c.keys == ("move_right",) for c in options(blocked, ("flask", "move_right")))
+
+
 def test_fully_visible_side_bar_can_be_aimed_without_touching_quest_sidebar():
     from play_runtime.vision_score_scene import aim_relation
     raw=sample()

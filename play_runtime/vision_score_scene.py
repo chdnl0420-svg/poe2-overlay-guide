@@ -365,7 +365,8 @@ def options(scene, bound):
                     (480,151),(550,175),(580,244),(550,315),
                     (480,339),(440,285),(380,244),(410,175)))
             elif key=="flask":
-                choices.append(Option("play", (key,)))
+                if "flask_empty" not in scene.signals:
+                    choices.append(Option("play", (key,)))
             else:
                 choices.extend(Option("play", (key,), p) for p in aim if p[0] < 590)
     if scene.screen=="field" and scene.zones is not None:
@@ -665,13 +666,72 @@ def _waypoint(frame, read_region):
     return None
 
 
+class LifeFlaskHud:
+    def __init__(self):
+        self.signature = None
+        self.empty_frames = 0
+        self.last_capture = None
+        self.last_state = None
+
+    def read(self, raw, captured):
+        if (not isinstance(raw, np.ndarray) or raw.dtype != np.uint8 or raw.ndim != 3 or raw.shape[2] != 3
+                or raw.shape[0] < 720 or not isinstance(captured, (float, int)) or not np.isfinite(captured)):
+            self.empty_frames = 0
+            self.last_state = None
+            return None
+        if self.last_capture is not None:
+            if captured < self.last_capture:
+                self.empty_frames = 0
+                self.last_state = None
+                return None
+            if captured == self.last_capture:
+                return self.last_state
+            if captured - self.last_capture > 2.:
+                self.empty_frames = 0
+        self.last_capture = captured
+        self.last_state = None
+        h, w = raw.shape[:2]
+        scale = h / 1351.
+        if w < round(358 * scale):
+            self.empty_frames = 0
+            return None
+        patch = raw[h-round(148*scale):h-round(12*scale), round(290*scale):round(358*scale)]
+        hud = cv2.resize(patch, (68, 136), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(hud, cv2.COLOR_BGR2HSV)
+        cap = cv2.inRange(hsv[8:43, 13:58], (6, 36, 80), (40, 248, 255))
+        signature = np.concatenate((hud[8:43, 13:58].ravel(), hud[48:121, 9:14].ravel(),
+                                    hud[48:121, 47:53].ravel(), hud[121:132, 15:48].ravel())).astype(np.int16)
+        inside = hsv[45:123, 12:53]
+        red = cv2.inRange(inside, (0, 135, 48), (9, 255, 255)) | cv2.inRange(inside, (170, 135, 48), (179, 255, 255))
+        rows = np.flatnonzero(np.count_nonzero(red, axis=1) >= 12)
+        if (len(rows) >= 6 and 68 <= rows[-1] <= 76 and np.mean(cap > 0) >= .08
+                and np.std(signature) > 25.):
+            self.signature = signature
+            self.empty_frames = 0
+            self.last_state = "flask_liquid"
+        elif (self.signature is not None and cv2.countNonZero(red) <= 3
+              and np.mean(np.abs(signature - self.signature) > 12) < .10):
+            glass = hsv[60:110, 15:46, 2].astype(np.float32)
+            center = glass[:, 12:20].mean(axis=1)
+            clear = ((20 < center) & (center < 88) & (glass[:, 1:6].mean(axis=1) > center + 7)
+                     & (glass[:, 25:30].mean(axis=1) > center + 14))
+            self.empty_frames = self.empty_frames + 1 if np.mean(clear) >= .65 else 0
+            if self.empty_frames >= 2:
+                self.last_state = "flask_empty"
+        else:
+            self.empty_frames = 0
+        return self.last_state
+
+
 class Reader:
     def __init__(self):
         self.ocr = None
         self.frame = self.original = None
+        self.captured = None
         self.frontier = None
         self.frontier_misses = 0
         self.last_life = None
+        self.life_flask_hud = LifeFlaskHud()
         self.supply_sample=self.supply_baseline=None
         self.return_label = ""
         self.missing_mark = False
@@ -743,9 +803,10 @@ class Reader:
         self.frontier_misses = 0
         return self.frontier
 
-    def bind(self, frame, original):
+    def bind(self, frame, original, captured=None):
         self.frame = frame
         self.original = original
+        self.captured = captured
 
     def warmup(self):
         self.read_text(np.zeros((36, 96, 3), np.uint8), 1.)
@@ -838,11 +899,13 @@ class Reader:
         if frame is self.frame:
             hp = self.life_ratio(frame,hp)
         field = self.field(frame, atlas, poll_banner)
+        flask = self.life_flask_hud.read(self.original, self.captured) if frame is self.frame else None
+        signals = field.signals + (flask,) if flask else field.signals
         bars=overhead_bars(self.original) if frame is self.frame else ()
         if bars and scan is None:
-            return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,bars=bars)
+            return Scene("field", field.targets, life=hp, mana=mp, signals=signals,bars=bars)
         points = scan.result() if scan else frontier_offsets(self.original) if atlas and frame is self.frame else ()
-        return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,
+        return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
                      offset=self.track_frontier(points),bars=bars,frontiers=points)
 
     def waypoint(self, frame, cursor):

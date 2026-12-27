@@ -7179,7 +7179,7 @@ def _play(
                         _capture_ok(current, hwnd, barrier)
                         after = current["captureStart"]
                         last_frame, _ = demo._crop(current, pixels, rect, native=True)
-                        score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect))
+                        score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect), current["captureStart"])
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
                         return current
@@ -7419,7 +7419,7 @@ def _play(
                     after = shot["captureStart"]
                     frame, _ = demo._crop(shot, image, rect, native=score_run is not None)
                     if score_run is not None:
-                        score_run.reader.bind(frame, demo.client_view(shot, image, rect))
+                        score_run.reader.bind(frame, demo.client_view(shot, image, rect), shot["captureStart"])
                     _require(
                         frame.shape == (576, 960, 3) and frame.dtype == "uint8",
                         "게임 화면 프레임 형식이 올바르지 않습니다.",
