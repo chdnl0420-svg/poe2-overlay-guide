@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
-from play_runtime.vision_score_scene import Reader, Target, options
+from play_runtime.vision_score_scene import Reader, Scene, Target, options
 
 
 def stash_frame():
@@ -47,6 +47,51 @@ def test_atlas_can_be_closed_even_if_no_identified_stones(monkeypatch):
     choices = options(reader.atlas(frame,obs,None),())
     assert {c.label for c in choices} == {"","close"}
     assert all(c.kind != "transfer" for c in choices)
+
+
+def test_covered_world_title_only_offers_hover_to_reveal_the_map(monkeypatch):
+    reader = Reader()
+    frame = np.zeros((576,960,3),np.uint8)
+    frame[9:22,594:607] = (18,33,199)
+    def read():
+        return reader.read(frame, "hideout", "", (403,75), False, False, private_hub=True)
+    monkeypatch.setattr(reader, "region", lambda *args: [{"text":"엔드 게임"}])
+    scene = read()
+    assert scene.screen == "atlas" and scene.targets == (Target("unread",(600,15)),)
+    assert scene.signals == ("covered_title",)
+    assert {o.kind for o in options(scene, ("move_up",))} == {"hover","wait"}
+    assert reader.read(frame,"hideout","채팅 입력창",None,False,False,private_hub=True) is None
+    for kind in ("hideout","town"):
+        other = reader.read(frame,kind,"",(403,75),False,False,private_hub=False)
+        assert other is None or other.screen != "atlas"
+    monkeypatch.setattr(reader, "region", lambda *args: [{"text":"다른 메뉴"}])
+    assert read().screen != "atlas"
+    frame.fill(0)
+    monkeypatch.setattr(reader, "region", lambda *args: [{"text":"엔드게임"}])
+    assert read().screen == "hideout"
+    reader.close()
+
+
+def test_activation_recheck_requires_the_same_occupied_slot_and_approved_scene(monkeypatch):
+    reader = Reader()
+    frame = np.zeros((576,960,3),np.uint8)
+    slot = Target("unread",(398,287))
+    activate = Target("activate",(414,381))
+    signals = ("atlas","selected","occupied")
+    approved = Scene("atlas",(slot,activate),signals=signals+("inserted","slot_tier_one"))
+    fresh = Scene("atlas",(slot,activate),signals=signals)
+    def read(pixels,kind,detail,cursor,atlas,poll_banner,*,private_hub):
+        assert pixels is frame and cursor is None and kind == "hideout" and private_hub
+        return current
+    monkeypatch.setattr(reader,"read",read)
+    current = fresh
+    assert reader.recheck_activation(frame,"",approved) == fresh
+    assert reader.recheck_activation(frame,"",fresh) is None
+    for current in (None, Scene("hideout"), Scene("atlas",(slot,activate),signals=("atlas","selected")),
+                    Scene("atlas",(Target("unread",(396,282)),activate),signals=signals),
+                    Scene("atlas",(slot,),signals=("atlas","selected","tier_incompatible"))):
+        assert reader.recheck_activation(frame,"",approved) is None
+    reader.close()
 
 
 def test_inventory_left_open_after_atlas_has_only_a_verified_close_button(monkeypatch):

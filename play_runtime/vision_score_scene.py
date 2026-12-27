@@ -877,15 +877,23 @@ class Reader:
                 return None
         if kind in ("town", "hideout"):
             from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
-            if _detect_atlas_top_chrome(frame, 576, 960):
+            top_chrome = _detect_atlas_top_chrome(frame, 576, 960)
+            if top_chrome:
                 title = "".join("".join(row["text"].split()).lower()
                                 for row in self.region(frame, (420,1,540,36), 4.))
                 if title in ("순간이동", "waypoint", "teleport"):
                     return self.waypoint(frame, cursor)
-                if title not in ("세계", "world", "atlas") or kind != "hideout" or not private_hub:
-                    return None
-                obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
-                return self.atlas(frame, obs, cursor)
+                if title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
+                    obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
+                    return self.atlas(frame, obs, cursor)
+            if kind == "hideout" and private_hub and detail in ("", "메뉴 또는 패널"):
+                close = _close_button(frame,(592,8,616,26))
+                if close:
+                    tab = self.region(frame,(571,26,622,51),4.)
+                    if len(tab) == 1 and "".join(tab[0]["text"].lower().split()) in ("엔드게임","endgame"):
+                        return Scene("atlas",(Target("unread",close),),signals=("covered_title",))
+            if top_chrome:
+                return None
             if any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
                 if private_hub and kind == "hideout" and detail in ("메뉴 또는 패널",""):
                     return self.stash(frame,cursor)
@@ -1075,6 +1083,17 @@ class Reader:
         mask=cv2.inRange(level,(83,83,83),(255,255,255))
         text=self.read_text(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),1.)
         return waystone_tier(lines+[row["text"] for row in text])
+
+    def recheck_activation(self, frame, detail, approved):
+        if approved.screen != "atlas" or "inserted" not in approved.signals:
+            return None
+        current = self.read(frame,"hideout",detail,None,False,False,private_hub=True)
+        if current is None or current.screen != "atlas" or not {"selected","occupied"}.issubset(current.signals):
+            return None
+        slots = [target for target in approved.targets if target.name == "unread"]
+        if len(slots) != 1 or slots[0] not in current.targets:
+            return None
+        return current
 
     def atlas(self, frame, obs, cursor):
         if frame is self.frame and not obs.atlas_node_selected and not obs.atlas_nodes:

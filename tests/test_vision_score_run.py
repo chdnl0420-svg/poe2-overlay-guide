@@ -70,6 +70,64 @@ def step(run, t, scene=None, deaths=0):
                      kind="combat", atlas=False, deaths=deaths, bound=("move_up", "move_left", "mouse_right"))
 
 
+def test_device_can_be_inspected_before_closing_and_does_not_trap_the_policy(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "device")
+    frame = np.zeros((576,960,3),np.uint8)
+    zone = run.book.private_hub = "HideoutA:1"
+    run.book.stages.add("inserted")
+    close = Target("close",(600,15))
+    node = Scene("atlas",(Target("node",(395,147)),close),signals=("atlas",))
+    occupied = Scene("atlas",(Target("unread",(398,287)),close),signals=("atlas","selected","occupied"))
+    capture = []
+    probabilities = run.policy.probabilities
+    def record(*args):
+        p = probabilities(*args)
+        assert np.isfinite(p).all() and np.isclose(sum(p),1.)
+        capture.append(p)
+        return p
+    monkeypatch.setattr(run.policy,"probabilities",record)
+    def closed(scene,t):
+        run.offer(frame,scene=scene,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
+        return sum(p for p,c in zip(capture[-1],options(scene,())) if c.label=="close")
+    assert closed(node,1.) == 0
+    run.selection = (zone,1.,2)
+    assert closed(occupied,2.) == 0
+    assert closed(occupied,3.) == 0
+    assert closed(occupied,4.) == 0
+    assert closed(occupied,5.) > 0
+    closed(Scene("hideout"),6.)
+    run.selection = None
+    assert closed(occupied,6.5) > 0
+    assert closed(node,7.) == 0
+    for i,reason in enumerate(("tier_incompatible","travel_only","bag_unmarked")):
+        assert closed(Scene("atlas",node.targets,signals=("atlas",reason)),8.+i) > 0
+    assert closed(Scene("atlas",(close,),signals=("atlas",)),12.) > 0
+    run.close()
+
+
+def test_obscured_title_does_not_erase_slot_evidence_or_credit_an_opening(tmp_path):
+    run = ScoreRun(tmp_path,FakeEncoder(),"covered")
+    zone = run.book.zone = run.book.private_hub = "HideoutA:1"
+    run.selection = (zone,1.,2)
+    run.insertion = (zone,11.,1)
+    run._device_receipt = zone
+    covered = Scene("atlas",(Target("unread",(600,15)),),signals=("covered_title",))
+    checked = run.verify_insertion(covered,zone,11.2)
+    assert checked == covered
+    assert run.selection == (zone,1.,2) and run.insertion == (zone,11.,1)
+    frame = np.zeros((576,960,3),np.uint8)
+    run._observe(frame,checked,11.2,zone,"hideout",False,0)
+    assert not run.book.stages and not run.totals and not run.rewards.get("atlas")
+    button = Target("activate",(414,381))
+    panel = Scene("atlas",(button,),signals=("atlas","selected","occupied"))
+    assert run.verify_insertion(panel,zone,11.5).targets == (button,)
+    run.verify_insertion(covered,"HideoutB:2",12.)
+    assert run._device_receipt is None
+    assert not run.verify_insertion(panel,"HideoutB:2",12.2).targets
+    run.close()
+
+
 def test_first_pass_masks_unavailable_aim_once_per_frame_before_sampling(tmp_path,monkeypatch):
     from play_runtime import vision_io_core as bot
     from play_runtime.vision_score_scene import options
@@ -126,6 +184,29 @@ def test_same_frame_encoding_overlaps_read_and_policy_is_evaluated_once(tmp_path
     started.clear()
     assert run.read_parallel(f,1.13,lambda:scene)==(scene,None)
     assert not started.is_set()
+    run.close()
+
+
+def test_device_read_overlaps_encoding_without_field_masks(tmp_path,monkeypatch):
+    from threading import Event
+    from play_runtime import vision_io_core
+    started,scanned = Event(),Event()
+    frame = np.zeros((576,960,3),np.uint8)
+    def encode(image):
+        assert image is frame
+        started.set()
+        assert scanned.wait(2.)
+        return [.03]*96
+    def read():
+        assert started.wait(2.)
+        scanned.set()
+        return Scene("atlas",signals=("atlas","selected","occupied"))
+    def unexpected_field_mask(image):
+        raise AssertionError("field mask requested in the map device")
+    monkeypatch.setattr(vision_io_core,"build_interaction_zones_bgr",unexpected_field_mask)
+    run = ScoreRun(tmp_path,SimpleNamespace(encode=encode),"device")
+    scene,embedding = run.read_parallel(frame,1.,read,field=False)
+    assert scene.screen=="atlas" and embedding==[.03]*96
     run.close()
 
 

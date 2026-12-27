@@ -143,6 +143,7 @@ class ScoreRun:
         self._dead_ring_at = 0.0
         self._ring_fail_streak = 0
         self._bad_atlas_nodes = {}
+        self._atlas_inspections = 0
         self._stash_resupply_streak = 0
 
     def hold_failed(self,captured,zone,reason):
@@ -375,6 +376,12 @@ class ScoreRun:
         if self._device_receipt != zone:
             self._device_receipt = None
             self._receipt_empty_frames = 0
+        if scene.screen == "atlas" and "covered_title" in scene.signals:
+            if self.selection and self.selection[0] != zone:
+                self.selection = None
+            if self.insertion and self.insertion[0] != zone:
+                self.insertion = None
+            return scene
         stock_seen = not {"occupied", "bag_marked", "supplied"}.isdisjoint(scene.signals)
         if zone != self._empty_device_zone or stock_seen:
             self._empty_device_zone = None
@@ -643,16 +650,16 @@ class ScoreRun:
             self._clear_dead_ring()
         return count == 2
 
-    def read_parallel(self,frame,captured,read):
+    def read_parallel(self,frame,captured,read,*,field=True):
         if self.pending and captured-self.ack_time<self.pending.action.duration:
             return read(),None
         task=self.encode_pool.submit(self.encoder.encode,frame)
-        masks=self.encode_pool.submit(vision_io_core.build_interaction_zones_bgr,frame)
+        masks=self.encode_pool.submit(vision_io_core.build_interaction_zones_bgr,frame) if field else None
         try:
             scene=read()
         finally:
             encoded=task.result()
-            zones=masks.result()
+            zones=masks.result() if masks is not None else None
         if scene is not None and scene.screen=="field":
             scene=replace(scene,zones=zones)
         return scene,encoded
@@ -741,6 +748,7 @@ class ScoreRun:
             self._stash_resupply_streak = 0
         if scene.screen != "atlas":
             self._bad_atlas_nodes.clear()
+            self._atlas_inspections = 0
         elif self._bad_atlas_nodes:
             self._bad_atlas_nodes = {k: v - 1 for k, v in self._bad_atlas_nodes.items() if v > 1}
         if (scene.screen == "atlas" and bool(zone) and zone == self.book.private_hub
@@ -1092,7 +1100,16 @@ class ScoreRun:
                                                  (t.name for t in scene.targets),
                                                  (self._name(c) for c in choices))
         allowed_mask = None
-        if scene.screen == "waypoint" and self.is_private_hub(scene, zone):
+        if (scene.screen == "atlas" and zone and zone == self.book.private_hub
+                and self.activation is None and "activated" not in self.book.stages
+                and {"travel_only","tier_incompatible","bag_unmarked"}.isdisjoint(scene.signals)
+                and any(c.label == "node" or (c.label == "unread" and "occupied" in scene.signals
+                                              and self.selection and self.selection[0] == zone)
+                        for c in choices)):
+            self._atlas_inspections += 1
+            if self._atlas_inspections <= 4:
+                allowed_mask = [c.label != "close" for c in choices]
+        elif scene.screen == "waypoint" and self.is_private_hub(scene, zone):
             has_close = any(c.kind == "click" and c.label == "close" for c in choices)
             mask = [
                 c.kind == "click" and c.label == "close" if has_close else c.kind == "wait"

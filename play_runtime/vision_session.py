@@ -7088,6 +7088,9 @@ def _play(
                     if pre_kind in ("combat","field") and not raw_detail:
                         scene,encoded=score_run.read_parallel(
                             frame,after,lambda:read_scene(frame,shot,raw_detail,banner))
+                    elif pre_kind == "hideout" and raw_detail in ("", "메뉴 또는 패널"):
+                        scene,encoded=score_run.read_parallel(
+                            frame,after,lambda:read_scene(frame,shot,raw_detail,banner),field=False)
                     else:
                         scene = read_scene(frame, shot, raw_detail, banner)
                     if scene is None:
@@ -7195,6 +7198,10 @@ def _play(
                             if str(exc) != "unsafe_screen":
                                 raise
                             detail = str(getattr(exc, "detail", "") or "")
+                        if choice.label == "activate":
+                            if pre_kind != "hideout" or not score_run.private_hub(zone_id, after):
+                                return None
+                            return score_run.reader.recheck_activation(last_frame, detail, scene)
                         return read_scene(last_frame, current, detail)
 
                     def allow():
