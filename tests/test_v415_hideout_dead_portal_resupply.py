@@ -114,7 +114,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
             self.assertFalse(book.supplied)
             self.assertFalse(Expedition(Path(td) / "score_rl").supplied)
 
-    def test_dead_ring_in_hideout_requires_four_failures_and_expires_after_ttl_or_reset(self) -> None:
+    def test_failed_portal_transits_earn_delay_but_do_not_hide_visible_choices(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
             run = self._make_run(td)
@@ -155,89 +155,19 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                         bound=("move_right",),
                     )
 
-                # 2~3회 로딩 지연 후에는 ring이 차단되지 않아야 한다.
-                for i in range(3):
+                for i in range(6):
                     fail_ring(i)
-                    still_open = run.verify_insertion(hideout_scene, "HideoutShrine:1", 12.0 + i * 4.0)
-                    self.assertIn("ring", [t.name for t in still_open.targets])
-                    self.assertEqual(run._dead_ring_zone, "")
-
-                # 4회 연속 실패 시에만 차단되고 stash 보급이 열린다.
-                fail_ring(3)
-                t_dead = 23.0
-                self.assertEqual(run._dead_ring_zone, "HideoutShrine:1")
-                filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", t_dead + 1.0)
-                names = [t.name for t in filtered.targets]
-                self.assertNotIn("ring", names)
-                self.assertIn("stash", names)
-                self.assertIn("device", names)
-
-                d_supply = run.offer(
-                    frame,
-                    scene=filtered,
-                    captured=t_dead + 2.0,
-                    zone="HideoutShrine:1",
-                    kind="hideout",
-                    atlas=False,
-                    deaths=0,
-                    bound=("move_right",),
-                )
-                self.assertIsNotNone(d_supply)
-                self.assertEqual(run.landmark_key, "HideoutShrine:1/supply")
-
-                # 45초 미만에는 유지, 45초 이상 경과 시 TTL 만료로 ring 복원
-                self.assertNotIn("ring", [t.name for t in run.verify_insertion(hideout_scene, "HideoutShrine:1", t_dead + 44.0).targets])
-                expired = run.verify_insertion(hideout_scene, "HideoutShrine:1", t_dead + 45.0)
-                self.assertIn("ring", [t.name for t in expired.targets])
-                self.assertEqual(run._dead_ring_zone, "")
-
-                # 실전 흐름 검증: dead_ring 상태 -> stash 보급 완료 후에도 dead_ring 유지 ->
-                # device 클릭 시점에도 dead_ring 유지(device 숨김 없음) -> atlas -> activate 시점에만 해제
-                run._dead_ring_zone = "HideoutShrine:1"
-                run._dead_ring_at = 70.0
-                run.book.unfinished = ""
-                run.book.stages.add("activated")
-
-                stash_supplied = Scene("stash", (Target("close", (294, 33)),), signals=("personal", "bag_marked", "supplied"))
-                run.offer(frame, scene=stash_supplied, captured=71.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=())
-                self.assertEqual(run._dead_ring_zone, "HideoutShrine:1")
-
-                # 1프레임 빈 zone("")에서는 _dead_ring_zone이 초기화되지 않아야 한다.
-                run.offer(frame, scene=hideout_scene, captured=71.5, zone="", kind="hideout", atlas=False, deaths=0, bound=())
-                self.assertEqual(run._dead_ring_zone, "HideoutShrine:1")
-
-                # device 클릭 직후에도 dead_ring은 계속 차단되고, device 타깃은 숨겨지지 않아야 한다.
-                device_offer = SimpleNamespace(
-                    screen="hideout",
-                    zone="HideoutShrine:1",
-                    action=Option("click", point=(460, 220), label="device", duration=0.4),
-                    signals=(),
-                )
-                run.arm_verification(device_offer, 72.0)
-                self.assertEqual(run._dead_ring_zone, "HideoutShrine:1")
-                after_device = run.verify_insertion(hideout_scene, "HideoutShrine:1", 72.5)
-                self.assertNotIn("ring", [t.name for t in after_device.targets])
-                self.assertIn("device", [t.name for t in after_device.targets])
-
-                # atlas에서 click/activate 시점에만 _clear_dead_ring()이 동작한다.
-                act_offer = SimpleNamespace(
-                    screen="atlas",
-                    zone="HideoutShrine:1",
-                    action=Option("click", point=(410, 429), label="activate", duration=0.4),
-                    signals=("atlas", "selected", "occupied"),
-                )
-                run.arm_verification(act_offer, 73.0)
-                self.assertEqual(run._dead_ring_zone, "")
-                self.assertIn("ring", [t.name for t in run.verify_insertion(hideout_scene, "HideoutShrine:1", 73.5).targets])
-
-                run.activation = ("HideoutShrine:1", 74.0, 1)
-                self.assertTrue(run.activation_confirmed(hideout_scene, "HideoutShrine:1", 75.0))
-                live_filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", 75.5)
-                self.assertEqual([t.name for t in live_filtered.targets], ["ring"])
+                    available = run.verify_insertion(hideout_scene, "HideoutShrine:1", 12.0 + i * 4.0)
+                    self.assertEqual(available.targets, hideout_scene.targets)
+                    self.assertLess(run.last_rewards["delay"], 0)
+                    self.assertEqual(run.book.cycles, 0)
+                self.assertLess(run.totals["delay"], run.last_rewards["delay"])
+                self.assertEqual(run.verify_insertion(hideout_scene, "", 40.).targets, hideout_scene.targets)
+                self.assertEqual(run.verify_insertion(hideout_scene, "HideoutShrine:1", 90.).targets, hideout_scene.targets)
             finally:
                 run.close()
 
-    def test_atlas_bad_node_after_travel_only_or_tier_incompatible_is_filtered_when_other_node_exists(self) -> None:
+    def test_failed_node_inspection_does_not_blacklist_screen_coordinates(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
             run = self._make_run(td)
@@ -277,15 +207,13 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
 
                 filtered = run.verify_insertion(nodes_scene, "HideoutShrine:1", 12.0)
                 node_pts = [t.point for t in filtered.targets if t.name == "node"]
-                self.assertEqual(node_pts, [(540, 280)])
+                self.assertEqual(node_pts, [(420, 220), (540, 280)])
 
                 sole_scene = Scene("atlas", (Target("node", (420, 220)), Target("close", (600, 18))), signals=("atlas",))
                 sole_filtered = run.verify_insertion(sole_scene, "HideoutShrine:1", 13.0)
                 self.assertEqual([t.point for t in sole_filtered.targets if t.name == "node"], [(420, 220)])
 
-                # atlas 화면을 벗어나면 _bad_atlas_nodes가 비워져 팬/스크롤 후 구좌표를 오차단하지 않는다.
                 run.verify_insertion(Scene("hideout", (), signals=()), "HideoutShrine:1", 14.0)
-                self.assertEqual(run._bad_atlas_nodes, {})
                 reopened = run.verify_insertion(nodes_scene, "HideoutShrine:1", 15.0)
                 self.assertEqual([t.point for t in reopened.targets if t.name == "node"], [(420, 220), (540, 280)])
 
@@ -297,7 +225,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                 run.proposal = empty_node_offer
                 run.ack(empty_node_offer, True, 16.05)
                 run.offer(frame, scene=bad_panel, captured=17.0, zone="", kind="hideout", atlas=False, deaths=0, bound=())
-                self.assertEqual(run._bad_atlas_nodes, {})
+                self.assertEqual(run.verify_insertion(nodes_scene, "", 18.).targets, nodes_scene.targets)
             finally:
                 run.close()
 
@@ -316,9 +244,6 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
 
                 run.book.unfinished = "MapCaldera:1"
                 run.book.stages.update(("atlas", "selected", "inserted"))
-                run._dead_ring_zone = "HideoutShrine:1"
-                run._dead_ring_at = 9.0
-                run._ring_fail_streak = 4
                 act_offer = SimpleNamespace(
                     screen="atlas",
                     zone="HideoutShrine:1",
@@ -353,11 +278,13 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                 self.assertIn("activated", run.book.stages)
 
                 run.book.unfinished = ""
-                run._dead_ring_zone = "HideoutShrine:1"
-                run._dead_ring_at = 13.0
-                dead_after_act = run.verify_insertion(hideout_scene, "HideoutShrine:1", 13.0)
-                self.assertNotIn("ring", [t.name for t in dead_after_act.targets])
-                self.assertIn("stash", [t.name for t in dead_after_act.targets])
+                after = run.verify_insertion(hideout_scene, "HideoutShrine:1", 13.0)
+                self.assertEqual(after.targets, hideout_scene.targets)
+                panel = Scene("atlas", (Target("stone",(470,238)), Target("activate",(410,429)), Target("close",(600,18))),
+                              signals=("atlas","selected","occupied","slot_tier_1"))
+                run.selection = ("HideoutShrine:1", 12., 2)
+                verified = run.verify_insertion(panel, "HideoutShrine:1", 14.)
+                self.assertEqual([t.name for t in verified.targets], ["close"])
             finally:
                 run.close()
 
@@ -446,7 +373,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
         finally:
             reader.close()
 
-    def test_stash_unmarked_masks_close_and_wait_until_bag_marked(self) -> None:
+    def test_stash_preserves_tab_close_and_wait_without_requiring_transfer(self) -> None:
         from play_runtime.vision_score_scene import options
 
         frame = np.full((576, 960, 3), 25, np.uint8)
@@ -479,13 +406,9 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                     bound=(),
                 )
                 self.assertIsNotNone(d1)
-                self.assertEqual(d1.action.label, "tab")
-                p1 = probs_log[-1]
-                for i, c in enumerate(raw):
-                    if c.kind == "wait" or c.label == "close":
-                        self.assertEqual(float(p1[i]), 0.0)
-                    elif c.label == "tab":
-                        self.assertGreater(float(p1[i]), 0.0)
+                self.assertEqual(d1.offered, len(raw))
+                self.assertTrue({"tab","close",""} <= {c.label for c in raw})
+                self.assertTrue(np.all(probs_log[-1] > 0))
 
                 stash_marked = Scene(
                     "stash",
@@ -510,7 +433,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
             finally:
                 run.close()
 
-    def test_stash_unmarked_mask_releases_close_after_ten_steps_and_resets_on_exit_or_marked(self) -> None:
+    def test_stash_allows_closing_regardless_of_time_reentry_and_stock(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
             run = self._make_run(td)
@@ -532,7 +455,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                 raw = options(stash_unmarked, ())
                 close_indices = [i for i, c in enumerate(raw) if c.label == "close"]
 
-                # 1~10스텝: close/wait 마스킹(0.0)
+
                 for step in range(10):
                     d = run.offer(
                         frame,
@@ -545,11 +468,11 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                         bound=(),
                     )
                     self.assertIsNotNone(d)
-                    self.assertEqual(d.action.label, "tab")
+                    self.assertEqual(d.offered, len(raw))
                     p = probs_log[-1]
-                    self.assertTrue(all(float(p[i]) == 0.0 for i in close_indices))
+                    self.assertTrue(all(float(p[i]) > 0.0 for i in close_indices))
 
-                # 11스텝째: 마스킹 해제되어 close 확률 > 0.0
+
                 d11 = run.offer(
                     frame,
                     scene=stash_unmarked,
@@ -564,7 +487,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                 p11 = probs_log[-1]
                 self.assertTrue(all(float(p11[i]) > 0.0 for i in close_indices))
 
-                # stash 화면을 벗어나면 카운터가 0으로 리셋되어 재진입 시 다시 마스킹됨
+
                 run.offer(
                     frame,
                     scene=Scene("hideout", (Target("stash", (370, 175)),), signals=("bag_unmarked",)),
@@ -575,7 +498,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                     deaths=0,
                     bound=(),
                 )
-                self.assertEqual(run._stash_resupply_streak, 0)
+                self.assertTrue(np.all(probs_log[-1] > 0))
                 d_reenter = run.offer(
                     frame,
                     scene=stash_unmarked,
@@ -586,10 +509,10 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                     deaths=0,
                     bound=(),
                 )
-                self.assertEqual(d_reenter.action.label, "tab")
-                self.assertTrue(all(float(probs_log[-1][i]) == 0.0 for i in close_indices))
+                self.assertEqual(d_reenter.offered, len(raw))
+                self.assertTrue(all(float(probs_log[-1][i]) > 0.0 for i in close_indices))
 
-                # bag_marked 전환 시에도 카운터가 0으로 리셋됨
+
                 run.offer(
                     frame,
                     scene=Scene("stash", (Target("close", (294, 33)),), signals=("personal", "bag_marked")),
@@ -600,7 +523,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                     deaths=0,
                     bound=(),
                 )
-                self.assertEqual(run._stash_resupply_streak, 0)
+                self.assertTrue(np.all(probs_log[-1] > 0))
             finally:
                 run.close()
 

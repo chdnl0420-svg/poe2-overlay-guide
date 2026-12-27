@@ -5433,6 +5433,24 @@ def _score_aim_safe(bot,frame,point,right,panel_veto,*,pool=None,check=None):
             wait((task,))
 
 
+def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto, *, fresh=False):
+    from dataclasses import replace
+    from .vision_score_scene import has_tab_overlay_map
+    if guard is None:
+        return scene
+    if (scene is None or raw is None or detail or scene.screen not in ("field","hideout")
+            or (scene.screen=="hideout" and not scene.inventory_closed)
+            or (panel_veto is not None and panel_veto(frame))):
+        guard.reset_streak()
+        return scene
+    if has_tab_overlay_map(raw):
+        guard.reset_streak()
+        return replace(scene,signals=scene.signals+("tab_map_visible",))
+    if guard.can_open(bot.count_tab_overlay_wall_pixels_bgr(frame),now,fresh=fresh):
+        return replace(scene,signals=scene.signals+("tab_map_closed",))
+    return scene
+
+
 def _should_probe_tab_map_in_hideout(
     scene,
     raw_frame,
@@ -7180,10 +7198,9 @@ def _play(
                             progress = score_run.atlas_progress
                             if progress.requested:
                                 return progress.panel(score_run.reader,pixels,observed,cursor,detail)
-                            if (not progress.checked and observed and observed.screen=="hideout"
-                                    and observed.inventory_closed and not detail and not score_run.supply.pending
-                                    and not score_run.needs_supply and score_run.activation is None
-                                    and not any(t.name=="ring" for t in observed.targets) and atlas_binding(config_text)):
+                            if (observed and observed.screen=="hideout" and observed.inventory_closed
+                                    and not detail and not score_run.supply.pending
+                                    and score_run.activation is None and atlas_binding(config_text)):
                                 progress.panel(score_run.reader,pixels,observed,cursor,detail)
                                 observed = replace(observed, signals=observed.signals+("atlas_check_available",))
                         if private and pre_kind=="hideout" and (score_run.needs_supply or score_run.supply.pending
@@ -7194,7 +7211,8 @@ def _play(
                             observed = observe_supply_scene(score_run.supply, score_run.reader, pixels, observed,
                                                             cursor, detail, private, zone_tracker.instance_key,
                                                             score_run.reader.captured)
-                        return observed
+                        return _score_map_scene(observed,pixels,score_run.raw_frame,tab_map_guard,bot,
+                                                score_run.reader.captured,detail,panel_veto,fresh=pixels is not frame)
 
                     banner = after >= score_run.next_banner
                     if banner:
@@ -7215,21 +7233,6 @@ def _play(
                         diag.record_gate("score_unverified_screen")
                         return
                     scene = score_run.verify_insertion(scene, zone_tracker.instance_key, after)
-                    _maybe_toggle_tab_overlay_map(
-                        pure_vision_ai=pure_vision_ai,
-                        zone_kind=pre_kind,
-                        screen_check_exc=screen_check_exc,
-                        panel_veto=panel_veto,
-                        frame=frame,
-                        after=after,
-                        tab_map_guard=tab_map_guard,
-                        bot=bot,
-                        diag=diag,
-                        score_scene=scene,
-                        raw_frame=score_run.raw_frame,
-                        private_hub=score_run.is_private_hub(scene, zone_tracker.instance_key),
-                        need_supply=score_run.needs_supply,
-                    )
                     skill_frame = _score_skill_frame(frame,score_run.raw_frame) if scene.screen=="field" else frame
                     def available_controls():
                         bound = set(bindings.values())
@@ -7398,7 +7401,15 @@ def _play(
                             rejection = "prediction_stale"
                             diag.record_veto("prediction_stale", "화면 갱신 후 다시 선택합니다.")
                             return
-                        if choice.kind == "panel" and choice.label in ("open_atlas_tree","close_atlas_tree"):
+                        if choice.kind == "panel" and choice.label == "open_tab_map":
+                            release_held_inputs()
+                            checked = view()
+                            if checked and checked.screen == scene.screen and "tab_map_closed" in checked.signals:
+                                acked = send("press_key",dict(keys="tab",holdMs=45)).get("ok") is True
+                                if acked:
+                                    tab_map_guard.record_toggle(bot.count_tab_overlay_wall_pixels_bgr(last_frame),after)
+                                    diag.record_gate("tab_overlay_map_open")
+                        elif choice.kind == "panel" and choice.label in ("open_atlas_tree","close_atlas_tree"):
                             release_held_inputs()
                             from .vision_atlas_progress import atlas_binding
                             checked = view()

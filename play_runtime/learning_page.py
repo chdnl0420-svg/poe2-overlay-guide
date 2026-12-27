@@ -1224,7 +1224,7 @@ class LearningPage(QtWidgets.QWidget):
         self.ai_play_goal_edit = QtWidgets.QLineEdit()
         self.ai_play_goal_edit.setObjectName("AiPlayGoalEdit")
         self.ai_play_goal_edit.setPlaceholderText(
-            "예: 아틀라스 지도 매핑 및 사냥 (은신처나 마을에서는 지도장치 열기)"
+            "화면을 보고 스스로 판단하며 실제 결과 점수로 학습할 목표"
         )
         self.ai_play_goal_edit.returnPressed.connect(self._save_ai_play_goal)
         grow.addWidget(self.ai_play_goal_edit, 1)

@@ -1,6 +1,11 @@
 from play_runtime import play_goal
 
 
+def test_play_goal_states_the_outcome_without_prescribing_controls():
+    assert "화면" in play_goal.DEFAULT_AI_PLAY_GOAL and "실제 결과" in play_goal.DEFAULT_AI_PLAY_GOAL
+    assert "점수" in play_goal.DEFAULT_AI_PLAY_GOAL and "지도장치를 열고" not in play_goal.DEFAULT_AI_PLAY_GOAL
+
+
 def test_save_and_load_play_goal_roundtrip(tmp_path):
     assert play_goal.load_play_goal(tmp_path) == ""
 

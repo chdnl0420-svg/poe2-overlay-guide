@@ -210,15 +210,18 @@ def test_multiple_targets_keep_hover_for_second_frame_and_points_read_once():
     rows[1]["y"]=75
     p=AtlasProgress()
     p.requested=True
-    p.inspected.add((358,250))
     def region(_frame,box,_scale):
         return [dict(r,x=r["x"]-box[0],y=r["y"]-box[1]) for r in rows
                 if box[0]<=r["x"]<box[2] and box[1]<=r["y"]<box[3]]
     reader=SimpleNamespace(region=region)
     first=p.panel(reader,f,None,(358,250),"")
-    assert first.targets==() and "atlas_close_ready" not in first.signals
+    assert "atlas_close_ready" in first.signals
+    assert {t.point for t in first.targets if t.name=="unread"} == {(300,190),(358,250)}
+    assert not any(t.name=="atlas_allocate" for t in first.targets)
     second=p.panel(reader,f.copy(),None,(358,250),"")
-    assert [(t.name,t.point) for t in second.targets] == [("atlas_allocate",(358,250))]
+    assert "atlas_close_ready" in second.signals
+    assert {t.point for t in second.targets if t.name=="unread"} == {(300,190),(358,250)}
+    assert [t.point for t in second.targets if t.name=="atlas_allocate"] == [(358,250)]
 
 
 def test_atlas_icon_too_close_to_edges_is_not_classified():

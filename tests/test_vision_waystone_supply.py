@@ -101,7 +101,7 @@ def test_vendor_target_requires_unambiguous_name_and_dialog_identity(tmp_path):
     assert [t.name for t in supply.observe("vendor_dialog",ZONE,9.,rows=[shop],merchant_confirmed=True)] == ["supply_shop"]
 
 
-def test_frame_observer_routes_only_verified_shortage_in_private_hub(tmp_path, monkeypatch):
+def test_verified_shortage_keeps_other_observed_interactions_in_private_hub(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import numpy as np
     from play_runtime import vision_waystone_supply as mod
@@ -113,17 +113,17 @@ def test_frame_observer_routes_only_verified_shortage_in_private_hub(tmp_path, m
     monkeypatch.setattr(mod,"_bag_stock",lambda *a:(0,42,()))
     monkeypatch.setattr(mod,"doryani_target",lambda *a:(681,71))
     stash = Scene("stash",(Target("close",(299,42)),),signals=("personal","bag_unmarked"))
-    floor = Scene("hideout",(Target("device",(410,315)),),inventory_closed=True)
+    floor = Scene("hideout",(Target("device",(410,315)),Target("stash",(308,278))),inventory_closed=True)
     def inspect(scene,t,private=True):
         return mod.observe_supply_scene(supply,reader,f,scene,None,"",private,ZONE,t)
-    assert not inspect(stash,1.).targets
+    assert inspect(stash,1.).targets == stash.targets
     assert "supply_empty_t1" in inspect(stash,2.).signals
-    assert inspect(floor,3.).targets == (Target("device",(410,315)),)
+    assert inspect(floor,3.).targets == floor.targets
     assert "supply_check_device" in inspect(floor,3.5).signals
-    atlas = Scene("atlas",(Target("close",(600,20)),),signals=("selected","bag_unmarked"))
+    atlas = Scene("atlas",(Target("close",(600,20)),Target("node",(376,192))),signals=("selected","bag_unmarked"))
     inspect(atlas,4.)
-    inspect(atlas,4.2)
-    assert inspect(floor,5.).targets == (Target("supply_vendor",(681,71)),)
+    assert inspect(atlas,4.2).targets == atlas.targets
+    assert inspect(floor,5.).targets == floor.targets + (Target("supply_vendor",(681,71)),)
     assert inspect(floor,6.,False) == floor
     assert not supply.begin_purchase(ZONE,4.,(681,71))
 

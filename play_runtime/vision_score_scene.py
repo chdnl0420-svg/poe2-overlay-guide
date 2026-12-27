@@ -1,4 +1,3 @@
-import math
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -377,6 +376,8 @@ def aim_relation(option,bars):
 
 def options(scene, bound):
     choices = [Option("wait")]
+    if scene.screen in ("field","hideout") and "tab_map_closed" in scene.signals:
+        choices.append(Option("panel",label="open_tab_map"))
     if scene.screen=="hideout" and "atlas_check_available" in scene.signals:
         choices.append(Option("panel",label="open_atlas_tree"))
     if scene.screen=="atlas_tree" and "atlas_close_ready" in scene.signals:
@@ -403,56 +404,42 @@ def options(scene, bound):
     choices.extend(Option("play", m) for m in moves if m)
     if scene.screen == "field":
         choices.extend(Option("play", m, duration=1.6) for m in moves if m)
-        target = (scene.focus[0],scene.focus[1]+24) if scene.focus else scene.boss_point
-        if isinstance(bound,dict) and bound.get("mouse_left")=="Freezing_Mark" and target:
-            x,y=target
-            if 110<=x<595 and 90<=y<=442 and (x>=440 or y<240):
-                choices.append(Option("play",("mouse_left",),target))
-        aim = []
-        visible = tuple(aim_point(x,y+24) for x,y,_ in scene.bars)
-        moving = tuple(aim_point(x,y) for x,y in scene.motion if 80<x<775 and 70<y<510)
-        for x,y in visible + moving:
-            if 110 <= x <= 755 and 90 <= y <= 442:
-                aim.append((x,y))
-        aim = tuple(dict.fromkeys(aim[:6] + [(480, 175), (352, 200), (575, 236), (480, 357),
-                                            (672, 267), (638, 361), (441,290)]))
+        targets = [(x,y+24) for x,y,_ in scene.bars]
+        if scene.boss_point:
+            targets.append(scene.boss_point)
+        targets = tuple(dict.fromkeys(targets))
+        if isinstance(bound,dict) and bound.get("mouse_left")=="Freezing_Mark":
+            for x,y in targets:
+                if 110<=x<595 and 90<=y<=442 and (x>=440 or y<240):
+                    choices.append(Option("play",("mouse_left",),(x,y)))
+        projected = dict.fromkeys(aim_point(x,y) for x,y in targets)
+        visible = tuple((x,y) for x,y in projected if 110 <= x <= 755 and 90 <= y <= 442)
+        skill_points = tuple(dict.fromkeys((580,round(245+(y-245)*100./(x-480))) if x>=595 else (x,y)
+                                           for x,y in visible))
         for key in _KEYS[4:]:
             if key not in bound:
                 continue
             skill = bound.get(key) if isinstance(bound,dict) else None
             if skill == "weapon_q":
-                for x,y in ([target] if target else visible[:6]):
-                    if x>=595:
-                        x,y=580,round(245+(y-245)*100./(x-480))
-                    if 110<=x<595 and 90<=y<=442:
-                        choices.append(Option("play",(key,),(x,y)))
+                choices.extend(Option("play",(key,),p) for p in skill_points)
+                continue
+            if skill == "Freezing_Mark":
                 continue
             if skill in PREPARATIONS:
                 choices.append(Option("play",(key,)))
                 continue
             if skill in ("Ice_Shot","Snipe"):
-                targets = (scene.focus,) if scene.focus is not None else scene.bars[:6]
-                points = [aim_point(x,y+24) for x,y,_ in targets]
-                if scene.boss_point:
-                    points.insert(0,aim_point(*scene.boss_point))
-                if (scene.vortex and points and skill=="Ice_Shot"
-                        and not {"frozen_focus","boss_frozen"}.intersection(scene.signals)
-                        and any(math.dist(aim_point(*scene.vortex),p)<13 for p in points)):
-                    points.insert(0,aim_point(*scene.vortex))
                 durations = (.95,1.45) if skill=="Snipe" else (.58,1.25)
-                for point in dict.fromkeys(points):
-                    if not (110 <= point[0] <= 755 and 90 <= point[1] <= 442):
-                        continue
-                    if skill=="Snipe" and point[0]>=595:
-                        point = (580,round(245+(point[1]-245)*100./(point[0]-480)))
+                points = skill_points if skill=="Snipe" else visible
+                for point in points:
                     for move in moves:
                         for duration in durations:
                             choices.append(Option("play",move+(key,),point,duration=duration))
                 continue
             if key == "mouse_right":
                 for move in moves:
-                    choices.extend(Option("play", move + (key,), p) for p in aim)
-            elif key=="dodge":
+                    choices.extend(Option("play", move + (key,), p) for p in visible)
+            elif key=="dodge" or skill=="Escape_Shot":
                 choices.extend(Option("play",(key,),p) for p in (
                     (480,151),(550,175),(580,244),(550,315),
                     (480,339),(440,285),(380,244),(410,175)))
@@ -460,7 +447,7 @@ def options(scene, bound):
                 if "flask_empty" not in scene.signals:
                     choices.append(Option("play", (key,)))
             else:
-                choices.extend(Option("play", (key,), p) for p in aim if p[0] < 590)
+                choices.extend(Option("play", (key,), p) for p in visible if p[0] < 590)
     if scene.screen=="field" and scene.zones is not None:
         zones=scene.zones
         blocked=set()
@@ -479,7 +466,7 @@ def _action_vector(frame, option):
     patch = frame[y-9:y+10, x-10:x+11]
     return [*(float(option.kind == k) for k in _TYPES),
             *(float(k in option.keys or (k=="skill_1" and option.keys==("mouse_left",))) for k in _KEYS),
-            *(float(option.label == t) for t in _TARGETS),
+            *(float(option.label == t or (option.label == "open_tab_map" and t == "tab")) for t in _TARGETS),
             (x - 480) / 480., (y - 264) / 312., option.duration / 2.,
             *(patch.mean(axis=(0, 1)) / 510. if option.point else (0., 0., 0.))]
 
@@ -515,8 +502,6 @@ def tracked_point(action, before, after, scene):
 
 PRE_BAR_ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
 ACTION_DIM = PRE_BAR_ACTION_DIM + 1
-MOVEMENT_SLICE = slice(len(_TYPES),len(_TYPES)+4)
-ROLL_INDEX = len(_TYPES)+_KEYS.index("dodge")
 TARGET_SLICE = slice(len(_TYPES)+len(_KEYS),len(_TYPES)+len(_KEYS)+len(_TARGETS))
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
 _SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied")

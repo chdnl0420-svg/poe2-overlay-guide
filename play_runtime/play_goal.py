@@ -8,10 +8,7 @@ import time
 from typing import Any, Dict, Optional
 
 GOAL_FILENAME = "ai_play_goal.json"
-DEFAULT_AI_PLAY_GOAL = (
-    "아틀라스 지도 매핑 및 사냥 "
-    "(은신처나 마을에서는 지도장치를 열고 보관함이나 인벤토리의 지도를 넣어 맵을 열어 진행)"
-)
+DEFAULT_AI_PLAY_GOAL = "AI가 화면을 보고 행동을 스스로 선택하고 실제 결과 점수로 학습한다. 아틀라스 지도 탐험·전투·완주·생존 귀환·재보급·다음 판 지속을 목표로 한다."
 
 
 def default_base_dir() -> Path:

@@ -1256,21 +1256,25 @@ class TabOverlayMapGuard:
             if px >= self.min_wall_pixels:
                 self._restored_once = False
 
-        if px >= self.min_wall_pixels:
-            self._closed_streak = 0
+        if not self.can_open(px, now_mono):
             return None
-
-        self._closed_streak += 1
-        if self._closed_streak < self.required_closed_frames:
-            return None
-        if (now_mono - self._last_toggle_mono) < self.cooldown_sec:
-            return None
-
-        self._closed_streak = 0
-        self._last_toggle_mono = now_mono
-        self._pending_verify_before_px = px
-        self._pending_verify_at_mono = now_mono
+        self.record_toggle(px, now_mono)
         return "open"
+
+    def can_open(self, wall_px: int, now_mono: float, *, fresh=False) -> bool:
+        if wall_px >= self.min_wall_pixels:
+            self.reset_streak()
+            return False
+        if not fresh:
+            self._closed_streak += 1
+        return (self._closed_streak >= self.required_closed_frames
+                and now_mono - self._last_toggle_mono >= self.cooldown_sec)
+
+    def record_toggle(self, wall_px: int, now_mono: float) -> None:
+        self.reset_streak()
+        self._last_toggle_mono = now_mono
+        self._pending_verify_before_px = wall_px
+        self._pending_verify_at_mono = now_mono
 
 
 def _corridor_kernels():

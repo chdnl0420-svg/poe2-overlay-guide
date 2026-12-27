@@ -159,6 +159,12 @@ class Expedition:
         if self.supplied:
             self.paid_stages.add("supplied")
         self.portals = set(data.get("portals", ()))
+        self.mapped = set(data.get("mapped", ()))
+        self.play_seconds = data.get("play_seconds", {})
+        self.baseline_runs = set(data.get("baseline_runs", ()))
+        self.explored_maps = set(data.get("explored_maps", ()))
+        self.combat_maps = set(data.get("combat_maps", ()))
+        self.overtime_return = data.get("overtime_return", "")
         self.cycles = data.get("cycles", 0)
         self.last_clear = data.get("last_clear", "")
         self.private_hub = data.get("private_hub", "")
@@ -180,12 +186,40 @@ class Expedition:
         tmp = self.path.with_suffix(".tmp")
         data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
                     returned=sorted(self.returned), stages=sorted(self.stages), supplied=self.supplied,
-                    portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear,
+                    portals=sorted(self.portals), mapped=sorted(self.mapped), cycles=self.cycles, last_clear=self.last_clear,
                     private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished,
                     desired_tier=self.desired_tier,slot_tier=self.slot_tier,paid_stages=sorted(self.paid_stages),
+                    play_seconds=self.play_seconds,baseline_runs=sorted(self.baseline_runs),
+                    overtime_return=self.overtime_return,explored_maps=sorted(self.explored_maps),
+                    combat_maps=sorted(self.combat_maps),
                     active_tier=self.active_tier,run_deaths=self.run_deaths)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
+
+    def note_result(self, zone, scores):
+        if zone in self.play_seconds:
+            if scores.get("explore",0)>0:
+                self.explored_maps.add(zone)
+            if scores.get("damage",0)>0 or scores.get("xp_progress",0)>0:
+                self.combat_maps.add(zone)
+
+    def mean_duration(self):
+        samples = {k:v for k,v in self.play_seconds.items() if k in self.seen and k!=self.unfinished and v>0}
+        complete = [v for k,v in samples.items() if k in self.cleared]
+        baseline = [v for k,v in samples.items() if k in self.baseline_runs and v>=60.]
+        values = complete or (baseline if len(baseline)>=2 else [])
+        return sum(values)/len(values) if values else None
+
+    def record_time(self, zone, elapsed):
+        if (not zone or zone!=self.unfinished or zone in self.cleared or zone not in self.play_seconds
+                or not 0<elapsed<=2.8):
+            return 0.
+        previous = self.play_seconds[zone]
+        self.play_seconds[zone] = previous+elapsed
+        mean = self.mean_duration()
+        if mean is None:
+            return 0.
+        return -.02 * min(elapsed,max(0.,previous+elapsed-mean))
 
     def mark_depleted(self):
         if not self.supplied:
@@ -210,6 +244,8 @@ class Expedition:
         stage_changed = False
         prior_tier = self.desired_tier
         hub = not atlas and kind == "hideout" and zone == self.private_hub and "unverified_hub" not in signals
+        if hub and changed and self.zone in self.explored_maps and self.zone in self.combat_maps:
+            self.baseline_runs.add(self.zone)
         empty = hub and "slot_empty" in signals and "occupied" not in signals and not deaths
         if changed or not empty:
             self._empty_slot_frames = 0
@@ -223,6 +259,8 @@ class Expedition:
             if changed and zone not in self.seen:
                 valid_entry = (self.kind=="hideout" and self.zone==self.private_hub and not deaths and "activated" in self.stages
                                and "portal_entry" in signals and self.slot_tier==self.desired_tier)
+                if valid_entry:
+                    self.play_seconds.setdefault(zone,0.)
                 self.active_tier = self.desired_tier if valid_entry else None
                 self.run_deaths = 0
                 self.slot_tier = None
@@ -232,9 +270,15 @@ class Expedition:
                         self.cycles += 1
                         self.last_clear = ""
                         reward["cycle"] = 3.
+                elif valid_entry and self.overtime_return == self.unfinished:
+                    reward["entered"] = 2.
+                self.overtime_return = ""
                 self.seen.add(zone)
                 self.stages.clear()
                 self.paid_stages.clear()
+            if not deaths and not changed and "map_revealed" in signals and zone not in self.mapped:
+                self.mapped.add(zone)
+                reward["map_revealed"] = .25
             self.run_deaths += deaths
             if zone not in self.cleared:
                 self.unfinished = zone
@@ -244,6 +288,7 @@ class Expedition:
                 self.unfinished = ""
                 self.stages.clear()
                 self.paid_stages.clear()
+                self.overtime_return = ""
                 self.last_clear = zone
                 reward["clear"] = 5.
         elif kind == "hideout" and "unverified_hub" not in signals:
@@ -289,14 +334,22 @@ class Expedition:
                     reward["hideout"] = 1.5
                     self.stages.add("hideout")
                 elif self.zone and self.zone == self.unfinished and "voluntary_return" in signals:
-                    reward["early_exit"] = -2.25
+                    mean = self.mean_duration()
+                    if hub and mean is not None and self.play_seconds.get(self.zone,0.) > mean:
+                        if self.overtime_return != self.zone:
+                            self.overtime_return = self.zone
+                            reward["overtime_return"] = .3
+                    else:
+                        reward["early_exit"] = -2.25
             for index, name in enumerate(self.hub_events):
                 if (name in signals and name not in self.stages
                         and not (invalid_slot and name in ("inserted","activated"))
                         and (not index or self.hub_events[index - 1] in self.stages)):
                     self.stages.add(name)
                     stage_changed = True
-                    if not self.unfinished and name not in self.paid_stages:
+                    reopened = (hub and name=="activated" and self.overtime_return
+                                and self.overtime_return==self.unfinished and self.slot_tier==self.desired_tier)
+                    if (not self.unfinished or reopened) and name not in self.paid_stages:
                         reward[name] = self.points[name]
                         self.paid_stages.add(name)
         elif (kind == "town" and changed and self.kind == "combat" and not self.seen

@@ -17,13 +17,13 @@ from .vision_decision_journal import DecisionJournal
 from .vision_enemy_focus import EnemyFocus
 from .vision_waystone_supply import WaystoneSupply
 from .vision_atlas_progress import AtlasProgress
-from .vision_ranger import RangerCombat, PREPARATIONS, combat_preferences
+from .vision_ranger import RangerCombat, PREPARATIONS
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import DEATH_PENALTY, Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
-from .vision_survey import Survey,wall_observation,remaining_surface
-from .vision_score_scene import _overlay_crop, ROLL_INDEX
-from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
+from .vision_survey import Survey,wall_observation,remaining_surface,registration
+from .vision_score_scene import _overlay_crop
+from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM,
                                  TARGET_SLICE, Option, Reader, action_groups, features, options, experience_edge, aim_relation)
 
 
@@ -83,9 +83,8 @@ class ScoreRun:
         self.session = session
         self.encoder = encoder
         self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
-        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,aim_index=-1,
-                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, targets=TARGET_SLICE, roll=ROLL_INDEX,
-                                  duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
+        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups, targets=TARGET_SLICE,
+                                  previous_dim=PRE_MAP_STATE_DIM, previous_action_dim=PRE_BAR_ACTION_DIM)
         self.book = Expedition(folder)
         self.landmark = Landmark()
         self.landmark_key = ""
@@ -108,10 +107,11 @@ class ScoreRun:
         self.totals = Counter()
         self.last_rewards = {}
         self.last_action = ""
+        self._previous_ui = None
+        self._timed_frame = None
         self.captures = {}
         self.last_enemy = None
         self.last_danger = -100.
-        self.last_flask = -100.
         self.moved = False
         self.start_position = 0j
         self.approved = self.rejected = 0
@@ -145,21 +145,14 @@ class ScoreRun:
         self.shot = self.shot_result = None
         self.target_trace = self.observed_hit = None
         self._survey_hold = None
+        self._map_walls = None
         self._landmark_rebased = set()
         self._next_boss_restore = 0.
         self._depleted_streak = 0
-        self._empty_device = None
-        self._shifted_target = None
         self._device_receipt = None
         self._receipt_empty_frames = 0
-        self._dead_ring_zone = ""
-        self._dead_ring_at = 0.0
-        self._ring_fail_streak = 0
-        self._bad_atlas_nodes = {}
-        self._atlas_inspections = 0
         self.focus = EnemyFocus()
         self.ranger = RangerCombat()
-        self._stash_resupply_streak = 0
         self.combat_judge = vision_judge.LiveCombatJudge(root)
         self._field_frame = self._shot_before = self._hit_review = None
         self._scored_shot = None
@@ -203,7 +196,13 @@ class ScoreRun:
         self.target_trace = self.observed_hit = None
         if self.shot:
             aimed = [bar for bar in self.shot.bars if aim_relation(self.shot.action,(bar,))]
-            if (self._field_frame is not None and self.shot.captured == self.last_frame
+            if self._shot_bar is not None:
+                boss = self._shot_bar[0][0] < 80
+                if not ("confirmed_target" in self.shot.signals if boss else
+                        len(aimed)==1 and "aimed_header" in self.shot.signals):
+                    self._shot_bar=None
+            if ((self.last_enemy is None or self._shot_bar is not None)
+                    and self._field_frame is not None and self.shot.captured == self.last_frame
                     and self.shot.screen == "field" and self.shot.zone == self.zone
                     and getattr(self.shot, "skill_name", "") not in ("Barrage", "Ice-Tipped_Arrows", "Escape_Shot")
                     and (len(aimed) == 1 or (not aimed and "confirmed_target" in self.shot.signals))):
@@ -326,6 +325,8 @@ class ScoreRun:
         if (self.revive_due and offer.screen=="death" and offer.action.kind=="click"
                 and offer.action.label=="revive"):
             self.ui_actions["revive"]=(offer,now,None)
+        if offer.screen=="atlas_tree" and offer.action.kind=="click" and offer.action.label=="atlas_allocate":
+            self.ui_actions["atlas_point"]=(offer,now,None)
         stage = {"stone":"inserted", "node":"selected", "activate":"activated",
                  "device":"atlas", "hideout":"hideout", "waypoint":"waypoint"}.get(offer.action.label)
         if stage and (stage != "inserted" or offer.screen == "atlas"):
@@ -345,8 +346,6 @@ class ScoreRun:
             self._device_receipt = None
             self._receipt_empty_frames = 0
             self.activation = (offer.zone, now, 0)
-            self._clear_dead_ring()
-            self._bad_atlas_nodes.clear()
         if offer.screen == "atlas" and offer.action.label in ("close", "node"):
             self.insertion = None
             self.selection = (offer.zone, now, 0) if offer.action.label == "node" else None
@@ -407,39 +406,6 @@ class ScoreRun:
         return (scene.screen=="atlas" and "occupied" not in previous.signals
                 and {"selected","occupied"}.issubset(scene.signals))
 
-    def lost_stage(self, previous, scene):
-        if (previous.screen=="stash" and previous.action.label=="close" and scene.screen=="hideout"
-                and {"personal","bag_unmarked"}.issubset(previous.signals)
-                and ("stock" in previous.signals or "tab" in previous.targets)):
-            return -.35
-        if previous.screen=="atlas" and {"bag_unmarked","bag_tier_mismatch","tier_incompatible","travel_only"}.intersection(getattr(previous,"signals",())):
-            return 0.
-        if (previous.screen != "atlas" or scene.screen not in ("hideout","stash")
-                or previous.action.label != "close" or self.activation is not None):
-            return 0.
-        if "activate" in previous.targets:
-            return -1.25
-        if "inserted" in self.book.stages and "occupied" in getattr(previous,"signals",()):
-            return -.65
-        if "stone" in previous.targets:
-            return -.65
-        if "node" in previous.targets and scene.screen == "hideout":
-            return -.25
-        return 0.
-
-    def _clear_dead_ring(self):
-        self._dead_ring_zone = ""
-        self._dead_ring_at = 0.0
-        self._ring_fail_streak = 0
-
-    def _is_dead_ring(self, zone, captured):
-        if not self._dead_ring_zone or self._dead_ring_zone != zone:
-            return False
-        if captured - self._dead_ring_at >= 45.0:
-            self._clear_dead_ring()
-            return False
-        return self.activation is None
-
     @property
     def raw_frame(self):
         return self.reader.original
@@ -453,7 +419,6 @@ class ScoreRun:
         return (bool(zone) and zone == self.book.private_hub) or "personal" in signals
 
     def verify_insertion(self, scene, zone, captured):
-        dead_ring = self._is_dead_ring(zone, captured)
         if self._device_receipt != zone:
             self._device_receipt = None
             self._receipt_empty_frames = 0
@@ -469,54 +434,13 @@ class ScoreRun:
             if self.insertion and self.insertion[0] != zone:
                 self.insertion = None
             return scene
-        stock_seen = not {"occupied", "bag_marked", "supplied"}.isdisjoint(scene.signals)
-        if stock_seen or (self._empty_device and zone != self._empty_device[0]):
-            self._empty_device = None
-        if scene.screen == "hideout" and self.is_private_hub(scene, zone):
-            drop_targets = {"waypoint"}
-            if (zone and zone==self.book.private_hub and "activated" in self.book.stages
-                    and self.book.slot_tier==self.book.desired_tier and not dead_ring):
-                drop_targets.update(("device","stash"))
-            if self.book.supplied:
-                drop_targets.add("stash")
-            elif (zone and self._empty_device and scene.inventory_closed
-                  and ("bag_unmarked" in scene.signals or self._empty_device[1]=="bag_tier_mismatch")
-                  and "supply_check_device" not in scene.signals
-                  and self.insertion is None and self.activation is None
-                  and self.book.stages.isdisjoint(("inserted", "activated"))
-                  and (dead_ring or not any(t.name == "ring" for t in scene.targets))
-                  and (scene.supply_offset is not None or any(t.name == "stash" for t in scene.targets))):
-                drop_targets.add("device")
-            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in drop_targets))
-        if scene.screen == "hideout" and dead_ring:
-            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name != "ring"))
-        elif (scene.screen == "hideout" and "activated" in self.book.stages
-                and zone and zone==self.book.private_hub
-                and any(t.name == "ring" for t in scene.targets)):
-            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("device", "stash", "waypoint")))
-        if (scene.screen == "stash" and "inserted" in self.book.stages and "activated" not in self.book.stages):
-            scene = replace(scene,targets=tuple(t for t in scene.targets if t.name == "close"))
         if scene.screen != "atlas":
             self.insertion = None
             self.selection = None
             self._receipt_empty_frames = 0
-            self._bad_atlas_nodes.clear()
             return scene
-        if self._bad_atlas_nodes:
-            node_targets = [t for t in scene.targets if t.name == "node"]
-            if len(node_targets) > 1:
-                bad_pts = [pt for (bz, pt), ttl in self._bad_atlas_nodes.items() if bz and bz == zone and ttl > 0]
-                if bad_pts:
-                    good_nodes = [
-                        t for t in node_targets
-                        if not any((t.point[0] - bx) ** 2 + (t.point[1] - by) ** 2 <= 784 for bx, by in bad_pts)
-                    ]
-                    if good_nodes:
-                        good_set = set(good_nodes)
-                        scene = replace(
-                            scene,
-                            targets=tuple(t for t in scene.targets if t.name != "node" or t in good_set),
-                        )
+        if self.activation is not None or "activated" in self.book.stages:
+            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("stone","activate")))
         ready = False
         if self.selection:
             source, at, seen = self.selection
@@ -526,9 +450,6 @@ class ScoreRun:
                 seen = min(2,seen+1) if "selected" in scene.signals else 0
                 self.selection = (source,at,seen)
                 ready = seen == 2
-        if (ready and zone == self.book.private_hub and not stock_seen
-                and {"bag_unmarked","bag_tier_mismatch"}.intersection(scene.signals)):
-            self._empty_device = zone, "bag_tier_mismatch" if "bag_tier_mismatch" in scene.signals else "bag_unmarked"
         if zone and self._device_receipt == zone:
             empty_slot = ready and self._empty_compatible_slot(scene.signals)
             self._receipt_empty_frames = self._receipt_empty_frames + 1 if empty_slot else 0
@@ -540,7 +461,7 @@ class ScoreRun:
         elif (zone and (f"slot_tier_{self.book.desired_tier}" in scene.signals or
               (self.book.desired_tier==1 and "slot_tier_one" in scene.signals)) and "occupied" in scene.signals
               and self.book.private_hub == zone and ("inserted" in self.book.stages or self._device_receipt == zone)):
-            return self._prune_atlas_close(replace(scene, signals=scene.signals + ("inserted",)))
+            return replace(scene, signals=scene.signals + ("inserted",))
         if self.insertion:
             source, at, seen = self.insertion
             if source != zone or (captured - at > 10. and seen < 2):
@@ -553,15 +474,7 @@ class ScoreRun:
                     self.insertion = (source, at, min(2, seen+1))
                 elif seen:
                     self.insertion = None
-        return self._prune_atlas_close(replace(scene, targets=tuple(t for t in scene.targets if t.name != "activate")))
-
-    @staticmethod
-    def _prune_atlas_close(scene):
-        if (scene.screen == "atlas"
-                and not {"bag_unmarked", "tier_incompatible", "travel_only"}.intersection(scene.signals)
-                and any(t.name in ("activate", "stone") for t in scene.targets)):
-            return replace(scene, targets=tuple(t for t in scene.targets if t.name != "close"))
-        return scene
+        return replace(scene, targets=tuple(t for t in scene.targets if t.name != "activate"))
 
     def restore_arrival(self, zone, started):
         if not zone.lower().startswith("hideout") or not started:
@@ -745,8 +658,6 @@ class ScoreRun:
         has_ring = scene.screen == "hideout" and any(t.name == "ring" for t in scene.targets)
         count = count + 1 if has_ring else 0
         self.activation = (source, start, count) if count < 2 else None
-        if count == 2:
-            self._clear_dead_ring()
         return count == 2
 
     def read_parallel(self,frame,captured,read,*,field=True):
@@ -765,7 +676,61 @@ class ScoreRun:
 
     def _restore_log_memory(self):
         combat, interface = CombatValue(None), InterfaceValue(None)
-        complete = self.journal.replay(combat.observe, interface.observe)
+        previous=None
+        played={}
+        finished,seen,explored,combat_maps,exited=set(),set(),set(),set(),set()
+        departure=last_map=None
+        def elapsed(row):
+            nonlocal previous,departure,last_map
+            if row.get("source")!="score_policy":
+                return
+            zone=row.get("instance")
+            if row.get("ack") is True and row.get("event") in ("result","delayed_result"):
+                scores=row.get("scores",{})
+                if scores.get("explore",0)>0:
+                    explored.add(zone)
+                if scores.get("damage",0)>0 or scores.get("xp_progress",0)>0:
+                    combat_maps.add(zone)
+            if (row.get("event")=="result" and row.get("ack") is True and zone in self.book.cleared
+                    and row.get("scores",{}).get("clear",0)>0 and zone not in finished):
+                finished.add(zone)
+                if (zone in played and previous and previous.get("session")==row.get("session")
+                        and previous.get("captured")==row.get("captured") and previous.get("instance")==zone):
+                    dt=row.get("decision_interval_ms",0)/1000.
+                    if 0<dt<=2.8:
+                        played[zone]+=dt
+                return
+            if row.get("event") not in ("decision","frame_gap"):
+                return
+            prior,previous=previous,row if row["event"]=="decision" else None
+            if previous is None:
+                return
+            session=row.get("session")
+            if row.get("screen")=="hideout" and zone and zone==self.book.private_hub:
+                if last_map and last_map[0]==session and last_map[1] in played:
+                    exited.add(last_map[1])
+                last_map=None
+                if row.get("action")=="click/ring" and row.get("ack") is True:
+                    departure=session,row["captured"]
+            if row.get("screen")!="field" or zone not in self.book.seen or zone in finished:
+                return
+            if zone not in seen and departure and departure[0]==session and 0<row["captured"]-departure[1]<=20.:
+                played[zone]=0.
+            seen.add(zone)
+            last_map=session,zone
+            departure=None
+            if (zone in played and prior and prior.get("session")==session
+                    and prior.get("screen")=="field" and prior.get("instance")==zone):
+                dt=row["captured"]-prior["captured"]
+                if 0<dt<=2.8:
+                    played[zone]+=dt
+        complete = self.journal.replay(combat.observe, interface.observe, elapsed)
+        if complete:
+            for zone,seconds in played.items():
+                self.book.play_seconds[zone]=max(self.book.play_seconds.get(zone,0.),seconds)
+            self.book.baseline_runs.update(exited & explored & combat_maps)
+            self.book.explored_maps.update(explored & played.keys())
+            self.book.combat_maps.update(combat_maps & played.keys())
         if complete or not hasattr(self, "combat"):
             self.combat, self.interface = combat, interface
         self._history_retry_at = None if complete else time.monotonic() + 2.
@@ -776,6 +741,8 @@ class ScoreRun:
         self.encode_pool.shutdown(wait=True)
         self.reader.close()
         self.policy.save()
+        if self.book.play_seconds:
+            self.book.save()
         self.journal.flush(force=True)
 
     def recover(self,zone,now,code):
@@ -790,6 +757,7 @@ class ScoreRun:
         self.interrupt()
 
     def interrupt(self):
+        self._previous_ui = self._map_walls = self._timed_frame = None
         self.focus = EnemyFocus()
         self.ranger.observe_motion(None,self.last_frame)
         self.pending = self.proposal = None
@@ -822,12 +790,13 @@ class ScoreRun:
             if old == anchor and marker.shape == name.shape and np.count_nonzero(name != marker) < max(6, name.sum() * .18):
                 if lowest - width >= 4:
                     if not self.observed_hit:
-                        self.observed_hit=(lowest,width)
                         self._matched_hit = (self._shot_bar is not None and self._shot_bar[0] == anchor
                                              and self._shot_bar[1].shape == name.shape
                                              and np.count_nonzero(self._shot_bar[1] != name) < max(6, name.sum() * .18)
                                              and self._shot_bar[2] >= lowest)
-                        self.combat_reward("damage", min(.65, (lowest - width) / 260.), now)
+                        if self._matched_hit:
+                            self.observed_hit=(lowest,width)
+                            self.combat_reward("damage", min(.65, (lowest - width) / 260.), now)
                     self.last_enemy = anchor, name, width
                 return width / 422.
         self.last_enemy = anchor, name, width
@@ -847,7 +816,6 @@ class ScoreRun:
             self.focus = EnemyFocus()
         if zone != self.zone:
             self.exploration = Exploration()
-            self._shifted_target = None
             self.vitality = Vitality()
             self.zone = zone
             self.reader.frontier = None
@@ -860,15 +828,6 @@ class ScoreRun:
             self.was_open.clear()
             self._survey_hold = None
             self._depleted_streak = 0
-            if zone:
-                self._clear_dead_ring()
-            self._bad_atlas_nodes.clear()
-            self._stash_resupply_streak = 0
-        if scene.screen != "atlas":
-            self._bad_atlas_nodes.clear()
-            self._atlas_inspections = 0
-        elif self._bad_atlas_nodes:
-            self._bad_atlas_nodes = {k: v - 1 for k, v in self._bad_atlas_nodes.items() if v > 1}
         if (scene.screen == "atlas" and bool(zone) and zone == self.book.private_hub
                 and {"bag_unmarked","bag_tier_mismatch"}.intersection(scene.signals)
                 and not {"occupied", "bag_marked", "supplied"}.intersection(scene.signals)):
@@ -877,25 +836,21 @@ class ScoreRun:
                 self.book.mark_depleted()
         else:
             self._depleted_streak = 0
-        if (scene.screen != "stash" or "bag_unmarked" not in scene.signals
-                or "bag_marked" in scene.signals or "supplied" in scene.signals):
-            self._stash_resupply_streak = 0
-        self.policy.set_surface(None)
+        previous_walls,self._map_walls = self._map_walls,None
         dt = captured - self.last_frame
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
-        dead_ring = self._is_dead_ring(zone, captured)
         supply = (scene.screen=="hideout" and self.is_private_hub(scene, zone)
                   and {"supply_check_device","supply_seek_vendor"}.isdisjoint(scene.signals)
                   and "activated" not in self.book.stages
                   and self.needs_supply
-                  and "bag_unmarked" in scene.signals and ("ring" not in visible or dead_ring))
+                  and "bag_unmarked" in scene.signals and "ring" not in visible)
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
         key = zone+"/vendor" if "supply_seek_vendor" in scene.signals else zone+"/supply" if supply else zone
         if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
                 and "activated" in self.book.stages and self.book.slot_tier==self.book.desired_tier
-                and frame is self.reader.frame and not dead_ring):
+                and frame is self.reader.frame):
             from .vision_score_scene import portal_group_offset
             offset = portal_group_offset(self.reader.original)
             if offset is not None:
@@ -940,7 +895,14 @@ class ScoreRun:
                 overlay=_overlay_crop(raw,760,652)
                 if overlay is not None:
                     self.restore_boss_goal(zone, captured)
-                    observed=self.survey.observe(zone,wall_observation(raw),scene.offset,scene.frontiers)
+                    self._map_walls=wall_observation(raw)
+                    if (self.pending and not self.moved and self.pending.zone==zone and self.pending.screen=="field"
+                            and 0.<dt<=.75 and previous_walls is not None and self._map_walls is not None):
+                        delta=registration(previous_walls,self._map_walls)
+                        if delta and 8.<=np.hypot(*delta)<=160.*dt+8.:
+                            self.moved=True
+                            self.rewards.pop("stall",None)
+                    observed=self.survey.observe(zone,self._map_walls,scene.offset,scene.frontiers)
                     goal=self.survey.goal
                     cost=self.survey.cost
                     if cost is None and observed is not None and observed in scene.frontiers:
@@ -950,8 +912,7 @@ class ScoreRun:
                     elif (observed is None and self._survey_hold is not None
                             and self._survey_hold[0]==zone and self._survey_hold[4]<4
                             and self.survey.zone==zone and self.survey.pair
-                            and self.survey.boss_world is None
-                            and not self.survey.is_cooled_down(self._survey_hold[1])):
+                            and self.survey.boss_world is None):
                         h_zone,h_goal,h_off,h_cost,h_miss=self._survey_hold
                         self._survey_hold=(h_zone,h_goal,h_off,h_cost,h_miss+1)
                         observed=h_off
@@ -959,7 +920,6 @@ class ScoreRun:
                         goal=h_goal
                     else:
                         self._survey_hold=None
-                    self.policy.set_surface(cost)
                     remaining=cost.distance if cost is not None else None
                     if observed is not None and goal == "boss_retry":
                         scene = replace(scene, offset=observed, remaining=remaining, goal_id=goal,
@@ -1002,7 +962,6 @@ class ScoreRun:
                     signals.add("supplied")
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
         evading = field and captured-self.last_danger<2.
-        self.policy.distance_enabled = not evading
         if field and scene.goal_id == "boss_retry":
             key = f"{zone}/boss_retry/{round(self.survey.boss_death_stamp * 1000)}"
         elif field and scene.goal_id is not None:
@@ -1013,7 +972,7 @@ class ScoreRun:
             key = self.landmark_key
         if key != self.landmark_key:
             if not self.landmark_key or self.landmark_key.split("/")[0]!=zone:
-                self.policy.begin_area(96 if atlas else 0)
+                self.policy.begin_area()
             self.landmark = Landmark()
             self.landmark_key = key
             self.landmark.best = self.book.closest.get(key)
@@ -1052,20 +1011,36 @@ class ScoreRun:
         if (scene.screen == "field" and self.pending and self.pending.zone == zone
                 and self.pending.action.label == "button" and "ring" in visible - self.was_open):
             signals.add("new_portal")
+        if (atlas and not deaths and self.pending and self.pending.zone == zone
+                and self.pending.screen == scene.screen == "field" and self.pending.action.label == "open_tab_map"
+                and "tab_map_closed" in self.pending.signals and "tab_map_visible" in signals):
+            signals.add("map_revealed")
         if scene.screen == "waypoint":
             signals.add("waypoint")
         self.was_open = visible
         if self.activation_confirmed(scene, zone, captured):
             signals.add("activated")
+        active=zone if atlas and not deaths and scene.screen=="field" else None
+        if active and active==self._timed_frame:
+            cost=self.book.record_time(active,dt)
+            if cost and self.pending and self.pending.screen=="field" and self.pending.zone==zone:
+                self.rewards["map_overtime"]+=cost
+        self._timed_frame=active
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
+        if "overtime_return" in scores and transit:
+            self.ui_actions["overtime_return"]=transit
+            self.ui_actions.pop("early_exit",None)
+        point=self.ui_actions.get("atlas_point")
+        if point:
+            if deaths or scene.screen!="atlas_tree" or not zone or zone!=point[0].zone or zone!=self.book.private_hub:
+                self.ui_actions.pop("atlas_point",None)
+            elif "atlas_point_verified" in signals:
+                scores["atlas_point"]=1.
         if self.reader.desired_tier != self.book.desired_tier:
             self.insertion = self.selection = self._device_receipt = self.activation = None
-            self._empty_device = None
             self.ui_actions.pop("activated",None)
             self.reader.desired_tier = self.supply.tier = self.book.desired_tier
         if "supplied" in signals or scores.get("supplied", 0.) > 0.:
-            self._bad_atlas_nodes.clear()
-            self._stash_resupply_streak = 0
             if "supplied" not in scene.signals:
                 scene = replace(scene, signals=scene.signals + ("supplied",))
         proofs=tuple(k+"_verified" for k in ("clear","return","cycle") if k in scores)
@@ -1075,17 +1050,6 @@ class ScoreRun:
             self.ui_actions["return"]=self.ui_actions.pop("early_exit")
         if atlas and scene.screen=="field" and zone in self.book.cleared:
             scene=replace(scene,signals=scene.signals+("map_cleared",),offset=None,remaining=None,goal_id=None)
-            self.policy.set_surface(None)
-            self.policy.distance_enabled=False
-        if scene.screen == "field":
-            in_danger = bool(scene.bars or evading or (captured - self.last_danger < 2.0))
-            unfinished_atlas = bool(
-                atlas
-                and zone not in self.book.cleared
-                and "clear_verified" not in scene.signals
-            )
-            if in_danger or unfinished_atlas:
-                scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("button", "ring")))
         if deaths:
             self.ui_actions.pop("revive",None)
             self.revive_due=False
@@ -1154,9 +1118,6 @@ class ScoreRun:
         controls = bound() if callable(bound) else bound
         scene,controls = self.ranger.prepare(scene,controls,captured)
         choices = options(scene,controls)
-        if (scene.screen == "stash" and "inventory_only" in scene.signals
-                and any(c.kind == "click" and c.label == "close" for c in choices)):
-            choices = [c for c in choices if c.kind != "wait"]
         embedding = self.encoder.encode(frame) if encoded is None else encoded
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         for offer,event,amount in recovered:
@@ -1170,42 +1131,22 @@ class ScoreRun:
         self.cut_short = False
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
-            if (not terminal and zone and previous.screen == "hideout" and scene.screen == "hideout"
-                    and previous.action.label == "ring" and previous.zone == zone):
-                self._ring_fail_streak += 1
-                if self._ring_fail_streak >= 4:
-                    self._dead_ring_zone = zone
-                    self._dead_ring_at = captured
-            else:
-                self._ring_fail_streak = 0
-                if zone and previous.zone and previous.zone != zone:
-                    self._clear_dead_ring()
-            if (not terminal and zone and previous.screen == "atlas" and scene.screen == "atlas"
-                    and previous.action.label == "node"
-                    and isinstance(previous.action.point, (tuple, list)) and len(previous.action.point) >= 2
-                    and {"travel_only", "tier_incompatible"}.intersection(scene.signals)):
-                bx, by = int(previous.action.point[0]), int(previous.action.point[1])
-                self._bad_atlas_nodes[(zone, (bx, by))] = 40
             if (not terminal and scene.screen == previous.screen == "field" and atlas
-                    and previous.action.label == "button"
-                    and zone not in self.book.cleared and not self.rewards.get("clear")):
-                self.rewards["redundant_portal"] = -.35
-            if (not terminal and scene.screen == previous.screen == "field" and atlas
-                    and captured - self.last_danger >= 2. and not self.rewards
+                    and captured - self.last_danger >= 2. and not self.rewards.keys()-{"map_overtime"}
                     and previous.offered > 1 and not self.moved and abs(scene.shift) < 2.):
                 self.rewards["delay"] = -.065 * min(2., captured - self.ack_time)
                 used = previous.mana - scene.mana
                 if .04 <= used <= .5:
                     self.rewards["mana"] = -.24 * used
-            if not terminal and not self.rewards:
-                loss = self.lost_stage(previous,scene)
-                if loss:
-                    self.rewards["lost_stage"] = loss
-            if (not terminal and scene.screen in ("town", "hideout", "waypoint", "stash", "atlas")
-                    and not self.rewards and previous.offered > 1 and not self.transfer_progress(previous,scene)
-                    and not (previous.screen == "stash" and "inventory_only" in previous.signals
-                             and previous.action.label == "close" and scene.screen == "hideout")):
-                self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
+            if (not terminal and previous.screen in self.interface.screens and scene.screen in self.interface.screens
+                    and not self.rewards and previous.offered > 1):
+                before = previous.screen, frozenset(previous.signals), sorted(previous.targets)
+                after = scene.screen, frozenset(scene.signals), sorted(t.name for t in scene.targets)
+                if after == before or after == self._previous_ui:
+                    self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
+                self._previous_ui = before
+            else:
+                self._previous_ui = None
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:
@@ -1229,120 +1170,21 @@ class ScoreRun:
                           reassessed=bool(changed and captured-self.ack_time<previous.action.duration))
                 if self.policy.updates % 96 == 0 or terminal:
                     self.policy.save()
+                    if self.book.play_seconds:
+                        self.book.save()
         self.pending = None
         self.rewards.clear()
         adjustment = ()
-        bow_aim = ()
         if scene.screen == "field" and scene.bars and self.combat.samples:
             names = [self._name(c) for c in choices]
             aligned = vectors[:, -1]
             adjustment = (self.combat.values(names, aligned=aligned),)
-            if self.combat.counts["mouse_right", False] and self.combat.counts["mouse_right", True]:
-                bow_aim = (0., lambda p: self.combat.bow_aim_probabilities(p, names, aligned))
         elif scene.screen in self.interface.screens:
             adjustment = self.interface.estimate(scene.screen,scene.signals,
                                                  (t.name for t in scene.targets),
                                                  (self._name(c) for c in choices))
-        allowed_mask = None
-        recent_flask = 0 <= captured - self.last_flask < 1.25
-        verified_life = {"life_confirmed","flask_liquid"}.issubset(scene.signals)
-        if (scene.screen=="vendor" and zone and zone==self.book.private_hub
-                and any(c.kind=="hover" for c in choices) and all(c.kind in ("hover","wait") for c in choices)):
-            allowed_mask=[c.kind=="hover" for c in choices]
-        elif scene.screen=="atlas_tree" and self.atlas_progress.pending is None:
-            if any(c.kind!="wait" for c in choices):
-                allowed_mask = [c.kind!="wait" for c in choices]
-        elif (scene.screen == "atlas" and zone and zone == self.book.private_hub
-                and self.activation is None and "activated" not in self.book.stages
-                and {"travel_only","tier_incompatible","bag_unmarked"}.isdisjoint(scene.signals)
-                and any(c.label == "node" or (c.label == "unread" and "occupied" in scene.signals
-                                              and self.selection and self.selection[0] == zone)
-                        for c in choices)):
-            self._atlas_inspections += 1
-            if self._atlas_inspections <= 4:
-                allowed_mask = [c.label != "close" for c in choices]
-        elif scene.screen == "waypoint" and self.is_private_hub(scene, zone):
-            has_close = any(c.kind == "click" and c.label == "close" for c in choices)
-            mask = [
-                c.kind == "click" and c.label == "close" if has_close else c.kind == "wait"
-                for c in choices
-            ]
-            if any(mask):
-                allowed_mask = mask
-        elif (scene.screen == "stash" and "bag_unmarked" in scene.signals
-                and not {"bag_marked", "supplied"}.intersection(scene.signals)
-                and any(c.label in ("tab", "stone", "unread") for c in choices)):
-            self._stash_resupply_streak += 1
-            if self._stash_resupply_streak <= 10:
-                mask = [c.kind != "wait" and c.label != "close" for c in choices]
-                if any(mask):
-                    allowed_mask = mask
-        elif (scene.screen == "hideout" and self.activation is None
-                and bool(getattr(scene, "inventory_closed", True))):
-            has_action = any(
-                c.kind == "click"
-                or (c.kind == "play" and c.keys and any(k.startswith("move_") for k in c.keys))
-                for c in choices
-            )
-            if has_action:
-                mask = [c.kind != "wait" for c in choices]
-                if (zone and zone==self.book.private_hub and "activated" in self.book.stages
-                        and self.book.slot_tier==self.book.desired_tier and not self._is_dead_ring(zone,captured)
-                        and any(c.label=="ring" and c.kind=="click" for c in choices)):
-                    mask=[c.kind=="wait" or (c.kind=="click" and c.label=="ring") for c in choices]
-                elif (self._shifted_target and zone and zone==self.book.private_hub
-                        and 0 < captured-self._shifted_target[1] <= 1.25
-                        and sum(t.name==self._shifted_target[0] for t in scene.targets)==1
-                        and any(c.label==self._shifted_target[0] for c in choices)):
-                    mask=[c.kind=="wait" or c.label==self._shifted_target[0] for c in choices]
-                if any(mask):
-                    allowed_mask = mask
-        elif (scene.screen == "field" and atlas and not deaths and captured-self.last_danger < 2.
-                and 0 < scene.life <= .66 and verified_life and not recent_flask
-                and any(c.keys == ("flask",) for c in choices)):
-            survival = [
-                c.keys in (("flask",), ("dodge",))
-                or (bool(c.keys) and all(k.startswith("move_") for k in c.keys))
-                for c in choices
-            ]
-            if sum(survival) > 1:
-                allowed_mask = survival
-        elif (scene.screen == "field" and atlas and not deaths
-                and not scene.bars and self.enemy <= 0 and captured - self.last_danger >= 2.0):
-            has_move = any(
-                c.kind == "play" and c.keys and all(k.startswith("move_") for k in c.keys)
-                for c in choices
-            )
-            if has_move:
-                allow_flask = scene.life < .90 and not recent_flask
-                allow_attack = bool(scene.motion)
-                mask = [
-                    c.kind == "click"
-                    or (c.keys == ("flask",) and allow_flask)
-                    or (
-                        c.kind == "play"
-                        and c.keys
-                        and all(
-                            k.startswith("move_") or (allow_attack and k == "mouse_right")
-                            for k in c.keys
-                        )
-                    )
-                    for c in choices
-                ]
-                if any(mask):
-                    allowed_mask = mask
-        if (scene.screen == "field" and atlas and allowed_mask is None
-                and (recent_flask or (verified_life and scene.life >= .90))):
-            allowed_mask = [c.keys != ("flask",) for c in choices]
         profile = scene.screen=="field" and isinstance(controls,dict)
-        if profile:
-            self.policy.skill_prior = combat_preferences(scene,choices,controls)
-        self.policy.action_mask = allowed_mask
-        try:
-            index = self.policy.choose(state, vectors, *adjustment, *bow_aim)
-        finally:
-            self.policy.action_mask = None
-            self.policy.skill_prior = None
+        index = self.policy.choose(state, vectors, *adjustment)
         action = choices[index]
         skill = controls.get(action.keys[-1],"") if profile and action.keys else ""
         signals = scene.signals
@@ -1353,6 +1195,12 @@ class ScoreRun:
             if aim_point(dx,dy)==action.point or aim_relation(action,((dx,dy-24,1),)):
                 boss_point = scene.boss_point
                 signals += ("confirmed_target",)
+        if scene.bars and action.point and scene.cursor and not scene.focus:
+            near=[bar for bar in scene.bars if abs(scene.cursor[0]-bar[0])<14 and 8<=scene.cursor[1]-bar[1]<=42]
+            if len(near)==1 and aim_relation(action,near):
+                signals+=("aimed_header",)
+        if scene.focus and aim_relation(action,(scene.focus,)):
+            signals+=("aimed_header",)
         if scene.focus and not aim_relation(action,(scene.focus,)):
             signals = tuple(s for s in signals if s not in ("frozen_focus","rare_focus"))
         self.proposal = Offer(captured, state, choices[index], vectors[index],
@@ -1383,13 +1231,8 @@ class ScoreRun:
         self._log(proposal, "decision", approved, {}, reason="" if approved else reason,
                   capture_to_ack_ms=round((at-proposal.captured)*1000),stages_ms=stages_ms or {})
         if not approved:
-            if (reason=="target_shifted" and proposal.screen=="hideout" and proposal.zone and proposal.zone==self.book.private_hub
-                    and proposal.action.kind=="click" and proposal.action.label in ("device","stash","supply_vendor")):
-                self._shifted_target=proposal.action.label,at
             self.rejected += 1
             return
-        if proposal.action.kind!="wait":
-            self._shifted_target=None
         self.approved += 1
         self.resolved = None
         self.ack_time = at
@@ -1398,20 +1241,20 @@ class ScoreRun:
             self.atlas_progress.requested = self.atlas_progress.checked = True
         elif proposal.action.label == "close_atlas_tree":
             self.atlas_progress.requested = False
-        elif proposal.screen=="atlas_tree" and proposal.action.label=="unread":
-            self.atlas_progress.inspected.add(proposal.action.point)
         if proposal.screen=="stash" and proposal.action.label=="tab":
             self.supply.tier_tab_opened(proposal.zone,at,proposal.action.point)
         if proposal.screen=="vendor_dialog" and proposal.action.label=="supply_shop":
             self.supply.shop_opened(proposal.zone,at)
-        if proposal.action.keys == ("flask",):
-            self.last_flask = at
         if proposal.screen=="field" and proposal.action.label=="button":
             self.portal_attempts+=1
         self.moved = False
         self.start_position = self.exploration.position
         self.ranger.accepted(proposal.skill_name,at,proposal.action.point)
-        if proposal.skill_name not in PREPARATIONS and any(
+        if proposal.skill_name=="Escape_Shot":
+            self.shot=self.shot_result=self._shot_bar=self._shot_before=None
+            self.target_trace=self.observed_hit=self.edge_shot=None
+            self.last_attack=-10.
+        elif proposal.skill_name not in PREPARATIONS and any(
                 k == "mouse_right" or k.startswith("skill_") for k in proposal.action.keys):
             self.attack_confirmed(at)
         self.arm_verification(proposal, at)
@@ -1451,6 +1294,8 @@ class ScoreRun:
             record["combat_value"] = round(offer.combat_value, 6)
         if offer.context_weight:
             record["context_weight"] = round(offer.context_weight, 6)
+        if ack and rewards:
+            self.book.note_result(offer.zone,rewards)
         self.combat.observe(record)
         self.interface.observe(record)
         self.journal.append(record)
@@ -1472,13 +1317,14 @@ class ScoreRun:
 
     def snapshot(self):
         return dict(source="score_policy", updates=self.policy.updates, log_pending=self.journal.pending,
+                    map_play_seconds=self.book.play_seconds.get(self.book.unfinished,0.),
+                    map_mean_seconds=self.book.mean_duration(),
                     device_tier=self.book.desired_tier,death_review=self.death_summary,
                     atlas_quest=self.atlas_progress.quest,atlas_points=self.atlas_progress.points,
                     atlas_allocated=self.atlas_progress.allocated,
                     log_lock_events=self.journal.lock_events,
                     combat_samples=self.combat.samples,
                     landmark_offset=self.landmark.previous, closest=self.landmark.best,
-                    distance_samples=self.policy.distance.samples,
                     ocr_size=list(self.reader.original.shape[1::-1]) if self.reader.original is not None else [],
                     approved=self.approved, rejected=self.rejected, action=self.last_action, deaths=self.deaths,
                     last_rewards=self.last_rewards, totals=dict(self.totals), instance=self.zone,

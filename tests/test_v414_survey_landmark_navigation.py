@@ -16,7 +16,7 @@ from play_runtime.vision_survey import Survey
 
 
 class TestV414SurveyLandmarkNavigation(unittest.TestCase):
-    def test_survey_stall_puts_goal_on_cooldown_and_switches_to_alternative_candidate(self) -> None:
+    def test_elapsed_steps_do_not_replace_observations_or_blacklist_a_goal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             survey = Survey(Path(td))
             mask = np.zeros((338, 640), np.uint8)
@@ -40,22 +40,11 @@ class TestV414SurveyLandmarkNavigation(unittest.TestCase):
                     self.assertEqual(obs, (160, 100))
                     self.assertEqual(survey.goal, 0)
 
-                switched = survey.observe(
-                    "MapCaldera:29",
-                    mask,
-                    (160, 100),
-                    candidates=((160, 100), (-300, -180)),
-                )
-                self.assertEqual(switched, (-300, -180))
-                self.assertEqual(survey.pending[1], (-300, -180))
-
-                kept = survey.observe(
-                    "MapCaldera:29",
-                    mask,
-                    (-295, -175),
-                    candidates=((-295, -175), (160, 100)),
-                )
-                self.assertEqual(kept, (-295, -175))
+                held = survey.observe("MapCaldera:29", mask, (160, 100),
+                                      candidates=((160,100),(-300,-180)))
+                self.assertEqual(held, (160,100))
+                self.assertEqual(survey.pending[1], (160,100))
+                self.assertEqual(survey.goal, 0)
 
     def test_survey_stall_keeps_sole_candidate_when_no_alternative_exists(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -203,9 +192,9 @@ class TestV414SurveyLandmarkNavigation(unittest.TestCase):
                     )
                     self.assertEqual(d_hit.goal_id, 7)
 
-                    run.survey._cooldowns[7] = 45
+                    run.survey.pair = ()
                     run.survey.observe = fake_observe_miss
-                    d_cool = run.offer(
+                    d_unlinked = run.offer(
                         frame,
                         scene=Scene("field", (), life=1.0, offset=None, frontiers=()),
                         captured=17.0,
@@ -215,7 +204,7 @@ class TestV414SurveyLandmarkNavigation(unittest.TestCase):
                         deaths=0,
                         bound=("move_right",),
                     )
-                    self.assertIsNone(d_cool.goal_id)
+                    self.assertIsNone(d_unlinked.goal_id)
                     self.assertIsNone(run.survey.goal)
             finally:
                 run.close()

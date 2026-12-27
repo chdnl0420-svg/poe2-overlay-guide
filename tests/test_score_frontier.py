@@ -144,7 +144,7 @@ def test_sustained_frontier_is_an_observation_and_not_a_force_command():
 
 
 def test_lower_left_direction_can_be_aimed_without_entering_chat_and_hold_is_chosen():
-    f=Scene("field",motion=((312,465),))
+    f=Scene("field",bars=((312,441,42),))
     pool=options(f,("move_down","mouse_right"))
     assert len({p.duration for p in pool if p.keys==("move_down",)}) > 1
     shots=[p.point for p in pool if p.keys==("mouse_right",)]

@@ -156,8 +156,6 @@ def _surface(reach,origin,target,radius):
 
 class Survey:
     SWITCH_STREAK = 4
-    STALL_STEPS = 20
-    COOLDOWN_STEPS = 45
 
     def __init__(self, folder):
         self.path=Path(folder)/"survey_v1.npz"
@@ -171,13 +169,6 @@ class Survey:
         self.boss_world = None
         self.boss_death_stamp = 0.
         self._switch_cand=None
-        self._stall_goal=None
-        self._stall_best=None
-        self._stall_steps=0
-        self._cooldowns={}
-
-    def is_cooled_down(self, goal_id):
-        return goal_id in self._cooldowns
 
     def _open(self, zone, shape):
         self.zone=zone
@@ -189,10 +180,6 @@ class Survey:
         self.boss_world = None
         self.boss_death_stamp = 0.
         self._switch_cand=None
-        self._stall_goal=None
-        self._stall_best=None
-        self._stall_steps=0
-        self._cooldowns={}
         if not self.path.exists():
             return
         try:
@@ -331,8 +318,6 @@ class Survey:
             return visible
         if zone!=self.zone:
             self._open(zone,mask.shape)
-        if self._cooldowns:
-            self._cooldowns={k:v-1 for k,v in self._cooldowns.items() if v>1}
         origin=(320,164 if mask.shape[0]==338 else 139)
         retry = self.boss_offset(zone, mask)
         if retry is not None:
@@ -355,7 +340,6 @@ class Survey:
                     matched_pending=True
         restored_anchor=False
         if (visible is not None and candidates and self.pair and self.pending is self.pair[-1]
-                and self.pair_id not in self._cooldowns
                 and not matched_pending and math.dist(self.pending[1],visible)>=24):
             anchor_expected=self._locate(mask)
             if anchor_expected is None:
@@ -395,7 +379,7 @@ class Survey:
                 elif matched_pending or restored_anchor:
                     self._switch_cand=None
                 elif (self.pair and self.pending is self.pair[-1]
-                        and self.pair_id not in self._cooldowns and candidates):
+                        and candidates):
                     if self._switch_cand is not None and math.dist(self._switch_cand[0],visible)<=64.0:
                         streak=self._switch_cand[1]+1
                     else:
@@ -414,41 +398,11 @@ class Survey:
                     self.pending=current
             else:
                 self._switch_cand=None
-            if (self.pair and self.pending is self.pair[-1]
-                    and self.pair_id is not None and self.pair_id not in self._cooldowns):
-                dist_now=math.hypot(*visible)
-                if self._stall_goal!=self.pair_id:
-                    self._stall_goal=self.pair_id
-                    self._stall_best=dist_now
-                    self._stall_steps=1
-                elif self._stall_best is None or dist_now<self._stall_best-12.0:
-                    self._stall_best=dist_now
-                    self._stall_steps=0
-                else:
-                    self._stall_steps+=1
-                if self._stall_steps>=self.STALL_STEPS and candidates:
-                    alts=[pt for pt in candidates if math.dist(pt,self.pending[1])>=48.0]
-                    if alts:
-                        alt=max(alts,key=lambda pt:math.dist(pt,self.pending[1]))
-                        self._cooldowns[self.pair_id]=self.COOLDOWN_STEPS
-                        self._switch_cand=None
-                        self._stall_goal=None
-                        self._stall_best=None
-                        self._stall_steps=0
-                        self.pending=mask,alt
-                        self.cost=cost_surface(mask,origin,(origin[0]+alt[0]/4,origin[1]+alt[1]/4))
-                        return alt
+            if self.pair and self.pending is self.pair[-1] and self.pair_id is not None:
                 self.goal=self.pair_id
-            else:
-                self._stall_goal=None
-                self._stall_best=None
-                self._stall_steps=0
             self.cost=cost_surface(mask,origin,(origin[0]+visible[0]/4,origin[1]+visible[1]/4))
             return visible
         self._switch_cand=None
-        self._stall_goal=None
-        self._stall_best=None
-        self._stall_steps=0
         if not self.pair:
             return None
         location=self._locate(mask)

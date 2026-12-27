@@ -19,7 +19,7 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
         run.book.private_hub = "HideoutShrine:1"
         return run
 
-    def test_private_hub_hideout_drops_waypoint_and_supplied_drops_stash_with_depletion_revival(self) -> None:
+    def test_private_hub_keeps_waypoint_and_stash_across_depletion(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
             run = self._make_run(td)
@@ -40,11 +40,10 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     inventory_closed=True,
                 )
 
-                # 개인 은신처 + supplied=True: waypoint와 stash가 제거되고 device/ring만 남는다.
-                filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", 10.0)
+                filtered = run.verify_insertion(hideout_scene, "HideoutShrine:1", 10.)
                 names = [t.name for t in filtered.targets]
-                self.assertNotIn("waypoint", names)
-                self.assertNotIn("stash", names)
+                self.assertIn("waypoint", names)
+                self.assertIn("stash", names)
                 self.assertIn("device", names)
                 self.assertIn("ring", names)
 
@@ -61,7 +60,7 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 )
                 self.assertEqual(run.landmark_key, "HideoutShrine:1")
 
-                # 실제 인벤토리가 비어 있었다면 atlas에서 bag_unmarked 2회 감지 -> supplied=False -> hideout 복귀 시 stash 즉시 부활
+
                 atlas_empty = Scene("atlas", (Target("close", (600, 18)),), signals=("atlas", "bag_unmarked"))
                 run.offer(frame, scene=atlas_empty, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=())
                 self.assertTrue(run.book.supplied)
@@ -70,7 +69,7 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
 
                 revived = run.verify_insertion(hideout_scene, "HideoutShrine:1", 14.0)
                 revived_names = [t.name for t in revived.targets]
-                self.assertNotIn("waypoint", revived_names)
+                self.assertIn("waypoint", revived_names)
                 self.assertIn("stash", revived_names)
                 self.assertIn("device", revived_names)
 
@@ -82,7 +81,7 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
             finally:
                 run.close()
 
-    def test_private_hub_waypoint_screen_masks_to_close_only_while_other_hub_allows_travel(self) -> None:
+    def test_private_hub_waypoint_keeps_travel_and_inspection(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
             run = self._make_run(td)
@@ -102,10 +101,11 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 )
                 raw = options(wp_scene, ())
 
-                # 개인 은신처 안에서 waypoint 창이 열리면 click/close만 허용하고 나머지(wait/hideout/unread)는 0.0 마스킹
+                current = run.verify_insertion(wp_scene, "HideoutShrine:1", 10.0)
+                self.assertEqual(current.targets, wp_scene.targets)
                 d_priv = run.offer(
                     frame,
-                    scene=wp_scene,
+                    scene=current,
                     captured=10.0,
                     zone="HideoutShrine:1",
                     kind="hideout",
@@ -114,13 +114,8 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     bound=(),
                 )
                 self.assertIsNotNone(d_priv)
-                self.assertEqual(d_priv.action.label, "close")
-                p_priv = probs_log[-1]
-                for i, c in enumerate(raw):
-                    if c.kind == "click" and c.label == "close":
-                        self.assertGreater(float(p_priv[i]), 0.0)
-                    else:
-                        self.assertEqual(float(p_priv[i]), 0.0)
+                self.assertEqual(len(probs_log[-1]), len(options(current, ())))
+                self.assertTrue(np.all(probs_log[-1] > 0))
 
                 # 타인 은신처/마을에서 waypoint 창이 열리면 hideout 이동을 막지 않아야 한다.
                 d_other = run.offer(
@@ -138,9 +133,8 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 hideout_indices = [i for i, c in enumerate(raw) if c.label == "hideout"]
                 self.assertTrue(all(float(p_other[i]) > 0.0 for i in hideout_indices))
 
-                # 개인 은신처 안에서 waypoint 창의 close 가 일시적으로 안 잡히면 wait 만 허용해 오이동을 막는다.
                 wp_no_close = Scene("waypoint", (Target("hideout", (940, 210)), Target("unread", (940, 250))))
-                raw_no_close = options(wp_no_close, ())
+                wp_no_close = run.verify_insertion(wp_no_close, "HideoutShrine:1", 12.)
                 d_no_close = run.offer(
                     frame,
                     scene=wp_no_close,
@@ -152,17 +146,12 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     bound=(),
                 )
                 self.assertIsNotNone(d_no_close)
-                self.assertEqual(d_no_close.action.kind, "wait")
-                p_no_close = probs_log[-1]
-                for i, c in enumerate(raw_no_close):
-                    if c.kind == "wait":
-                        self.assertGreater(float(p_no_close[i]), 0.0)
-                    else:
-                        self.assertEqual(float(p_no_close[i]), 0.0)
+                self.assertEqual({c.kind for c in options(wp_no_close, ())}, {"wait","hover","click"})
+                self.assertTrue(np.all(probs_log[-1] > 0))
             finally:
                 run.close()
 
-    def test_empty_bag_hides_unusable_device_only_on_observed_resupply_route(self) -> None:
+    def test_empty_bag_keeps_device_visible_with_other_interactions(self) -> None:
         from dataclasses import replace
 
         with tempfile.TemporaryDirectory() as td:
@@ -181,10 +170,10 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 run.selection = (zone, 17., 0)
                 run.verify_insertion(atlas, zone, 18.)
                 run.verify_insertion(atlas, zone, 19.)
-                self.assertNotIn("device", names(scene))
+                self.assertIn("device", names(scene))
                 self.assertIn("device", names(replace(scene, inventory_closed=False)))
                 visible_stash = replace(scene, supply_offset=None, targets=(device, Target("stash", (370, 175))))
-                self.assertEqual({"stash"}, names(visible_stash))
+                self.assertEqual({"stash","device"}, names(visible_stash))
                 self.assertIn("device", names(replace(scene, signals=())))
                 self.assertIn("device", names(replace(scene, supply_offset=None)))
                 self.assertIn("device", names(replace(scene, targets=(device, Target("ring", (510, 250))))))
@@ -196,12 +185,12 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                 for flag in ("occupied", "bag_marked", "supplied"):
                     run.selection = (zone, 20., 1)
                     run.verify_insertion(atlas, zone, 21.)
-                    self.assertNotIn("device", names(scene))
+                    self.assertIn("device", names(scene))
                     self.assertIn("device", names(replace(scene, signals=("bag_unmarked", flag))))
             finally:
                 run.close()
 
-    def test_hideout_floor_masks_wait_when_valid_click_or_move_exists(self) -> None:
+    def test_hideout_keeps_wait_alongside_click_and_move(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
             run = self._make_run(td)
@@ -228,13 +217,8 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     deaths=0,
                     bound=("move_up", "move_right"),
                 )
-                self.assertNotEqual(d1.action.kind, "wait")
-                p1 = probs_log[-1]
-                for i, c in enumerate(raw_move):
-                    if c.kind == "wait":
-                        self.assertEqual(float(p1[i]), 0.0)
-                    else:
-                        self.assertGreater(float(p1[i]), 0.0)
+                self.assertEqual(d1.offered, len(raw_move))
+                self.assertTrue(np.all(probs_log[-1] > 0))
 
                 click_scene = Scene("hideout", (Target("device", (460, 220)),), inventory_closed=True)
                 raw_click = options(click_scene, ())
@@ -248,10 +232,10 @@ class TestV416HideoutDeviceNavigation(unittest.TestCase):
                     deaths=0,
                     bound=(),
                 )
-                self.assertEqual(d2.action.label, "device")
+                self.assertEqual(d2.offered, len(raw_click))
                 p2 = probs_log[-1]
                 wait_indices = [i for i, c in enumerate(raw_click) if c.kind == "wait"]
-                self.assertTrue(all(float(p2[i]) == 0.0 for i in wait_indices))
+                self.assertTrue(all(float(p2[i]) > 0.0 for i in wait_indices))
 
                 # 유효한 클릭·이동 선택지가 하나도 없으면 wait 폴백 허용
                 empty_scene = Scene("hideout", (), inventory_closed=True)

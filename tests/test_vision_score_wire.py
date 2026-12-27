@@ -144,6 +144,37 @@ def test_sample_error_releases_current_turn_and_is_recoverable_without_reissuing
     assert esc.value.code=="escape"
 
 
+def test_map_guard_is_an_observation_until_the_ai_selects_an_input():
+    import inspect
+    from play_runtime.vision_io_core import TabOverlayMapGuard
+    from play_runtime.vision_score_scene import options
+    guard=TabOverlayMapGuard()
+    frame=np.zeros((576,960,3),np.uint8)
+    bot=SimpleNamespace(count_tab_overlay_wall_pixels_bgr=lambda f:0)
+    def read(t, fresh=False, detail="", screen="field"):
+        return session._score_map_scene(Scene(screen,inventory_closed=True),frame,frame,guard,bot,t,detail,None,fresh=fresh)
+    for i in range(4):
+        assert "tab_map_closed" not in read(i).signals
+    ready=read(4.)
+    pool=options(ready,("move_up",))
+    assert {"panel","wait","play"} <= {c.kind for c in pool}
+    assert "tab_map_closed" in read(5.).signals
+    assert "tab_map_closed" in read(5.1,True).signals
+    assert guard._last_toggle_mono < 0
+    assert "tab_map_closed" not in read(5.2,True,detail="UI").signals
+    assert "tab_map_closed" not in read(5.3,screen="death").signals
+    assert "tab_map_closed" not in read(6.).signals
+    for i in range(7,12):
+        ready=read(float(i))
+    assert "tab_map_closed" in ready.signals
+    guard.record_toggle(0,11.)
+    assert "tab_map_closed" not in read(12.).signals
+    bot.count_tab_overlay_wall_pixels_bgr=lambda f:1200
+    assert "tab_map_closed" not in read(58.,True).signals
+    score=inspect.getsource(session._play).split("def _play_score_frame():",1)[1].split("if cleanup:",1)[0]
+    assert "_maybe_toggle_tab_overlay_map(" not in score
+
+
 def test_pure_score_route_is_exclusive_and_blocks_legacy_input():
     import inspect
     program = inspect.getsource(session._play)

@@ -92,6 +92,82 @@ def test_no_invented_item_identity_or_tier(monkeypatch):
     assert len(obs.unidentified_slots) == 2
 
 
+def test_average_overtime_returns_to_fresh_map_without_fake_completion(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book=Expedition(tmp_path)
+    book.zone=book.unfinished="MapTrial:3"
+    book.kind="combat"
+    book.private_hub="HideoutA:1"
+    book.seen.update(("MapTrial:1","MapTrial:2",book.zone))
+    book.play_seconds={"MapTrial:1":400.,"MapTrial:2":800.,book.zone:599.}
+    book.baseline_runs={"MapTrial:1","MapTrial:2"}
+    assert book.mean_duration()==600.
+    assert book.record_time(book.zone,1.)==0
+    assert book.record_time(book.zone,1.)<0
+    assert not book.record_time(book.zone,15.)
+    assert book.play_seconds[book.zone]==601.
+    book.save()
+    book=Expedition(tmp_path)
+    assert book.mean_duration()==600.
+    rewards=book.observe("HideoutA:1","hideout",False,0,{"voluntary_return"})
+    assert rewards["overtime_return"]>0 and "early_exit" not in rewards
+    assert not book.cleared and not book.returned and not book.cycles
+    for name in book.hub_events:
+        rewards=book.observe(book.private_hub,"hideout",False,0,{name,"slot_tier_one"})
+    assert rewards["activated"]>0
+    assert not book.observe(book.private_hub,"hideout",False,0,{"activated"})
+    assert book.observe("MapTrial:4","combat",True,0,{"portal_entry"})["entered"]>0
+    assert not book.cycles
+    book.cleared.add("MapTrial:2")
+    assert book.mean_duration()==800.
+
+
+def test_short_or_unverified_stays_cannot_make_a_farming_threshold(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book=Expedition(tmp_path)
+    book.unfinished=book.zone="Map:1"
+    book.kind="combat"
+    book.private_hub="HideoutA:1"
+    book.seen.update(("Map:1","Map:2","Map:3","Map:4"))
+    book.play_seconds={"Map:1":800.,"Map:2":3.,"Map:3":10.,"Map:4":7.}
+    assert book.mean_duration() is None
+    assert book.record_time(book.zone,1.)==0.
+    rewards=book.observe(book.private_hub,"hideout",False,0,{"voluntary_return"})
+    assert rewards["early_exit"]<0 and "overtime_return" not in rewards
+
+
+def test_first_finished_attempts_update_the_reference_before_restart(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    b=Expedition(tmp_path)
+    hub=b.zone=b.private_hub="HideoutA:1"
+    b.kind="hideout"
+    for n,seconds in enumerate((100,200)):
+        b.stages.update(b.hub_events)
+        b.slot_tier=1
+        zone=f"MapTest:{n}"
+        b.observe(zone,"combat",True,0,{"portal_entry"})
+        for _ in range(seconds):
+            b.record_time(zone,1.)
+        b.note_result(zone,{"explore":.09,"damage":.2})
+        b.observe(hub,"hideout",False,1,set())
+    b.observe("MapTest:new","combat",True,0,set())
+    assert b.mean_duration()==150.
+    assert Expedition(tmp_path).mean_duration()==150.
+
+
+def test_starting_in_the_middle_of_a_map_cannot_create_a_short_clear_time(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book=Expedition(tmp_path)
+    zone="MapPartial:1"
+    book.observe(zone,"combat",True,0,set())
+    book.record_time(zone,1.)
+    book.observe(zone,"combat",True,0,{"complete"})
+    book.record_time(zone,1.)
+    book.observe(zone,"combat",True,0,{"complete"})
+    assert zone in book.cleared and zone not in book.play_seconds
+    assert book.mean_duration() is None
+
+
 def test_no_cycle_for_a_return_without_portal_or_entry_without_approved_action(tmp_path):
     from play_runtime.vision_expedition import Expedition
     b=Expedition(tmp_path)

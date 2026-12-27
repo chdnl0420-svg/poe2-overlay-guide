@@ -28,7 +28,7 @@ class TestV412PeacefulExplore(unittest.TestCase):
         run.policy.probabilities = wrapped
         return captured
 
-    def test_peaceful_full_hp_empty_field_zeroes_non_move_and_full_flask_probabilities(self) -> None:
+    def test_peaceful_empty_field_has_no_blind_fire_and_keeps_noncombat_alternatives(self) -> None:
         bound = ("move_up", "move_right", "mouse_right", "dodge", "flask", "skill_6", "skill_8")
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
@@ -48,20 +48,12 @@ class TestV412PeacefulExplore(unittest.TestCase):
                     bound=bound,
                 )
                 self.assertIsNotNone(decision)
-                self.assertIsNone(run.policy.action_mask)
+                self.assertEqual(decision.offered, len(raw))
                 p = probs_log[-1]
                 self.assertAlmostEqual(float(p.sum()), 1.0, places=6)
-                for idx, choice in enumerate(raw):
-                    is_allowed = choice.kind == "click" or (
-                        choice.kind == "play" and choice.keys and all(k.startswith("move_") for k in choice.keys)
-                    )
-                    if is_allowed:
-                        self.assertGreater(float(p[idx]), 0.0)
-                    else:
-                        self.assertEqual(float(p[idx]), 0.0)
-                self.assertNotEqual(decision.action.kind, "wait")
-                self.assertNotIn("flask", decision.action.keys)
-                self.assertNotIn("dodge", decision.action.keys)
+                self.assertTrue(np.all(p > 0))
+                self.assertTrue({(), ("flask",), ("dodge",), ("move_up",)} <= {c.keys for c in raw})
+                self.assertFalse(any("mouse_right" in c.keys for c in raw))
                 self.assertNotIn("skill_6", decision.action.keys)
                 self.assertNotIn("skill_8", decision.action.keys)
                 self.assertNotIn("mouse_right", decision.action.keys)
@@ -93,13 +85,12 @@ class TestV412PeacefulExplore(unittest.TestCase):
                 self.assertTrue(flask_indices)
                 for i in flask_indices:
                     self.assertGreater(float(p[i]), 0.0)
-                for i, c in enumerate(raw):
-                    if c.kind == "wait" or "dodge" in c.keys or "skill_6" in c.keys or "mouse_right" in c.keys:
-                        self.assertEqual(float(p[i]), 0.0)
+                self.assertTrue(np.all(p > 0))
+                self.assertFalse(any("mouse_right" in c.keys or "skill_6" in c.keys for c in raw))
             finally:
                 run.close()
 
-    def test_motion_retains_attack_and_bars_or_recent_danger_restores_full_combat(self) -> None:
+    def test_motion_alone_is_not_aim_evidence_and_bars_enable_combat(self) -> None:
         bound = ("move_up", "mouse_right", "dodge", "flask", "skill_6")
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
@@ -124,11 +115,8 @@ class TestV412PeacefulExplore(unittest.TestCase):
                 )
                 self.assertIsNotNone(d_motion)
                 p_motion = probs_log[-1]
-                for i, c in enumerate(raw_motion):
-                    if c.kind == "play" and c.keys and all(k.startswith("move_") or k == "mouse_right" for k in c.keys):
-                        self.assertGreater(float(p_motion[i]), 0.0)
-                    else:
-                        self.assertEqual(float(p_motion[i]), 0.0)
+                self.assertTrue(np.all(p_motion > 0))
+                self.assertFalse(any("mouse_right" in c.keys for c in raw_motion))
 
                 run.exploration.motion = ()
                 bars_scene = Scene("field", (), life=1.0, mana=1.0, bars=((440, 210, 48),))
@@ -143,6 +131,7 @@ class TestV412PeacefulExplore(unittest.TestCase):
                     bound=bound,
                 )
                 self.assertIsNotNone(d_bars)
+                self.assertTrue(any("mouse_right" in c.keys for c in options(bars_scene, bound)))
                 self.assertTrue(np.all(probs_log[-1] > 0.0))
 
                 aftermath_scene = Scene("field", (), life=1.0, mana=1.0)
@@ -161,7 +150,7 @@ class TestV412PeacefulExplore(unittest.TestCase):
             finally:
                 run.close()
 
-    def test_unbound_movement_preserves_dodge_and_mouse_right_options(self) -> None:
+    def test_unbound_movement_preserves_dodge_options(self) -> None:
         frame = np.full((576, 960, 3), 25, np.uint8)
         with tempfile.TemporaryDirectory() as td:
             run = self._make_run(td)

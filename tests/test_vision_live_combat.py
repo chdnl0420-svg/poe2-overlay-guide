@@ -65,6 +65,57 @@ def test_focus_and_stronger_hit_require_verified_target_damage(tmp_path, focus, 
     run.close()
 
 
+def test_damage_to_a_different_enemy_never_rewards_the_selected_aim(tmp_path, monkeypatch):
+    from play_runtime import vision_score_run as score, vision_score_scene as scene
+    run=ScoreRun(tmp_path,SimpleNamespace(encode=lambda frame: np.zeros(96)),"cross_target")
+    label=np.zeros((11,126),bool)
+    label[3:,35:65]=True
+    other=(475,224,46)
+    aimed=(548,208,55)
+    signals=("rare_focus",)
+    def read(t,width,selected):
+        frame=np.zeros((576,960,3),np.uint8)
+        run.reader.bind(frame,frame,t)
+        monkeypatch.setattr(score,"health_bar",lambda f:((395,13,11),label,width))
+        view=Scene("field",life=1.,bars=(other,selected),focus=other,signals=signals,cursor=(475,248))
+        choices=scene.options(view,{"mouse_right":"Ice_Shot"})
+        pick=next(i for i,c in enumerate(choices) if c.point==(548,232))
+        monkeypatch.setattr(run.policy,"choose",lambda *args:pick)
+        return run.offer(frame,scene=view,captured=t,zone="MapRare:1",kind="combat",atlas=True,
+                         deaths=0,bound={"mouse_right":"Ice_Shot"})
+    submitted=[]
+    run.combat_judge.submit=lambda *a:submitted.append(a) or False
+    shot=read(1.,152,aimed)
+    assert "rare_focus" not in shot.signals
+    run.ack(shot,True,1.01)
+    read(1.19,110,aimed)
+    assert not run.observed_hit and not submitted and not run.rewards["damage"]
+    read(1.38,110,(548,208,25))
+    read(1.60,110,(548,208,25))
+    assert run.totals["damage"]==pytest.approx(.65*30/70.)
+    assert not run.totals["rare_hit"] and not submitted
+    run.close()
+
+
+def test_escape_shot_does_not_transfer_damage_to_a_previous_arrow(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,SimpleNamespace(encode=lambda f:np.zeros(96)),"retreat")
+    frame=np.zeros((576,960,3),np.uint8)
+    def take(t,width):
+        return run.offer(frame,scene=Scene("field",life=1.,bars=((493,208,width),)),captured=t,
+                         zone="Map:1",kind="combat",atlas=True,deaths=0,bound=("mouse_right",))
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    first=take(1.,61)
+    run.ack(first,True,1.02)
+    retreat=replace(take(1.65,61),action=Option("play",("skill_8",),(550,175)),skill_name="Escape_Shot")
+    run.proposal=retreat
+    run.ack(retreat,True,1.66)
+    take(1.9,27)
+    take(2.1,27)
+    take(2.5,27)
+    assert not run.totals["damage"] and not run.rewards["damage"]
+    run.close()
+
+
 def test_two_consecutive_attacks_keep_separate_replay_credit(tmp_path):
     import json
     run = ScoreRun(tmp_path, SimpleNamespace(encode=lambda frame: np.zeros(96)), "two")

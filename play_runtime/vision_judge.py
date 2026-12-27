@@ -58,6 +58,22 @@ chat, loading, ambiguity, obscured evidence, unrelated changes or uncertain timi
 Strength 1 small, 2 moderate, 3 large. Action: """
 
 
+def _action_evidence(category, before, after):
+    if category not in ("attack","skill") or before is None or after is None:
+        return category
+    if before[0] != after[0] or before[1].shape != after[1].shape:
+        return category
+    pixels = min(np.count_nonzero(before[1]), np.count_nonzero(after[1]))
+    if not pixels:
+        return category
+    delta = np.count_nonzero(before[1] != after[1]) / pixels
+    return (f"{category}\nImage measurements for the top enemy HUD only: red filled width "
+            f"before {before[2]} px, after {after[2]} px. Target label shapes differ by {delta:.1%}. "
+            "This is evidence, not a verdict. If label shapes differ by more than 5%, identity is unconfirmed. "
+            "Require a decrease of at least 4 px for a hit. Still assess causation from the images. "
+            "Never infer failure just from a stable bar.")
+
+
 def _request(key, category, images, usage=None):
     fields = dict(outcome=dict(type="string", enum=["success", "failure", "unknown"]),
                   evasion=dict(type="string", enum=["none", "walk", "roll", "escape_shot"]),
@@ -68,7 +84,7 @@ def _request(key, category, images, usage=None):
     for image in images:
         url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
         content.append(dict(type="input_image", image_url=url, detail="high"))
-    payload = dict(model="gpt-5.3-codex", store=False, max_output_tokens=1024,
+    payload = dict(model="gpt-6-luna", store=False, max_output_tokens=1024,
                    input=[dict(role="user", content=content)],
                    text=dict(format=dict(type="json_schema", name="outcome",
                                          strict=True, schema=schema)))
@@ -507,7 +523,7 @@ def _process(root, cancel, counts, budget):
             break
         budget["requests"] += 1
         try:
-            vote = _request(key, category, images)
+            vote = _request(key, _action_evidence(category, a, b), images)
             outcome, strength = vote[:2]
             expected = ("walk" if category.startswith("move ") else
                         {"dodge": "roll", "escape_shot": "escape_shot"}.get(category, "none"))
@@ -715,7 +731,7 @@ class LiveCombatJudge:
                     return None
                 usage = {}
                 try:
-                    outcome, strength, evasion = _request(key, category, views, usage)
+                    outcome, strength, evasion = _request(key, _action_evidence(category, *bars), views, usage)
                 except Exception:
                     state["failures"] = min(6, state.get("failures", 0) + 1)
                     state["retry"] = time.time() + 15 * 2**state["failures"]

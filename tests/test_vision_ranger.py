@@ -77,63 +77,60 @@ def test_m4_cannot_be_used_by_generic_click_or_ctrl(monkeypatch):
     assert sent == ["x1"]
 
 
-def test_ranger_preparation_follows_crowd_elite_and_confirmed_attacks():
-    from play_runtime.vision_ranger import RangerCombat
-    ranger = RangerCombat()
-    one = Scene("field",life=1.,mana=.9,bars=((510,165,62),))
-    pack = replace(one,bars=one.bars+((560,177,52),(546,140,38)))
-    controls={"mouse_right":"Ice_Shot","move_left":"","skill_4":"weapon_q",
-              "skill_5":"Barrage","skill_6":"Snipe","skill_2":"Ice-Tipped_Arrows"}
-    def check(scene,now):
-        current,valid=ranger.prepare(scene,controls,now)
-        return {choice.keys for choice in options(current,valid)}
-    assert ("skill_4",) not in check(one,1.)
-    assert ("skill_4",) in check(pack,2.)
-    assert ("skill_4",) in check(replace(one,signals=("rare_focus",)),3.)
-    assert ("skill_2",) in check(one,4.)
-    ranger.accepted("Ice-Tipped_Arrows",4.)
-    assert ("skill_2",) not in check(pack,5.)
-    for t in (6.,7.,8.,9.):
-        ranger.accepted("Ice_Shot",t)
-    assert ("skill_2",) not in check(one,15.)
-    assert ("skill_2",) in check(one,16.)
-    ranger.accepted("weapon_q",17.)
-    assert ("skill_4",) not in check(pack,17.5)
-    assert ("mouse_right",) in check(pack,17.6)
-    assert ("skill_6",) in check(pack,17.6)
-    assert not any("skill_" in k for c in check(Scene("field",life=1.),18.) for k in c)
-
-
-def test_ice_shot_and_snipe_keep_movement_and_use_observed_target():
-    from play_runtime.vision_ranger import RangerCombat
-    scene = Scene("field",life=1.,mana=.8,bars=((480,175,60),(545,210,58)),
-                  focus=(545,210,58),signals=("frozen_focus","rare_focus"))
-    controls={"mouse_right":"Ice_Shot","move_up":"","move_left":"","skill_6":"Snipe"}
-    current,valid=RangerCombat().prepare(scene,controls,2.)
-    choices=options(current,valid)
-    for key in ("mouse_right","skill_6"):
-        attacks=[c for c in choices if key in c.keys]
-        assert attacks and all(aim_relation(c,(scene.focus,)) for c in attacks)
-        assert any("move_left" in c.keys for c in attacks)
-        assert len({c.duration for c in attacks})>1
-    assert any(c.keys==("move_up",) for c in choices)
-    assert any(c.kind=="wait" for c in choices)
-
-
-def test_mark_is_only_aimed_at_one_rare_before_freeze_and_never_at_the_floor():
+def test_enemy_group_and_strength_do_not_suppress_equipped_q():
     from play_runtime.vision_ranger import RangerCombat
     ranger=RangerCombat()
-    controls={"mouse_left":"Freezing_Mark","mouse_right":"Ice_Shot"}
+    bar=(510,165,62)
+    one=Scene("field",life=1.,bars=(bar,))
+    controls={"skill_4":"weapon_q","skill_2":"Ice-Tipped_Arrows","skill_5":"Barrage"}
+    for scene in (one,replace(one,signals=("frozen_focus",)),replace(one,signals=("rare_focus",)),
+                  replace(one,bars=(bar,(560,177,52),(546,140,38)))):
+        current,valid=ranger.prepare(scene,controls,2.)
+        assert valid==controls
+        assert any("skill_4" in c.keys for c in options(current,valid))
+        assert ("crowd" in current.signals)==(len(scene.bars)==3)
+
+
+@pytest.mark.parametrize("life,frozen",[(1.,False),(.26,False),(1.,True),(.26,True)])
+def test_prior_inputs_and_health_do_not_remove_observed_combat_alternatives(life,frozen):
+    from play_runtime.vision_ranger import RangerCombat
+    ranger=RangerCombat()
+    first,other=(480,175,60),(545,210,58)
+    signals=("rare_focus","frozen_focus") if frozen else ("rare_focus",)
+    scene=Scene("field",life=life,bars=(first,other),focus=other,signals=signals)
+    controls={"mouse_left":"Freezing_Mark","skill_2":"Ice-Tipped_Arrows","skill_4":"weapon_q",
+              "mouse_right":"Ice_Shot","skill_5":"Barrage","skill_6":"Snipe","move_left":"","dodge":""}
+    def choices(at):
+        current,valid=ranger.prepare(scene,controls,at)
+        return set(options(current,valid)),current.signals
+    before,_=choices(1.)
+    for i,skill in enumerate(("Freezing_Mark","Ice-Tipped_Arrows","weapon_q","Barrage")):
+        ranger.accepted(skill,1.05+i*.12)
+        after,signals=choices(1.1+i*.12)
+        assert after==before
+    assert "ice_primed" in signals and "mark_primed" in signals and "barrage_primed" in signals
+    assert Option("wait") in before and Option("play",("move_left",)) in before
+    for key in ("mouse_left","skill_4","mouse_right","skill_6"):
+        stationary=[c for c in before if c.keys==(key,)]
+        assert stationary
+        assert {c.point for c in stationary}=={(480,199),(545,234)}
+    for key in ("mouse_right","skill_6"):
+        assert {c.point for c in before if c.keys==("move_left",key)}=={(480,199),(545,234)}
+    assert {("skill_2",),("skill_5",)}.issubset({c.keys for c in before})
+
+
+def test_mark_is_available_on_real_targets_and_never_aims_at_the_floor_or_ui():
+    from play_runtime.vision_ranger import RangerCombat
+    ranger=RangerCombat()
+    controls={"mouse_left":"Freezing_Mark","mouse_right":"Ice_Shot","skill_4":"weapon_q","skill_6":"Snipe"}
+    def available(scene):
+        current,valid=ranger.prepare(scene,controls,1.)
+        return [c for c in options(current,valid) if c.keys]
     bar=(520,180,60)
-    rare=Scene("field",life=1.,mana=.8,bars=(bar,),focus=bar,signals=("rare_focus",))
-    def marks(scene,t):
-        observed,valid=ranger.prepare(scene,controls,t)
-        return [c for c in options(observed,valid) if c.keys==("mouse_left",)]
-    assert not marks(replace(rare,focus=None),1.)
-    assert not marks(replace(rare,signals=("rare_focus","frozen_focus")),2.)
-    assert [c.point for c in marks(rare,3.)]==[(520,204)]
-    ranger.accepted("Freezing_Mark",3.)
-    assert not marks(rare,4.)
+    assert any(c.keys==("mouse_left",) and c.point==(520,204) for c in available(Scene("field",bars=(bar,))))
+    assert not available(Scene("field",signals=("boss_visible",),motion=((550,150),),enemy=.7))
+    assert not any(c.keys==("mouse_left",) for c in available(Scene("field",bars=((760,60,50),))))
+    assert not any("mouse_right" in c.keys for c in options(Scene("field",motion=((550,150),)),("mouse_right",)))
 
 
 def test_snipe_projection_keeps_the_target_ray_and_is_safe_for_keyboard_skills():
@@ -142,6 +139,12 @@ def test_snipe_projection_keeps_the_target_ray_and_is_safe_for_keyboard_skills()
     snipe=next(c for c in options_list if c.keys==("skill_6",))
     assert snipe.point[0]<595 and aim_relation(snipe,scene.bars)=="projected"
     assert all(c.point!=(480,175) for c in options_list)
+
+
+def test_coincident_projected_aims_do_not_duplicate_one_skill_choice():
+    scene=Scene("field",bars=((620,221,44),(640,221,38)),signals=("rare_focus",))
+    choices=options(scene,{"skill_6":"Snipe","skill_4":"weapon_q","move_left":""})
+    assert len(choices)==len(set(choices))
 
 
 def test_actual_score_flow_learns_and_does_not_credit_preparation_as_damage(tmp_path,monkeypatch):
@@ -186,66 +189,12 @@ def test_aim_must_land_and_the_visible_bar_must_still_be_present(monkeypatch):
             session._verify_aimed_attack(shot,rect,None)
 
 
-def test_boss_combo_preference_follows_evidence_and_can_be_interrupted():
-    from play_runtime.vision_ranger import RangerCombat,combat_preferences
-    ranger=RangerCombat()
-    controls={"mouse_left":"Freezing_Mark","skill_2":"Ice-Tipped_Arrows","skill_4":"weapon_q",
-              "mouse_right":"Ice_Shot","skill_5":"Barrage","skill_6":"Snipe","move_up":"","dodge":""}
-    bar=(515,183,56)
-    boss=Scene("field",life=1.,mana=1.,bars=(bar,),focus=bar,signals=("boss_visible",))
-    frozen=replace(boss,signals=("boss_visible","frozen_focus"))
-    def preferred(scene,t):
-        scene,available=ranger.prepare(scene,controls,t)
-        choices=options(scene,available)
-        assert any(c.keys==("dodge",) for c in choices)
-        assert any(c.keys==("move_up",) for c in choices)
-        weights=combat_preferences(scene,choices,available)
-        return {c.keys[-1] for c,w in zip(choices,weights) if w>1 and w==weights.max() and c.keys}
-    assert preferred(boss,1.)=={"mouse_left"}
-    ranger.accepted("Freezing_Mark",1.1)
-    assert preferred(boss,2.)=={"skill_2"}
-    ranger.accepted("Ice-Tipped_Arrows",2.1)
-    assert preferred(boss,3.)=={"skill_4"}
-    ranger.accepted("weapon_q",3.1,(515,207))
-    assert preferred(boss,4.)=={"mouse_right"}
-    ranger.accepted("Ice_Shot",4.1)
-    assert preferred(frozen,5.)=={"skill_5"}
-    ranger.accepted("Barrage",5.1)
-    assert preferred(frozen,6.)=={"skill_6"}
-    assert not preferred(replace(frozen,life=.26),6.1)
-
-
 def test_channel_can_shorten_renewal_lease_but_never_extend_it():
     hold=dict(attack="channel:R",direction="left",owner="a"*32,seq=1,leaseMs=95)
     assert session._valid_vision_hold_params(hold)
     for lease in (0,351,False,0.5):
         assert not session._valid_vision_hold_params(dict(hold,leaseMs=lease))
     assert not session._valid_vision_hold_params(dict(hold,attack="right"))
-
-
-def test_freeze_prior_ranks_the_skill_across_moving_and_still_variants(tmp_path):
-    from play_runtime.vision_ranger import RangerCombat,combat_preferences
-    from play_runtime.vision_score_policy import ScorePolicy
-    from play_runtime.vision_score_scene import features,STATE_DIM,ACTION_DIM,action_groups
-    policy=ScorePolicy(tmp_path,STATE_DIM,ACTION_DIM,seed=1,group_by=action_groups)
-    ranger=RangerCombat()
-    frame=np.zeros((576,960,3),np.uint8)
-    controls={"skill_5":"Barrage","skill_6":"Snipe","mouse_right":"Ice_Shot","move_left":"","dodge":""}
-    bar=(533,192,48)
-    enemy=Scene("field",life=1.,mana=1.,bars=(bar,),focus=bar,signals=("frozen_focus",))
-    def distribution(at):
-        scene,bound=ranger.prepare(enemy,controls,at)
-        actions=options(scene,bound)
-        policy.skill_prior=combat_preferences(scene,actions,bound)
-        state,vectors=features(frame,scene,actions,[0.]*96,None)
-        p=policy.probabilities(state,vectors)
-        assert p.sum()==pytest.approx(1.) and np.all(p>0)
-        return {key:sum(v for v,c in zip(p,actions) if key in c.keys) for key in controls}
-    first=distribution(1.)
-    assert first["skill_5"]>first["skill_6"]
-    ranger.accepted("Barrage",1.1)
-    second=distribution(1.7)
-    assert second["skill_6"]>second["mouse_right"] and second["skill_5"]==0
 
 
 def test_channel_lease_includes_time_spent_rechecking_the_shot(monkeypatch):
@@ -271,6 +220,15 @@ def test_motion_or_an_old_vortex_alone_is_not_an_enemy(monkeypatch):
     shot=SimpleNamespace(action=Option("play",("mouse_right",),(521,177)),bars=(),skill_name="Ice_Shot")
     with pytest.raises(session._Stop):
         session._verify_aimed_attack(shot,(0,0,960,576),None)
+
+
+def test_escape_shot_has_safe_evasion_choices_without_a_confirmed_enemy():
+    scene=Scene("field",life=.49)
+    controls={"skill_8":"Escape_Shot","mouse_right":"Ice_Shot","dodge":""}
+    choices=options(scene,controls)
+    assert {c.point for c in choices if "skill_8" in c.keys} == {c.point for c in choices if "dodge" in c.keys}
+    assert any(c.keys==("skill_8",) for c in choices)
+    assert not any("mouse_right" in c.keys for c in choices)
 
 
 def test_boss_header_alone_does_not_turn_old_cursor_into_a_target(monkeypatch):

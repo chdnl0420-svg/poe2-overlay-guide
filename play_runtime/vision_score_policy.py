@@ -1,6 +1,5 @@
 from collections import Counter, deque
 import json
-import math
 import os
 from pathlib import Path
 import tempfile
@@ -15,111 +14,21 @@ def _matrix(value, width):
     return x
 
 
-class DistanceValue:
-    def __init__(self, movement, duration=None, roll=None):
-        self.movement = movement
-        self.duration = duration
-        self.roll=roll
-        self.roll_motion=np.zeros((3,2))
-        self.gram = np.eye(12) * 3.5
-        self.cross = np.zeros(12)
-        self.samples = 0
-        self.weights = np.zeros((3,4))
-        self.surface = None
-        self.motion = np.zeros((4,2))
-        self.fit_at = -16
-
-    def _inputs(self, state, actions):
-        offset = np.array(state[-3:],dtype=np.float32)
-        keys = actions[..., self.movement]
-        if self.duration is not None:
-            offset[1:] /= max(.2,np.linalg.norm(offset[1:]))
-            lengths = np.maximum(1.,np.linalg.norm(keys,axis=-1))
-            keys = keys * np.expand_dims(actions[...,self.duration] / (.29 * lengths),axis=-1)
-        return offset, keys
-
-    def _roll_inputs(self,actions):
-        xy=actions[:,self.duration-2:self.duration]*np.array([480.,312.])/100.
-        return np.column_stack((np.ones(len(xy)),xy))
-
-    def fit_motion(self,replay,at):
-        if self.duration is None or not replay or at-self.fit_at<16:
-            return
-        before,chosen,_,after,_=zip(*replay)
-        before,chosen,after=np.stack(before),np.stack(chosen),np.stack(after)
-        delta=(before[:,-2:]-after[:,-2:])*160.
-        valid=(before[:,-3]==1.) & (after[:,-3]==1.) & (np.linalg.norm(delta,axis=1)<=90.)
-        if self.roll is not None:
-            rolling=valid & (chosen[:,self.roll]==1.)
-            inputs=self._roll_inputs(chosen[rolling])
-            self.roll_motion=np.linalg.solve(inputs.T@inputs+np.eye(3)*3.,inputs.T@delta[rolling])
-        valid &= chosen[:,self.movement].any(axis=1) & (chosen[:,self.duration]>0)
-        _,inputs=self._inputs(before[0],chosen[valid])
-        self.motion=np.linalg.solve(inputs.T@inputs+np.eye(4)*2.,inputs.T@delta[valid])
-        self.fit_at=at
-
-    def observe(self, state, action, following):
-        if state[-3] != 1. or following[-3] != 1.:
-            return
-        offset, keys = self._inputs(state,action)
-        if not np.any(keys) or np.linalg.norm(state[-2:] - following[-2:]) > 90/160.:
-            return
-        change = np.linalg.norm(state[-2:]) - np.linalg.norm(following[-2:])
-        features = np.outer(offset, keys).ravel()
-        self.gram += np.outer(features,features)
-        self.cross += features * change
-        self.samples += 1
-        self.weights = np.linalg.solve(self.gram,self.cross).reshape(3,4)
-
-    def values(self, state, actions, recent=(), visual_width=0):
-        if state[-3] != 1.:
-            return np.zeros(len(actions))
-        offset,keys = self._inputs(state,actions)
-        predicted = keys @ (offset @ self.weights)
-        if self.surface is not None:
-            unique,inverse=np.unique(keys,axis=0,return_inverse=True)
-            scores=np.array([self.surface.gain(move)/160. for move in unique@self.motion])
-            predicted=scores[inverse.reshape(-1)]
-            if self.roll is not None:
-                rolling=actions[:,self.roll]==1.
-                offsets=self._roll_inputs(actions[rolling])@self.roll_motion
-                predicted[rolling]=[self.surface.gain(delta)/160. for delta in offsets]
-        if recent and self.duration is not None and visual_width:
-            before, chosen, _, after, _ = zip(*recent)
-            before,chosen,after = np.stack(before),np.stack(chosen),np.stack(after)
-            moved=np.linalg.norm(before[:,-2:]-after[:,-2:],axis=1)
-            valid=(before[:,-3]==1.) & (after[:,-3]==1.) & (moved<=90/160.)
-            valid &= chosen[:,self.movement].any(axis=1) & (chosen[:,self.duration]>0)
-            if valid.any():
-                src,dst,act=before[valid],after[valid],chosen[valid]
-                similarity=np.clip(2*(src[:,:visual_width] @ state[:visual_width]) - 1.,0.,1.)
-                distance=np.linalg.norm(src[:,-2:]-state[-2:],axis=1)*160.
-                weight=np.exp(-.5*(distance/18.)**2)*similarity**2
-                same=np.all(actions[:,None,self.movement]==act[None,:,self.movement],axis=2)
-                ratio=actions[:,self.duration,None]/act[None,:,self.duration]
-                weights=same*weight[None,:]/np.maximum(1.,ratio)
-                gain=np.linalg.norm(src[:,-2:],axis=1)-np.linalg.norm(dst[:,-2:],axis=1)
-                if self.surface is not None:
-                    gain=np.array([self.surface.gain((s[-2:]-n[-2:])*160.)/160.
-                                   for s,n in zip(src,dst)])
-                predicted=(.5*predicted+(weights*ratio)@gain)/(.5+weights.sum(axis=1))
-        return np.clip(predicted*160./50., -1., 1.)
-
-
 class InterfaceValue:
-    screens = ("stash","atlas","waypoint","vendor")
+    screens = ("stash","atlas","waypoint","vendor","vendor_dialog","hideout","atlas_tree","town")
 
     def __init__(self,path):
         self.pending = {}
         self.values = {}
         if path is None:
             return
+        tokens = tuple(f'"{screen}"'.encode() for screen in self.screens)
         for file in (path.with_suffix(".previous.jsonl"),path):
             if not file.is_file():
                 continue
             with file.open("rb") as rows:
                 for line in rows:
-                    if not (b'"stash"' in line or b'"atlas"' in line or b'"waypoint"' in line or b'"vendor"' in line):
+                    if not any(token in line for token in tokens):
                         continue
                     try:
                         self.observe(json.loads(line))
@@ -223,54 +132,23 @@ class CombatValue:
         return np.array([(self.sums[g] - self.counts[g] * mean) / (self.counts[g] + 8.)
                          for g in groups], np.float32)
 
-    def bow_aim_probabilities(self, base, names, aligned):
-        unaligned, aimed = ("mouse_right", False), ("mouse_right", True)
-        n, m = self.counts[unaligned], self.counts[aimed]
-        if not n or not m:
-            return base
-        difference = self.sums[aimed] / m - self.sums[unaligned] / n
-        confidence = math.erf(difference / math.sqrt(2. * (1. / n + 1. / m)))
-        preference = .5 * (1. + confidence)
-        paired = min(n, m)
-        weight = .96 * abs(confidence) * paired / (paired + 8.)
-        p = np.array(base, dtype=np.float64, copy=True)
-        names = np.asarray(names)
-        aligned = np.asarray(aligned, dtype=bool)
-        for name in np.unique(names):
-            if self.group(name) != "mouse_right":
-                continue
-            same = names == name
-            on, off = same & aligned, same & ~aligned
-            a, b = p[on].sum(), p[off].sum()
-            if a > 0 and b > 0:
-                shift = weight * ((a + b) * preference - a)
-                p[on] *= (a + shift) / a
-                p[off] *= (b - shift) / b
-        return p / p.sum()
-
 
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
-                 movement=None, duration=None, previous_action_dim=None, targets=None, roll=None, aim_index=None):
+                 previous_action_dim=None, targets=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.group_by = group_by
-        self.aim_index=aim_index
-        self.chosen_probability = 0.
-        self.distance_enabled = True
-        self.action_mask = None
-        self.skill_prior = None
         self.targets = targets
-        self.distance = DistanceValue(movement,duration,roll) if movement is not None else None
+        self.chosen_probability = 0.
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
         self.weights = np.zeros((65, action_dim), np.float32)
         self.slow_encoder = self.encoder.copy()
         self.slow_weights = self.weights.copy()
         self.updates = 0
         self.replay = deque(maxlen=2048)
-        self.area_start = self.visual_width = 0
         if self.path.exists():
             self._restore(previous_dim,previous_action_dim)
         self.trace_start=self.updates
@@ -279,26 +157,13 @@ class ScorePolicy:
     def _hidden(x, encoder):
         return np.column_stack((np.tanh(x @ encoder) * .25, np.ones(len(x), np.float32)))
 
-    def begin_area(self, visual_width):
-        self.area_start = self.updates
+    def begin_area(self):
         self.trace_start=self.updates
-        self.visual_width = visual_width
-
-    def set_surface(self,cost):
-        if self.distance is not None:
-            self.distance.surface=cost
-            if cost is not None:
-                self.distance.fit_motion(self.replay,self.updates)
 
     def values(self, state, actions):
         x = _matrix([state], self.state_dim)
         a = _matrix(actions, self.action_dim)
-        q = a @ (self._hidden(x, self.encoder) @ self.weights)[0]
-        if self.distance is not None and self.distance_enabled:
-            count=min(160,len(self.replay),self.updates-self.area_start) if self.visual_width else 0
-            recent=[self.replay[-i-1] for i in range(count)]
-            q += self.distance.values(x[0], a, recent, self.visual_width)
-        return q
+        return a @ (self._hidden(x, self.encoder) @ self.weights)[0]
 
     def probabilities(self, state, actions, advantage=None, context_weight=0.):
         values = self.values(state, actions)
@@ -317,32 +182,10 @@ class ScorePolicy:
             adjusted = learned * np.exp(advantage / .24)
             learned = .5 * (learned + adjusted / adjusted.sum())
         probabilities=.96 * learned + .04 * prior / prior.sum()
-        if self.group_by and self.aim_index is not None and advantage is not None and not context_weight:
-            groups=ids.reshape(-1)
-            aligned=np.asarray(actions)[:,self.aim_index]>0
-            classes=groups*2+aligned.astype(int)
-            relative=probabilities/np.bincount(classes)[classes]
-            mass=np.bincount(groups,weights=probabilities)
-            probabilities=relative*(mass/np.bincount(groups,weights=relative))[groups]
-            probabilities/=probabilities.sum(dtype=np.float64)
-        if self.skill_prior is not None:
-            probabilities = probabilities * self.skill_prior
-            probabilities /= probabilities.sum(dtype=np.float64)
-        if self.action_mask is not None:
-            mask = np.asarray(self.action_mask, dtype=bool)
-            if mask.shape == (len(probabilities),) and mask.any():
-                probabilities = np.where(mask, probabilities, 0.).astype(np.float64)
-                total = float(probabilities.sum(dtype=np.float64))
-                if np.isfinite(total) and total > 0.:
-                    probabilities = probabilities / total
-                else:
-                    probabilities = mask.astype(np.float64) / float(mask.sum())
-        return probabilities
+        return probabilities / probabilities.sum(dtype=np.float64)
 
-    def choose(self, state, actions, advantage=None, context_weight=0., refine_bow_aim=None):
+    def choose(self, state, actions, advantage=None, context_weight=0.):
         p = self.probabilities(state, actions, advantage, context_weight)
-        if refine_bow_aim is not None:
-            p = refine_bow_aim(p)
         index=int(self.rng.choice(len(p),p=p))
         self.chosen_probability=float(p[index])
         return index
@@ -360,8 +203,6 @@ class ScorePolicy:
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
         self.replay.append(transition)
-        if self.distance is not None:
-            self.distance.observe(x,a,nx)
         self._train([transition])
         if len(self.replay) >= 12:
             indices = self.rng.integers(len(self.replay), size=12)
@@ -402,8 +243,10 @@ class ScorePolicy:
         error = expected - ((h @ self.weights) * a).sum(axis=1)
         credit = a
         if self.targets is not None:
+            identified = a[:,self.targets].any(axis=1)
             credit = a.copy()
-            credit[:, self.targets] *= 16.
+            credit[identified] = 0.
+            credit[identified,self.targets] = a[identified,self.targets]
         norm = np.maximum(1., (a * credit).sum(axis=1) * (h * h).sum(axis=1))
         lower = np.minimum(-1.,scores / 4.)
         delta = (.19 / len(rows)) * credit * (np.clip(error, lower, 1.) / norm)[:, None]
@@ -447,10 +290,7 @@ class ScorePolicy:
         with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
             tmp = Path(f.name)
             try:
-                progress = {} if self.distance is None else dict(
-                    gram=self.distance.gram, cross=self.distance.cross, samples=self.distance.samples,
-                    timed=self.distance.duration is not None)
-                np.savez_compressed(f, *self._parameters(), updates=self.updates, **progress,
+                np.savez_compressed(f, *self._parameters(), updates=self.updates,
                                     states=x, actions=a, rewards=rewards, following=nx,
                                     sizes=[len(o) for o in options], choices=np.concatenate(options))
                 f.close()
@@ -462,7 +302,7 @@ class ScorePolicy:
     def _restore(self, previous_dim, previous_action_dim):
         with np.load(self.path, allow_pickle=False) as data:
             width = data["arr_0"].shape[0]
-            add_context = (previous_dim is not None and self.distance is not None and
+            add_context = (previous_dim is not None and
                            width in (previous_dim + 3,previous_dim + 8) and width < self.state_dim)
             if (not add_context and width not in (self.state_dim,previous_dim)) or width > self.state_dim:
                 raise ValueError("incompatible policy")
@@ -504,16 +344,3 @@ class ScorePolicy:
                 _matrix(data["rewards"][:, None], 1)[:, 0], states("following"),
                 np.split(actions(choices), np.cumsum(sizes[:-1])), strict=True,
             ))
-            if self.distance is not None:
-                if "gram" in data and bool(data.get("timed",False)) == (self.distance.duration is not None):
-                    gram, cross = data["gram"], data["cross"]
-                    if (gram.shape != (12,12) or cross.shape != (12,)
-                            or not np.isfinite(gram).all() or not np.isfinite(cross).all()):
-                        raise ValueError("invalid progress model")
-                    self.distance.gram = gram
-                    self.distance.cross = cross
-                    self.distance.samples = int(data["samples"])
-                    self.distance.weights = np.linalg.solve(gram,cross).reshape(3,4)
-                else:
-                    for x,a,_,nx,_ in self.replay:
-                        self.distance.observe(x,a,nx)

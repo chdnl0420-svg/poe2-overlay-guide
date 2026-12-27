@@ -689,43 +689,43 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         empty_evidence = not {"slot_empty","bag_tier_mismatch","bag_unmarked"}.isdisjoint(scene.signals)
         empty = False if "occupied" in scene.signals else True if selected and empty_evidence else None
         supply.observe(screen,zone,captured,slot_empty=empty)
-        if (supply.device_at == captured and captured-supply.stash_at <= 180. and
-                any(t.name == "close" for t in scene.targets)):
-            return replace(scene,targets=tuple(t for t in scene.targets if t.name=="close"))
         return scene
     if screen == "stash" and "personal" in scene.signals:
+        alternatives = tuple(t for t in scene.targets if t.name in ("close","tab","unread")) if not chat else ()
+        def with_options(extra=()):
+            return tuple(dict.fromkeys((*extra,*alternatives)))
         slot = stash_tier_slot(reader.original,supply.tier,reader,cursor)
         count = slot[1] if slot else stash_t1_count(reader.original) if supply.tier == 1 else None
         if count is not None and count > 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=count,map_tab_active=True)
             if bag:
-                return replace(scene,targets=tuple(t for t in scene.targets if t.name=="close"))
+                return replace(scene,targets=alternatives if not chat else tuple(t for t in scene.targets if t.name=="close"))
             point = slot[0]
             acknowledged = supply.stash_tab_ack
             if slot[2] or (acknowledged and acknowledged[:2] == (zone,supply.tier) and 0 <= captured-acknowledged[2] <= 20.):
                 if bag is None and bag_points:
-                    return replace(scene,targets=tuple(Target("unread",p) for p in bag_points),
+                    return replace(scene,targets=with_options(Target("unread",p) for p in bag_points),
                                    signals=scene.signals+("supply_stock_available",))
                 cells = _stash_contents(reader)
                 for cell in cells:
                     if cursor and max(abs(a-b) for a,b in zip(cursor,cell)) <= 5 and reader.item_tier(frame,cell)==supply.tier:
-                        return replace(scene,targets=(Target("stone",cell),) if bag == 0 else (),
+                        return replace(scene,targets=with_options((Target("stone",cell),) if bag == 0 else ()),
                                        signals=scene.signals+(f"supply_selected_tier_{supply.tier}","stock"))
                 if cells:
-                    return replace(scene,targets=tuple(Target("unread",p) for p in cells),signals=scene.signals+("supply_stock_available",))
+                    return replace(scene,targets=with_options(Target("unread",p) for p in cells),signals=scene.signals+("supply_stock_available",))
             supply.stash_tab_offer = (zone,supply.tier,point,captured)
-            return replace(scene,targets=(Target("tab",point),),signals=scene.signals+("supply_stock_available","supply_select_tier"))
+            return replace(scene,targets=with_options((Target("tab",point),)),signals=scene.signals+("supply_stock_available","supply_select_tier"))
         if count == 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=0,map_tab_active=True)
             if bag is None and bag_points:
-                return replace(scene,targets=tuple(Target("unread",p) for p in bag_points))
+                return replace(scene,targets=with_options(Target("unread",p) for p in bag_points))
             if supply.stash_at == captured:
-                return replace(scene,targets=tuple(t for t in scene.targets if t.name=="close"),
+                return replace(scene,targets=alternatives if not chat else tuple(t for t in scene.targets if t.name=="close"),
                                signals=scene.signals+(("supply_empty_t1",) if supply.tier==1 else ())+("supply_empty_tier",))
             if bag is None or bag==0:
-                return replace(scene,targets=())
+                return replace(scene,targets=alternatives)
         else:
             supply.observe(screen,zone,captured)
         return scene
@@ -803,11 +803,11 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         supply.observe(screen,zone,captured)
         supply.shop_at = -math.inf
         if captured-supply.device_at > 180. and not supply.pending:
-            return replace(scene,targets=tuple(t for t in scene.targets if t.name=="device"),
-                           signals=scene.signals+("supply_check_device",))
+            return replace(scene,signals=scene.signals+("supply_check_device",))
         if not supply.pending:
             point = doryani_target(frame,reader,supply,captured)
-            return replace(scene,targets=(Target("supply_vendor",point),) if point else (),
+            available = scene.targets + ((Target("supply_vendor",point),) if point else ())
+            return replace(scene,targets=available,
                            offset=landmark_offset(reader.original,"doryani"),signals=scene.signals+("supply_seek_vendor",))
         return scene
     supply.observe(screen,zone,captured)

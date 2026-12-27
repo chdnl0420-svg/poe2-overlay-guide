@@ -6,7 +6,7 @@ from play_runtime.vision_score_scene import Scene, Target, options, features
 
 def test_legal_options_include_idle_move_attack_and_visual_points_without_forcing_choice():
     frame = np.ones((576, 960, 3), np.uint8)
-    scene = Scene("field", targets=(Target("ring", (448, 116)),))
+    scene = Scene("field", targets=(Target("ring", (448, 116)),),bars=((480,151,45),))
     choices = options(scene, ("mouse_right", "move_up", "move_left", "dodge"))
     assert any(item.keys == ("move_up", "mouse_right") for item in choices)
     assert any(item.keys == ("mouse_right",) for item in choices)
@@ -189,7 +189,8 @@ def test_policy_sampling_is_not_demo_confidence_and_cannot_override_safety():
     from play_runtime.vision_actions import _resolve_point
     frame = np.zeros((576,960,3), np.uint8)
     shot = {"client": (0,0,960,576)}
-    choice = next(item for item in options(Scene("field"), ("mouse_right",)) if item.keys)
+    scene = Scene("field",bars=((480,151,45),))
+    choice = next(item for item in options(scene, ("mouse_right",)) if item.keys)
     x, y = choice.point
     pred = {"keys": list(choice.keys), "confidence": .03, "cursor": [x/960,y/576]}
     assert _resolve_point(pred,shot,frame)[1] == "low_confidence"
@@ -432,12 +433,13 @@ def test_waypoint_close_is_a_choice_only_when_red_x_is_present():
     assert any(c.kind == "wait" for c in offered)
 
 
-def test_safe_right_motion_remains_in_ai_aim_options_during_movement():
-    scene = Scene("field",motion=((640,285),(930,178),(840,447)))
+def test_moving_attack_uses_observed_target_and_ignores_unconfirmed_motion():
+    scene = Scene("field",bars=((640,261,42),),motion=((700,288),(930,178),(840,447)))
     choices = options(scene,("move_left","move_up","mouse_right"))
     combos = [c for c in choices if set(c.keys) == {"mouse_right","move_left"}]
     assert any(item.point == (640,285) for item in combos)
-    assert all(item.point not in ((930,178),(840,447)) for item in choices)
+    assert {item.point for item in combos} == {(640,285)}
+    assert all(item.point not in scene.motion for item in choices)
 
 
 def test_right_aim_only_usable_with_current_ui_permit(monkeypatch):

@@ -110,6 +110,22 @@ def test_live_combat_judge_discards_late_response_and_blocks_overlapping_upload(
         live.close()
 
 
+def test_judge_uses_only_numeric_observations_for_comparable_offense_bars():
+    mask = np.zeros((5,10),bool)
+    mask[:,:4] = True
+    after = mask.copy()
+    after[0,0] = False
+    a = (395,13,11), mask, 169
+    b = (395,13,11), after, 104
+    for action in ("attack","skill"):
+        note = judge._action_evidence(action,a,b)
+        assert note.startswith(action+"\n") and "169 px" in note and "104 px" in note
+        assert "5.3%" in note and "395" not in note and "True" not in note
+        for missing in (None, ((412,13,11),mask,43), (b[0],mask[:3],90), (b[0],mask & False,62)):
+            assert judge._action_evidence(action,a,missing) == action
+    assert judge._action_evidence("move left",a,b) == "move left"
+
+
 def test_live_request_uses_structured_private_image_pair_and_extracts_usage():
     from io import BytesIO
     message = dict(type="message", status="completed", role="assistant",
@@ -121,7 +137,7 @@ def test_live_request_uses_structured_private_image_pair_and_extracts_usage():
         mocked.return_value.open.return_value = BytesIO(json.dumps(reply).encode())
         assert judge._request("mock", "attack", [b"before", b"after"], usage) == ("unknown", 1, "none")
         body = json.loads(mocked.return_value.open.call_args.args[0].data)
-    assert body["model"] == "gpt-5.3-codex" and body["store"] is False
+    assert body["model"] == "gpt-6-luna" and body["store"] is False
     assert body["max_output_tokens"] == 1024
     assert body["text"]["format"]["strict"]
     assert [part["type"] for part in body["input"][0]["content"]] == ["input_text", "input_image", "input_image"]

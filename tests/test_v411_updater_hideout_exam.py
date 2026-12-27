@@ -217,7 +217,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 self.assertIn("env", kwargs)
                 self.assertEqual(kwargs["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
 
-    def test_score_run_verify_insertion_drops_close_during_atlas_and_guards_activated_hideout_by_unfinished(self) -> None:
+    def test_score_run_preserves_close_and_hub_options_with_an_activated_map(self) -> None:
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as td:
@@ -234,7 +234,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 filtered_atlas = run.verify_insertion(atlas_scene, "HideoutShrine:1", 11.0)
                 names = [t.name for t in filtered_atlas.targets]
                 self.assertIn("stone", names)
-                self.assertNotIn("close", names)
+                self.assertIn("close", names)
 
                 run.book.stages.add("activated")
                 hideout_scene = Scene(
@@ -247,7 +247,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 )
                 run.book.unfinished = ""
                 filtered_hub = run.verify_insertion(hideout_scene, "HideoutShrine:1", 12.0)
-                self.assertEqual([t.name for t in filtered_hub.targets], ["ring"])
+                self.assertEqual(filtered_hub.targets, hideout_scene.targets)
 
                 run.book.unfinished = "MapCaldera:5"
                 unblocked_hub = run.verify_insertion(hideout_scene, "HideoutShrine:1", 13.0)
@@ -289,7 +289,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
         self.assertTrue(had_hb2)
         self.assertEqual(enemy_cnt2, 2)
 
-    def test_inventory_only_stash_scene_forces_close_without_wait_and_no_delay_penalty(self) -> None:
+    def test_inventory_only_stash_can_close_or_wait_and_does_not_charge_for_panel_change(self) -> None:
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as td:
@@ -298,6 +298,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
             frame = np.full((576, 960, 3), 25, np.uint8)
             try:
                 inv_scene = Scene("stash", (Target("close", (943, 35)),), signals=("inventory_only",))
+                run.policy.choose = lambda *args: 1
                 d = run.offer(
                     frame,
                     scene=inv_scene,
@@ -311,6 +312,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 self.assertIsNotNone(d)
                 self.assertEqual(d.action.kind, "click")
                 self.assertEqual(d.action.label, "close")
+                self.assertEqual(d.offered, 3)
                 run.ack(d, True, 10.1)
                 d2 = run.offer(
                     frame,
@@ -327,7 +329,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
             finally:
                 run.close()
 
-    def test_score_run_e2e_requires_two_complete_signals_before_portal_and_records_voluntary_return(self) -> None:
+    def test_score_run_e2e_requires_two_complete_signals_for_credit_and_records_voluntary_return(self) -> None:
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as td:
@@ -346,8 +348,8 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                     deaths=0,
                     bound=("move_right",),
                 )
-                self.assertNotIn("button", d0.targets)
-                self.assertNotIn("ring", d0.targets)
+                self.assertIn("button", d0.targets)
+                self.assertIn("ring", d0.targets)
 
                 d1 = run.offer(
                     frame,
@@ -365,8 +367,8 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                     bound=("move_right",),
                 )
                 self.assertNotIn("MapCaldera:2", run.book.cleared)
-                self.assertNotIn("button", d1.targets)
-                self.assertNotIn("ring", d1.targets)
+                self.assertIn("button", d1.targets)
+                self.assertIn("ring", d1.targets)
 
                 d2 = run.offer(
                     frame,
@@ -387,27 +389,9 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 self.assertIn("button", d2.targets)
                 self.assertIn("ring", d2.targets)
 
-                ring_choice = SimpleNamespace(kind="click", label="ring", point=(512, 226), keys=(), duration=0.4)
-                d2_ring = SimpleNamespace(
-                    captured=12.0,
-                    state=d2.state,
-                    action=ring_choice,
-                    vector=d2.vector,
-                    probability=d2.probability,
-                    offered=d2.offered,
-                    screen="field",
-                    zone="MapCaldera:2",
-                    targets=("ring",),
-                    signals=d2.signals,
-                    mana=d2.mana,
-                    life=d2.life,
-                    bars=(),
-                    xp=None,
-                    remaining=None,
-                    combat_value=None,
-                    context_weight=0.0,
-                    goal_id=None,
-                )
+                from dataclasses import replace
+                from play_runtime.vision_score_scene import Option
+                d2_ring = replace(d2,action=Option("click",point=(512,226),label="ring",duration=.4))
                 run.proposal = d2_ring
                 run.ack(d2_ring, True, 12.2)
 
@@ -543,7 +527,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                 self.assertEqual(switched, (-320, -200))
                 self.assertEqual(survey.pending[1], (-320, -200))
 
-    def test_field_blocks_portal_when_unfinished_atlas_or_in_danger_and_allows_when_cleared_safe(self) -> None:
+    def test_field_keeps_portals_in_and_out_of_combat(self) -> None:
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as td:
@@ -566,8 +550,8 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                     deaths=0,
                     bound=("move_right",),
                 )
-                self.assertNotIn("button", d1.targets)
-                self.assertNotIn("ring", d1.targets)
+                self.assertIn("button", d1.targets)
+                self.assertIn("ring", d1.targets)
 
                 run.book.cleared.add("MapCaldera:1")
                 danger_scene = Scene(
@@ -586,8 +570,8 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                     deaths=0,
                     bound=("move_right", "mouse_right"),
                 )
-                self.assertNotIn("button", d2.targets)
-                self.assertNotIn("ring", d2.targets)
+                self.assertIn("button", d2.targets)
+                self.assertIn("ring", d2.targets)
 
                 safe_cleared_scene = Scene(
                     "field",
@@ -622,7 +606,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
             finally:
                 run.close()
 
-    def test_redundant_portal_penalized_even_on_low_life_and_first_attempt(self) -> None:
+    def test_unverified_portal_on_low_life_has_no_input_bonus_or_label_penalty(self) -> None:
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as td:
@@ -647,7 +631,7 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                     signals=(),
                     targets=("button",),
                     offered=2,
-                    portal_attempts=1,
+                    skill_name="",
                     xp=None,
                     remaining=None,
                     goal_id=None,
@@ -665,7 +649,8 @@ class TestV411UpdaterHideoutExam(unittest.TestCase):
                     deaths=0,
                     bound=("move_right",),
                 )
-                self.assertLess(run.totals["redundant_portal"], 0.0)
+                self.assertEqual(run.totals["redundant_portal"], 0.0)
+                self.assertEqual(run.totals["portal_visible"], 0.0)
             finally:
                 run.close()
 

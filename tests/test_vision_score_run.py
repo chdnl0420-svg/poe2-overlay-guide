@@ -16,7 +16,7 @@ def test_learned_combat_choice_uses_only_confirmed_outcomes_and_reverses_with_sc
         for i in range(18):
             for j,name in enumerate(("mouse_right","wait")):
                 row=dict(source="score_policy",event="result",ack=True,captured=i*2+j,
-                         session="train",action=name,screen="field",bars=[[510,198,48]],scores={})
+                         session="train",action=name,screen="field",bars=[[510,198,48]],aim_on_bar=(j==0),scores={})
                 records.extend([row,dict(row,event="delayed_result",scores={"xp_progress":sign*(1-2*j)*.2}),
                                 dict(row,captured=100.+2*i+j,ack=False,scores={"life":-sign}),
                                 dict(row,captured=200.+2*i+j,bars=[],scores={"life":-sign})])
@@ -37,7 +37,7 @@ def test_learned_combat_choice_uses_only_confirmed_outcomes_and_reverses_with_sc
     good,clear=result(tmp_path/"good",1)
     bad,after=result(tmp_path/"bad",-1)
     assert .25<good<.30 and .70<bad<.75
-    assert clear==after
+    assert clear==after==1.
 
 
 def test_combat_correction_revises_one_outcome_without_recounting_it(tmp_path):
@@ -91,16 +91,16 @@ def test_device_can_be_inspected_before_closing_and_does_not_trap_the_policy(tmp
     def closed(scene,t):
         run.offer(frame,scene=scene,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
         return sum(p for p,c in zip(capture[-1],options(scene,())) if c.label=="close")
-    assert closed(node,1.) == 0
+    assert 0 < closed(node,1.) < 1
     run.selection = (zone,1.,2)
-    assert closed(occupied,2.) == 0
-    assert closed(occupied,3.) == 0
-    assert closed(occupied,4.) == 0
+    assert 0 < closed(occupied,2.) < 1
+    assert 0 < closed(occupied,3.) < 1
+    assert 0 < closed(occupied,4.) < 1
     assert closed(occupied,5.) > 0
     closed(Scene("hideout"),6.)
     run.selection = None
     assert closed(occupied,6.5) > 0
-    assert closed(node,7.) == 0
+    assert 0 < closed(node,7.) < 1
     for i,reason in enumerate(("tier_incompatible","travel_only","bag_unmarked")):
         assert closed(Scene("atlas",node.targets,signals=("atlas",reason)),8.+i) > 0
     assert closed(Scene("atlas",(close,),signals=("atlas",)),12.) > 0
@@ -144,7 +144,7 @@ def test_first_pass_masks_unavailable_aim_once_per_frame_before_sampling(tmp_pat
     monkeypatch.setattr(bot,"build_interaction_zones_bgr",zones)
     run=ScoreRun(tmp_path,FakeEncoder(),"mask")
     def read():
-        return Scene("field",life=1.,bars=((480,151,46),))
+        return Scene("field",life=1.,bars=((480,151,46),(540,200,38)))
     mask[175,480]=255
     scene,encoded=run.read_parallel(f,1.,read)
     keys=("move_up","mouse_right","dodge")
@@ -266,6 +266,102 @@ def test_unconfirmed_revive_or_start_on_death_screen_has_no_bonus(tmp_path,monke
     run.close()
 
 
+def test_central_map_credit_requires_visual_change_in_the_same_instance_once(tmp_path,monkeypatch):
+    frame = np.zeros((576,960,3),np.uint8)
+    zone = "MapTrial:5"
+    def take(t,flag,accepted=True,current=zone):
+        scene = Scene("field",signals=(flag,),life=1.)
+        monkeypatch.setattr(run.policy,"choose",lambda *a:int(flag=="tab_map_closed"))
+        choice=run.offer(frame,scene=scene,captured=t,zone=current,kind="combat",atlas=True,
+                         deaths=0,bound=("move_up",))
+        if flag=="tab_map_closed":
+            assert choice.action.label=="open_tab_map"
+        run.ack(choice,accepted,t+.02)
+    run=ScoreRun(tmp_path,FakeEncoder(),"map1")
+    take(1.,"tab_map_closed",False)
+    take(2.,"tab_map_visible")
+    take(3.,"tab_map_closed")
+    take(4.,"tab_map_closed")
+    assert not run.totals["map_revealed"]
+    take(5.,"tab_map_visible")
+    credit=run.totals["map_revealed"]
+    assert credit>0 and not run.totals["clear"]
+    take(6.,"tab_map_closed")
+    take(7.,"tab_map_visible")
+    assert run.totals["map_revealed"]==credit
+    run.close()
+    run=ScoreRun(tmp_path,FakeEncoder(),"map2")
+    take(8.,"tab_map_closed")
+    take(9.,"tab_map_visible")
+    take(10.,"tab_map_closed")
+    take(11.,"tab_map_visible",current="MapOther:9")
+    assert not run.totals["map_revealed"]
+    run.close()
+
+
+def test_map_time_recovery_requires_a_real_entry_and_omits_gaps_and_partial_logs(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    folder=tmp_path/"score_rl"
+    book=Expedition(folder)
+    book.zone=book.unfinished="MapCurrent:2"
+    book.private_hub="HideoutA:1"
+    book.seen.update(("MapTruncated:1","MapPast:1",book.zone))
+    book.play_seconds[book.zone]=1.5
+    book.save()
+    rows=[]
+    def record(t,zone,screen="field",session="a"):
+        rows.append(dict(source="score_policy",event="decision",session=session,instance=zone,screen=screen,
+                         captured=t,ack=True,action="click/ring" if screen=="hideout" else "move_left",labels=[]))
+    record(1.,"MapTruncated:1")
+    record(2.,"MapTruncated:1")
+    record(4.,book.private_hub,"hideout")
+    rows.append(dict(rows[-1],event="frame_gap",ack=False))
+    record(4.5,book.private_hub,"hideout")
+    rows[-1]["action"]="wait"
+    for stamp in (5.,6.,7.,19.,20.):
+        record(stamp,"MapPast:1")
+    book.cleared.add("MapPast:1")
+    book.save()
+    rows.append(dict(rows[-1],event="result",scores={"clear":5.},decision_interval_ms=500))
+    record(20.5,"MapPast:1")
+    record(21.5,"MapPast:1")
+    record(23.,book.private_hub,"hideout")
+    record(25.,book.zone)
+    record(26.,book.zone)
+    record(27.,book.zone,session="b")
+    record(29.,book.zone,session="b")
+    (folder/"decisions.jsonl").write_text("".join(json.dumps(row)+"\n" for row in rows))
+    for session in ("c","d"):
+        run=ScoreRun(tmp_path,FakeEncoder(),session)
+        assert run.book.play_seconds=={"MapPast:1":3.5,book.zone:3.}
+        assert run.book.mean_duration()==3.5
+        run.close()
+
+
+def test_atlas_point_credit_requires_one_matching_verified_result(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"points")
+    hub=run.book.zone=run.book.private_hub="HideoutA:1"
+    def take(t,targets=(),signals=()):
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=Scene("atlas_tree",targets,signals=signals),
+                         captured=t,zone=hub,kind="hideout",atlas=False,deaths=0,bound=())
+    verified=("atlas_point_verified",)
+    take(1.,signals=verified)
+    assert not run.totals["atlas_point"]
+    monkeypatch.setattr(run.policy,"choose",lambda *args:1)
+    p=take(2.,(Target("atlas_allocate",(358,250)),))
+    run.ack(p,True,2.05)
+    assert not run.totals["atlas_point"]
+    monkeypatch.setattr(run.policy,"choose",lambda *args:0)
+    take(3.)
+    assert not run.totals["atlas_point"]
+    take(4.,signals=verified)
+    amount=run.totals["atlas_point"]
+    assert amount>0
+    take(5.,signals=verified)
+    assert run.totals["atlas_point"]==amount
+    run.close()
+
+
 def test_danger_death_penalized_once_and_session_resumes(tmp_path):
     run = ScoreRun(tmp_path, FakeEncoder(), "capture")
     first = step(run, 1.)
@@ -371,7 +467,10 @@ def test_repeated_portal_in_healthy_unfinished_map_is_a_cost_not_a_farming_rewar
         return run.offer(np.full((576,960,3),25,np.uint8),scene=scene,captured=t,zone=key,
                          kind="combat",atlas=True,deaths=0,bound=("move_right",))
     a=frame(1.)
-    assert "button" not in a.targets and "ring" not in a.targets
+    assert {"button","ring"}.issubset(a.targets)
+    run.ack(a, True, 1.1)
+    frame(2.)
+    assert run.totals["delay"] < 0 and not run.totals["portal_visible"]
     run.book.cleared.add(key)
     c=frame(3.)
     assert "button" in c.targets and "ring" in c.targets
@@ -520,6 +619,31 @@ def test_combat_keeps_measured_route_in_model_without_scoring_evasion(tmp_path):
     run.close()
 
 
+@pytest.mark.parametrize("with_wait",[False,True])
+def test_fresh_entry_after_overtime_credits_the_ring_across_loading(tmp_path,monkeypatch,with_wait):
+    run=ScoreRun(tmp_path,FakeEncoder(),"reentry")
+    hub=run.book.private_hub=run.book.zone="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.overtime_return=run.book.unfinished="MapPrev:3"
+    run.book.stages.update(run.book.hub_events)
+    run.book.slot_tier=run.book.desired_tier
+    frame=np.zeros((576,960,3),np.uint8)
+    def take(t,zone,scene,choice):
+        monkeypatch.setattr(run.policy,"choose",lambda *args:choice)
+        p=run.offer(frame,scene=scene,captured=t,zone=zone,kind="hideout" if zone==hub else "combat",
+                    atlas=zone!=hub,deaths=0,bound=("move_up",))
+        run.ack(p,True,t+.03)
+    take(1.,hub,Scene("hideout",(Target("ring",(485,249)),)),1)
+    if with_wait:
+        take(2.,hub,Scene("hideout"),0)
+    run.unverified(2.3,hub,0)
+    take(4.,"MapFresh:8",Scene("field",life=1.),0)
+    run.close()
+    recorded=[json.loads(line) for line in run.log_path.read_bytes().splitlines()]
+    assert [(e["action"],e["scores"]["entered"]) for e in recorded if "entered" in e["scores"]]==[("click/ring",2.)]
+    assert run.book.cycles==0
+
+
 def test_cycle_reward_follows_the_two_approved_portal_actions(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"cycle")
     hub="HideoutA:1"
@@ -639,25 +763,30 @@ def test_map_walk_scored_over_entire_hold_and_retracing_cannot_farm_it(tmp_path,
     again.close()
 
 
-def test_only_loss_of_a_verified_open_goal_is_penalized(tmp_path):
-    from play_runtime.vision_score_scene import Option, Target
-    from types import SimpleNamespace
-    run=ScoreRun(tmp_path,FakeEncoder(),"drop")
-    def offer(labels, action="close"):
-        return SimpleNamespace(screen="atlas",zone="HideoutX:1",targets=labels,action=Option("click",label=action))
-    assert run.lost_stage(offer(("close",)), Scene("hideout")) == 0
-    assert run.lost_stage(offer(("unread","close")), Scene("stash")) == 0
-    assert run.lost_stage(offer(("node","close")),Scene("hideout")) < 0
-    assert run.lost_stage(offer(("activate","close")),Scene("hideout")) < run.lost_stage(offer(("node",)),Scene("hideout"))
-    assert run.lost_stage(offer(("activate","close"),"activate"),Scene("hideout")) == 0
-    assert not run.lost_stage(offer(("stone",)),Scene("atlas",(Target("close",(600,15)),)))
-    panel = offer(("unread","close"))
-    panel.signals = ("atlas","selected","occupied")
-    assert run.lost_stage(panel,Scene("hideout")) == 0.
-    run.book.stages.add("inserted")
-    assert run.lost_stage(panel,Scene("hideout")) < 0.
-    assert not run.lost_stage(panel,Scene("atlas"))
-    run.close()
+def test_stagnation_is_scored_from_the_result_and_not_the_action_label(tmp_path,monkeypatch):
+    frame=np.zeros((576,960,3),np.uint8)
+    panel=Scene("atlas",(Target("node",(392,188)),Target("close",(600,15))),signals=("atlas",))
+    def evaluate(path,index,after,delta):
+        run=ScoreRun(path,FakeEncoder(),"still")
+        run.book.zone=run.book.private_hub="HideoutX:1"
+        def view(t,scene):
+            return run.offer(frame,scene=scene,captured=t,zone=run.book.private_hub,
+                             kind="hideout",atlas=False,deaths=0,bound=())
+        monkeypatch.setattr(run.policy,"choose",lambda *args:index)
+        original=view(1.,panel)
+        run.ack(original,True,1.05)
+        monkeypatch.setattr(run.policy,"choose",lambda *args:0)
+        view(1.05+delta,after)
+        run.close()
+        return run.last_rewards
+    wait=evaluate(tmp_path/"wait",0,panel,1.)
+    inspect=evaluate(tmp_path/"node",1,panel,1.)
+    close=evaluate(tmp_path/"close",3,panel,1.)
+    assert wait==inspect==close and wait["delay"]<0
+    assert evaluate(tmp_path/"long",0,panel,2.)["delay"]==pytest.approx(2*wait["delay"])
+    changed=Scene("atlas",panel.targets,signals=("atlas","selected"))
+    assert "delay" not in evaluate(tmp_path/"selection",1,changed,1.)
+    assert not evaluate(tmp_path/"exit",3,Scene("hideout"),1.)
 
 
 def test_unconfirmed_hideout_cannot_earn_personal_arrival_or_move_stash_items(tmp_path):
@@ -853,7 +982,7 @@ def test_death_after_rejection_revises_last_executed_result_exactly_once(tmp_pat
     run.close()
 
 
-def test_short_health_fill_requires_frame_and_same_label_for_damage(tmp_path):
+def test_short_health_fill_requires_frame_and_same_label_for_damage(tmp_path,monkeypatch):
     from play_runtime.vision_score_run import health_bar
     run = ScoreRun(tmp_path, FakeEncoder(), "target")
     def bar(fill, shift=0):
@@ -865,9 +994,12 @@ def test_short_health_fill_requires_frame_and_same_label_for_damage(tmp_path):
         return frame
     f = bar(37)
     assert health_bar(f)[2] == 37
-    first = step(run,1.)
+    monkeypatch.setattr(run.policy,"choose",lambda *args:1)
+    scene=Scene("field",life=1.,bars=((475,200,37),),cursor=(475,224))
+    first=run.offer(f,scene=scene,captured=1.,zone="MapShort:2",kind="combat",atlas=True,
+                    deaths=0,bound={"mouse_right":"Ice_Shot"})
+    assert first.action.point==(475,224) and "aimed_header" in first.signals
     run.ack(first,True,1.1)
-    run.attack_confirmed(1.1)
     assert run._observe_enemy(f, 1.2) > 0
     run._observe_enemy(bar(9, 2), 1.3)
     assert not run.rewards["damage"]
@@ -936,18 +1068,18 @@ def test_existing_failed_map_does_not_outrank_a_new_verified_portal(tmp_path):
     run.book.stages.update(("inserted","activated"))
     ring=Target("ring",(482,180))
     floor=Scene("hideout",(Target("device",(471,182)),ring,Target("stash",(276,302))),inventory_closed=True)
-    assert run.verify_insertion(floor,zone,6.).targets==(ring,)
+    assert ring in run.verify_insertion(floor,zone,6.).targets
     run.close()
 
 
-def test_activated_private_hub_holds_position_to_recheck_portals(tmp_path,monkeypatch):
+def test_portal_does_not_suppress_alternative_ai_decisions(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     run=ScoreRun(tmp_path,FakeEncoder(),"settle_portal")
     zone=run.book.private_hub="HideoutA:1"
     run.book.stages.update(("atlas","selected","inserted","activated"))
     run.book.slot_tier=1
     other=Scene("hideout",(Target("device",(430,188)),Target("stash",(283,229))),inventory_closed=True)
-    assert not run.verify_insertion(other,zone,1.).targets
+    assert run.verify_insertion(other,zone,1.).targets==other.targets
     assert run.verify_insertion(other,"HideoutElse:3",1.).targets==other.targets
     keys=("move_left","move_up")
     field=Scene("hideout",(Target("ring",(449,169)),Target("ring",(530,210))),inventory_closed=True)
@@ -963,15 +1095,15 @@ def test_activated_private_hub_holds_position_to_recheck_portals(tmp_path,monkey
         return run.offer(np.zeros((576,960,3),np.uint8),scene=field,captured=t,zone=zone,
                          kind="hideout",atlas=False,deaths=0,bound=keys)
     pick(2.)
-    assert selected[-1]=={"click","wait"}
+    assert selected[-1]=={"click","wait","play"}
     run.book.slot_tier=None
     assert run.verify_insertion(other,zone,2.9).targets==other.targets
     pick(3.)
-    assert selected[-1]=={"click","play"}
+    assert selected[-1]=={"click","play","wait"}
     run.close()
 
 
-def test_vendor_inventory_is_inspected_before_long_idle_but_payment_can_wait(tmp_path,monkeypatch):
+def test_vendor_inventory_inspection_and_payment_are_optional(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     run=ScoreRun(tmp_path,FakeEncoder(),"inspect")
     zone=run.book.private_hub="HideoutA:1"
@@ -987,7 +1119,8 @@ def test_vendor_inventory_is_inspected_before_long_idle_but_payment_can_wait(tmp
         assert len(visible[-1])==len(options(scene,()))
         return offer
     samples=Scene("vendor",(Target("unread",(188,161)),Target("unread",(188,189))))
-    assert pick(2.,samples).action.kind=="hover" and visible[-1][0]==0
+    pick(2.,samples)
+    assert len(visible[-1])==3 and min(visible[-1])>0
     run.supply.quote=(zone,(188,161),188178,5000,1,65)
     pick(3.,Scene("vendor",(Target("buy_t1",(188,161)),)))
     assert min(visible[-1])>0
@@ -1025,7 +1158,7 @@ def test_vendor_offer_uses_outcomes_for_that_specific_screen_and_keeps_both_choi
     assert unseen<.06 and .15<neutral<.5 and neutral<failed_wait<1.
 
 
-def test_shifted_personal_stash_allows_a_brief_stop_before_retry_not_endless_walking(tmp_path,monkeypatch):
+def test_shifted_personal_stash_keeps_all_options_and_rejects_stale_clicks(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     run=ScoreRun(tmp_path,FakeEncoder(),"settle")
     zone=run.book.private_hub="HideoutA:1"
@@ -1042,12 +1175,12 @@ def test_shifted_personal_stash_allows_a_brief_stop_before_retry_not_endless_wal
     def pick(t):
         return run.offer(frame,scene=floor,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=keys)
     first=pick(2.)
-    assert visible[-1]=={"play","click"}
+    assert visible[-1]=={"play","click","wait"}
     run.ack(first,False,2.2,reason="target_shifted")
     pick(2.55)
-    assert visible[-1]=={"wait","click"}
+    assert visible[-1]=={"play","click","wait"} and run.rejected==1 and not run.approved
     pick(5.)
-    assert visible[-1]=={"play","click"}
+    assert visible[-1]=={"play","click","wait"}
     run.close()
 
 
@@ -1122,7 +1255,7 @@ def test_device_open_dispatched_in_time_still_needs_worker_and_two_portal_frames
     run.close()
 
 
-def test_combat_policy_preserves_recovery_and_evasion_without_spending_full_life_flasks(tmp_path,monkeypatch):
+def test_combat_includes_recovery_evasion_and_attacks_at_all_life_levels(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     run = ScoreRun(tmp_path,FakeEncoder(),"caldera")
     frame = np.zeros((576,960,3),np.uint8)
@@ -1139,17 +1272,16 @@ def test_combat_policy_preserves_recovery_and_evasion_without_spending_full_life
         scene = Scene("field",life=life,signals=signals,bars=((440,210,48),))
         run.offer(frame,scene=scene,captured=1.+len(captured),zone="MapCaldera:1",kind="combat",
                   atlas=True,deaths=0,bound=bound)
-        assert run.policy.action_mask is None
+        assert len(captured[-1]) == len(options(scene,bound)) and np.all(captured[-1]>0)
         return {c.keys for c,p in zip(options(scene,bound),captured[-1]) if p>0}
-    assert ("flask",) not in choices(.99)
-    assert ("flask",) not in choices(.90)
+    assert ("flask",) in choices(.99)
+    assert ("flask",) in choices(.90)
     assert ("flask",) in choices(.99,())
     assert ("mouse_right",) in choices(.85)
     for life in (.66,.45,.30):
         allowed = choices(life)
         assert {("flask",),("dodge",),("move_up",)} <= allowed
-        assert all(keys and (keys in (("flask",),("dodge",)) or
-                             all(k.startswith("move_") for k in keys)) for keys in allowed)
+        assert {(),("mouse_right",),("move_up","mouse_right")} <= allowed
     assert ("flask",) not in choices(.30,("flask_empty",))
     assert ("mouse_right",) in choices(.30,(),("mouse_right",))
     assert ("mouse_right",) in choices(.30,("flask_liquid",))
@@ -1165,7 +1297,7 @@ def test_combat_policy_preserves_recovery_and_evasion_without_spending_full_life
     accept(("flask",),len(captured)+.10)
     accept(("move_up",),len(captured)+.4)
     following = choices(.30)
-    assert ("flask",) not in following and ("dodge",) in following
+    assert ("flask",) in following and ("dodge",) in following
     assert ("flask",) in choices(.30)
     run.close()
 
@@ -1252,7 +1384,7 @@ def test_boss_registration_gap_preserves_key_without_replaying_distance(tmp_path
     assert run.landmark.previous == (95, 0)
     run._observe(frame, scene, 2., zone, "combat", True, 0)
     assert run.landmark_key == key and run.landmark.previous is None
-    assert run.policy.distance.surface is None and not run.rewards.get("approach")
+    assert not hasattr(run.policy,"distance") and not run.rewards.get("approach")
     run.close()
 
 
@@ -1385,14 +1517,14 @@ def test_mismatched_occupied_item_cancels_transfer_and_cannot_rearm(tmp_path):
     run.close()
 
 
-def test_mismatched_bag_prompts_stash_and_a_new_action_cancels_old_activation(tmp_path):
+def test_mismatched_bag_keeps_both_options_and_a_new_action_cancels_old_activation(tmp_path):
     from play_runtime.vision_score_scene import Option
     run=ScoreRun(tmp_path,FakeEncoder(),"not_in_bag")
     zone=run.book.private_hub="HideoutA:1"
     run.selection=(zone,1.,2)
     run.verify_insertion(Scene("atlas",signals=("selected","slot_empty","bag_tier_mismatch")),zone,2.)
     floor=Scene("hideout",(Target("stash",(461,331)),Target("device",(401,251))),inventory_closed=True)
-    assert run.verify_insertion(floor,zone,3.).targets==(floor.targets[0],)
+    assert run.verify_insertion(floor,zone,3.).targets==floor.targets
     for label in ("node","close","stone"):
         run.activation=(zone,4.,0)
         run.arm_verification(SimpleNamespace(screen="atlas",zone=zone,action=Option(
@@ -1691,26 +1823,43 @@ def test_supply_requires_verified_transfer_and_does_not_pay_again_before_clear(t
     run.close()
 
 
-def test_no_reward_for_wrong_storage_and_no_penalty_for_leaving_an_unusable_atlas(tmp_path):
-    run=ScoreRun(tmp_path,FakeEncoder(),"unused")
-    panel=SimpleNamespace(screen="atlas",action=SimpleNamespace(label="close"),
-                          targets=("node","close"),signals=("atlas","bag_unmarked"))
-    assert run.lost_stage(panel,Scene("hideout"))==0.
-    panel.screen="stash"
-    panel.targets=("close","stone")
-    panel.signals=("personal","bag_unmarked","stock")
-    assert run.lost_stage(panel,Scene("hideout"))<0
-    panel.signals=("personal","bag_marked")
-    assert run.lost_stage(panel,Scene("hideout"))==0.
-    panel.targets=("close","tab")
-    panel.signals=("personal","bag_unmarked")
-    assert run.lost_stage(panel,Scene("hideout"))<0.
-    assert run.lost_stage(panel,Scene("stash"))==0.
-    panel.signals=("bag_unmarked",)
-    assert run.lost_stage(panel,Scene("hideout"))==0.
-    panel.signals=("personal","bag_unmarked")
-    panel.targets=("close",)
-    assert run.lost_stage(panel,Scene("hideout"))==0.
+@pytest.mark.parametrize("signals",[("personal","bag_unmarked","stock"),("personal","bag_marked"),("bag_unmarked",)])
+def test_stash_departure_does_not_imply_item_loss_or_supply(tmp_path,signals,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"storage")
+    panel=Scene("stash",(Target("close",(294,33)),Target("tab",(77,56))),signals=signals)
+    monkeypatch.setattr(run.policy,"choose",lambda *args:1)
+    d=step(run,1.,panel)
+    run.ack(d,True,1.05)
+    step(run,2.,Scene("hideout"))
+    assert not run.last_rewards and not run.book.supplied
+    run.close()
+
+
+def test_map_displacement_removes_false_delay_without_rewarding_loops(tmp_path,monkeypatch):
+    from play_runtime import vision_score_run as mod
+    frame=np.zeros((576,960,3),np.uint8)
+    mask=np.zeros((338,640),np.uint8)
+    mask[80:255,130:490]=(np.random.default_rng(14).random((175,360))<.04)
+    run=ScoreRun(tmp_path,FakeEncoder(),"map-motion")
+    monkeypatch.setattr(run.policy,"choose",lambda *args:1)
+    monkeypatch.setattr(mod,"_overlay_crop",lambda *args:(None,None))
+    monkeypatch.setattr(run.survey,"observe",lambda *args:None)
+    def see(t,x):
+        run.reader.bind(frame,frame,t)
+        monkeypatch.setattr(mod,"wall_observation",lambda raw:np.roll(mask,x,axis=1))
+        return run.offer(frame,scene=Scene("field",life=1.),captured=t,zone="MapTrial:1",
+                         kind="combat",atlas=True,deaths=0,bound=("move_right",))
+    run.ack(see(1.,0),True,1.01)
+    run.ack(see(1.65,-6),True,1.66)
+    assert "delay" not in run.last_rewards and not run.totals["explore"]
+    run.ack(see(2.3,0),True,2.31)
+    assert not run.totals["explore"] and not run.totals["approach"]
+    run.ack(see(2.95,0),True,2.96)
+    assert run.last_rewards["delay"] < 0
+    run.ack(see(3.6,1),True,3.61)
+    assert run.last_rewards["delay"] < 0
+    see(5.7,-32)
+    assert run.last_rewards["delay"] < 0
     run.close()
 
 
@@ -1739,8 +1888,9 @@ def test_experience_credit_requires_repeated_real_gain_enemy_and_accepted_shot(t
         scene=Scene("field",life=1.,bars=bars)
         return run.offer(frame,scene=scene,captured=t,zone="MapTrial:5",
                          kind="combat",atlas=True,deaths=0,bound=("mouse_right",))
-    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    monkeypatch.setattr(run.policy,"choose",lambda state,actions,*a:int(len(actions)>1))
     p=see(1.,490)
+    assert p.action.kind=="wait"
     run.ack(p,True,1.01)
     see(1.1,490)
     see(1.2,491)
@@ -1776,7 +1926,8 @@ def test_tracked_damage_requires_aim_and_a_unique_continuous_confirmed_width_los
     from play_runtime.vision_score_scene import options
     for case in ("clean","crowd","missing","rebound","late","unrelated"):
         run=ScoreRun(tmp_path/case,FakeEncoder(),case)
-        scene=Scene("field",life=1.,bars=((447,329,61),))
+        targets=((447,329,61),) + (((480,151,48),) if case=="unrelated" else ())
+        scene=Scene("field",life=1.,bars=targets)
         pool=options(scene,("mouse_right",))
         px=(480,175) if case=="unrelated" else (447,353)
         idx=next(i for i,c in enumerate(pool) if c.point==px)

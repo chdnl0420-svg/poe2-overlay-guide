@@ -144,7 +144,6 @@ class AtlasProgress:
         self.points = None
         self.quest = ""
         self.allocated = 0
-        self.inspected = set()
         self._unsent_allocation = None
         self._missing_since = None
         self._pending_since = None
@@ -188,15 +187,11 @@ class AtlasProgress:
         self._missing_since = None
         self.points=observation.points
         self.allocated+=int(observation.verified)
-        if observation.verified:
-            self.inspected.clear()
-        targets=()
+        targets=tuple(Target("unread",p) for p in observation.inspect_points)
         if observation.allocate_point:
-            targets=(Target("atlas_allocate",observation.allocate_point),)
-        elif self.pending is None and self.last is None:
-            targets=tuple(Target("unread",p) for p in observation.inspect_points if p not in self.inspected)
+            targets+=(Target("atlas_allocate",observation.allocate_point),)
         flags=("atlas_point_verified",) if observation.verified else ()
-        if not targets and self.pending is None and self.last is None:
+        if self.pending is None:
             flags+=("atlas_close_ready",)
         elif (self.pending is not None and self._pending_since is not None and
               time.monotonic()-self._pending_since >= 2. and not self.confirmations):
