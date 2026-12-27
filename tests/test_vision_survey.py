@@ -62,6 +62,47 @@ def test_open_fog_mouth_preserves_a_scoring_surface_for_motion(tmp_path):
     assert m.cost.gain((0.,-40.))<-25
 
 
+def test_vertical_checkpoint_reentry_uses_two_anchors_beyond_half_the_frame(tmp_path):
+    world=np.zeros((550,640),np.uint8)
+    cv2.rectangle(world,(294,103),(346,477),1,2)
+    rng=np.random.default_rng(483)
+    for x,y in rng.integers((98,211),(257,323),(45,2)):
+        cv2.line(world,(int(x),int(y)),(int(x+27),int(y+8)),1,1)
+    m=Survey(tmp_path)
+    m.observe("MapReentry:1",world[180:518],(0,260))
+    m.observe("MapReentry:1",world[200:538],(0,180))
+    restored=Survey(tmp_path)
+    assert restored.observe("MapReentry:1",world[:338],None)==(0,980)
+    assert restored.cost is not None and 970<restored.cost.distance<1000
+    assert restored.cost.gain((0,36))>30
+    old=world[:338].copy()
+    cv2.line(old,(293,234),(347,234),1,3)
+    restored.links=[(old,(0,980))]
+    assert restored.observe("MapReentry:1",world[:338],None)==(0,980)
+    assert restored.cost is not None
+    assert restored.observe("MapReentry:2",world[:338],None) is None
+
+
+def test_rejoining_distant_checkpoint_uses_linked_observations_in_same_instance_only(tmp_path):
+    rng=np.random.default_rng(9)
+    scene=np.zeros((850,640),np.uint8)
+    cv2.rectangle(scene,(288,73),(352,805),1,2)
+    for x,y in rng.integers((88,15),(254,813),(215,2)):
+        cv2.line(scene,(int(x),int(y)),(int(x+24),int(y+8)),1,1)
+    m=Survey(tmp_path)
+    for y in (420,450):
+        m.observe("MapA:7",scene[y:y+338],(0,(639-y-164)*4))
+    assert m.observe("MapA:7",scene[:338],None) is None
+    assert not m.remember("MapA:7",scene[264:602])
+    for y in (365,330,285,250,210,170,125,95,60):
+        assert m.remember("MapA:7",scene[y:y+338])
+    restored=Survey(tmp_path)
+    assert restored.observe("MapA:7",scene[:338],None)==(0,1900)
+    assert restored.cost and 1880<restored.cost.distance<1910
+    assert restored.observe("MapA:8",scene[:338],None) is None
+    assert not restored.remember("MapA:8",scene[110:448])
+
+
 def walls():
     image=np.zeros((284,640),np.uint8)
     rng=np.random.default_rng(33)

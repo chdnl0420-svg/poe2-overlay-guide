@@ -34,9 +34,9 @@ def wall_observation(raw):
     return good[labels].astype(np.uint8)
 
 
-def registration(before,after):
+def registration(before,after,*,extended=False):
     h,w=before.shape
-    dx,dy=w//2,h//2
+    dx,dy=(w-1,h-1) if extended else (w//2,h//2)
     pad=cv2.copyMakeBorder(after,dy,dy,dx,dx,cv2.BORDER_CONSTANT)
     corr=cv2.matchTemplate(pad,before,cv2.TM_CCORR)
     _,peak,_,(x,y)=cv2.minMaxLoc(corr)
@@ -121,12 +121,19 @@ def _surface(reach,origin,target,radius):
     full=np.ones((3,3),np.uint8)
     blocked=~region
     py,px=y-t,x-l
+    left,top,width,height=cv2.boundingRect((dist<1.e4).astype(np.uint8))
     for _ in range(min(1024,w+h)):
-        val=np.minimum(cv2.erode(dist,cross)+4.,cv2.erode(dist,full)+5.657)
-        val[blocked]=1.e4
-        if np.min(val-dist)>=0:
+        x0,y0=max(0,left-1),max(0,top-1)
+        area=np.s_[y0:top+height+1,x0:left+width+1]
+        window=dist[area]
+        val=np.minimum(cv2.erode(window,cross)+4.,cv2.erode(window,full)+5.657)
+        val[blocked[area]]=1.e4
+        left,top,width,height=cv2.boundingRect(cv2.compare(val,window,cv2.CMP_LT))
+        if not width:
             break
-        np.minimum(val,dist,out=dist)
+        left+=x0
+        top+=y0
+        np.minimum(val,window,out=window)
     if dist[py,px]<1.e4:
         return TravelCost(dist,int(px),int(py))
     return None
@@ -137,6 +144,7 @@ class Survey:
         self.path=Path(folder)/"survey_v1.npz"
         self.cost=None
         self.zone=""
+        self.links=[]
         self.pending=None
         self.pair=()
         self.goals=[]
@@ -144,6 +152,7 @@ class Survey:
 
     def _open(self, zone, shape):
         self.zone=zone
+        self.links=[]
         self.pending=None
         self.pair=()
         self.goals=[]
@@ -168,6 +177,13 @@ class Survey:
                         and 0<=index<len(goals)):
                     self.goals=goals.tolist()
                     self.pair_id=index
+                    if "links" in saved:
+                        offsets=saved["offsets"]
+                        refs=np.unpackbits(saved["links"],axis=2)
+                        if (len(refs)<=8 and refs.shape==(len(refs),*shape)
+                                and offsets.shape==(len(refs),2) and np.isfinite(offsets).all()
+                                and np.all(np.abs(offsets)<=4096)):
+                            self.links=[(a,tuple(map(int,b))) for a,b in zip(refs,offsets)]
         except (OSError,ValueError,KeyError,IndexError):
             self.pair=()
 
@@ -175,10 +191,43 @@ class Survey:
         self.path.parent.mkdir(exist_ok=True,parents=True)
         temp=self.path.with_suffix(".tmp")
         masks,points=zip(*self.pair)
+        extra={}
+        if self.links:
+            refs,offsets=zip(*self.links)
+            extra=dict(links=np.packbits(refs,axis=2),offsets=offsets)
         with temp.open("wb") as out:
             np.savez_compressed(out,zone=self.zone,masks=np.packbits(masks,axis=2),points=points,
-                                goals=self.goals,pair_id=self.pair_id)
+                                goals=self.goals,pair_id=self.pair_id,**extra)
         temp.replace(self.path)
+
+    def _remember(self,mask,point):
+        if any(math.dist(point,old)<64 for _,old in self.links):
+            return False
+        self.links=[(mask,tuple(map(int,point))),*self.links[:7]]
+        return True
+
+    def _locate(self,mask):
+        found=[]
+        for anchor,pt in (*self.links,*self.pair):
+            shift=registration(anchor,mask,extended=True)
+            if shift is None:
+                continue
+            pos=np.add(pt,shift)
+            for previous,old in found:
+                if math.dist(old,pt)>=18 and math.dist(previous,pos)<=16:
+                    return tuple(map(int,np.rint((pos+previous)/2)))
+            found.append((pos,pt))
+        return None
+
+    def remember(self,zone,mask):
+        if not self.pair or zone!=self.zone or mask is None or mask.shape!=self.pair[0][0].shape:
+            return False
+        point=self._locate(mask)
+        if point is None:
+            return False
+        if self._remember(mask,point):
+            self._save()
+        return True
 
     def _identify(self,mask,visible):
         if self.pair_id is None:
@@ -187,7 +236,7 @@ class Survey:
         if self.pending is self.pair[-1]:
             return self.pair_id
         anchor,old=self.pair[-1]
-        delta=registration(anchor,mask)
+        delta=registration(anchor,mask,extended=True)
         if delta is None:
             return None
         point=np.add(self.goals[self.pair_id],np.subtract(visible,np.add(old,delta)))
@@ -223,6 +272,11 @@ class Survey:
                         math.dist(np.add(self.pending[1],shift),visible)<=12):
                     index=self._identify(mask,visible)
                     if index is not None:
+                        if self.pair and self.pair_id is not None:
+                            self._remember(*self.pair[-1])
+                            delta=np.subtract(self.goals[index],self.goals[self.pair_id])
+                            self.links=[(ref,tuple(np.add(pt,delta))) for ref,pt in self.links
+                                        if max(abs(np.add(pt,delta)))<=4096]
                         self.pair_id=index
                         self.pair=self.pending,current
                         self._save()
@@ -233,25 +287,28 @@ class Survey:
             return visible
         if not self.pair:
             return None
-        projections=[]
-        for anchor,point in self.pair:
-            shift=registration(anchor,mask)
-            if shift is None:
-                return None
-            projections.append(np.add(point,shift))
-        if math.dist(*projections)>16:
+        location=self._locate(mask)
+        if location is None:
             return None
-        x,y=map(int,np.rint(np.mean(projections,axis=0)))
+        x,y=location
         if abs(x)<730 and abs(y)<625:
             return None
         self.goal=self.pair_id
         h,w=mask.shape
-        canvas=np.zeros((h*2,w*2),np.uint8)
-        l,t=w//2,h//2
+        if self._remember(mask,location):
+            self._save()
+        refs=(*self.pair,*self.links)
+        shifts=[np.rint(np.subtract(location,pt)/4).astype(int) for _,pt in refs]
+        l,t=-np.minimum(np.min(shifts,axis=0),0)+1
+        right,bottom=np.maximum(np.max(shifts,axis=0),0)+1
+        canvas=np.zeros((h+t+bottom,w+l+right),np.uint8)
         canvas[t:t+h,l:l+w]=mask
-        for (ref,point),projection in zip(self.pair,projections):
-            ix,iy=(projection-point)//4
-            canvas[t+iy:t+iy+h,l+ix:l+ix+w]|=ref
+        uncovered=np.ones_like(canvas)
+        uncovered[t:t+h,l:l+w]=0
+        for index,((ref,_),(ix,iy)) in enumerate(zip(refs,shifts)):
+            region=np.s_[t+iy:t+iy+h,l+ix:l+ix+w]
+            canvas[region]|=ref if index<2 else ref&uncovered[region]
+            uncovered[region]=0
         origin=(l+origin[0],t+origin[1])
         self.cost=cost_surface(canvas,origin,(origin[0]+x/4,origin[1]+y/4))
         return x,y
