@@ -981,8 +981,13 @@ class ScoreRun:
         self.pending = None
         self.rewards.clear()
         adjustment = ()
+        bow_aim = ()
         if scene.screen == "field" and scene.bars and self.combat.samples:
-            adjustment = (self.combat.values((self._name(c) for c in choices),aligned=vectors[:,-1]),)
+            names = [self._name(c) for c in choices]
+            aligned = vectors[:, -1]
+            adjustment = (self.combat.values(names, aligned=aligned),)
+            if self.combat.counts["mouse_right", False] and self.combat.counts["mouse_right", True]:
+                bow_aim = (0., lambda p: self.combat.bow_aim_probabilities(p, names, aligned))
         elif scene.screen in self.interface.screens:
             adjustment = self.interface.estimate(scene.screen,scene.signals,
                                                  (t.name for t in scene.targets),
@@ -1041,7 +1046,7 @@ class ScoreRun:
                     allowed_mask = mask
         self.policy.action_mask = allowed_mask
         try:
-            index = self.policy.choose(state, vectors, *adjustment)
+            index = self.policy.choose(state, vectors, *adjustment, *bow_aim)
         finally:
             self.policy.action_mask = None
         self.proposal = Offer(captured, state, choices[index], vectors[index],

@@ -1,5 +1,6 @@
 from collections import Counter, deque
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -218,6 +219,31 @@ class CombatValue:
         return np.array([(self.sums[g] - self.counts[g] * mean) / (self.counts[g] + 8.)
                          for g in groups], np.float32)
 
+    def bow_aim_probabilities(self, base, names, aligned):
+        unaligned, aimed = ("mouse_right", False), ("mouse_right", True)
+        n, m = self.counts[unaligned], self.counts[aimed]
+        if not n or not m:
+            return base
+        difference = self.sums[aimed] / m - self.sums[unaligned] / n
+        confidence = math.erf(difference / math.sqrt(2. * (1. / n + 1. / m)))
+        preference = .5 * (1. + confidence)
+        paired = min(n, m)
+        weight = .96 * abs(confidence) * paired / (paired + 8.)
+        p = np.array(base, dtype=np.float64, copy=True)
+        names = np.asarray(names)
+        aligned = np.asarray(aligned, dtype=bool)
+        for name in np.unique(names):
+            if self.group(name) != "mouse_right":
+                continue
+            same = names == name
+            on, off = same & aligned, same & ~aligned
+            a, b = p[on].sum(), p[off].sum()
+            if a > 0 and b > 0:
+                shift = weight * ((a + b) * preference - a)
+                p[on] *= (a + shift) / a
+                p[off] *= (b - shift) / b
+        return p / p.sum()
+
 
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
@@ -305,8 +331,10 @@ class ScorePolicy:
                     probabilities = mask.astype(np.float64) / float(mask.sum())
         return probabilities
 
-    def choose(self, state, actions, advantage=None, context_weight=0.):
+    def choose(self, state, actions, advantage=None, context_weight=0., refine_bow_aim=None):
         p = self.probabilities(state, actions, advantage, context_weight)
+        if refine_bow_aim is not None:
+            p = refine_bow_aim(p)
         index=int(self.rng.choice(len(p),p=p))
         self.chosen_probability=float(p[index])
         return index

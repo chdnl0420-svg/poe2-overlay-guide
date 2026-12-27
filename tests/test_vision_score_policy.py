@@ -335,6 +335,28 @@ def test_alternative_aim_counts_do_not_dilute_learned_direction_or_other_actions
     assert distribution(extra,1)>.5>distribution(extra,-1)
 
 
+def test_bow_aim_learns_relative_reward_and_preserves_movement_and_exploration(tmp_path):
+    from play_runtime.vision_score_policy import CombatValue
+    names = ("mouse_right", "mouse_right", "move_left+mouse_right", "move_left+mouse_right", "dodge", "wait")
+    aligned = np.array([True, False, True, False, False, False])
+    base = np.array([.05, .15, .10, .20, .30, .20])
+    memory = CombatValue(tmp_path / "decisions.jsonl")
+    np.testing.assert_array_equal(memory.bow_aim_probabilities(base, names, aligned), base)
+    for sign in (1., -1.):
+        for is_aimed in (True, False):
+            key = "mouse_right", is_aimed
+            memory.counts[key] = 120
+            memory.sums[key] = 60 * sign * (1 if is_aimed else -1)
+        p = memory.bow_aim_probabilities(base, names, aligned)
+        np.testing.assert_allclose([p[:2].sum(), p[2:4].sum(), *p[4:]], [.2, .3, .3, .2])
+        assert (p[0] > p[1]) == (sign > 0)
+        assert (p[2] > p[3]) == (sign > 0)
+        assert np.all(p > 0) and np.isclose(p.sum(), 1.)
+    masked = base.copy()
+    masked[0], masked[1] = 0., .2
+    np.testing.assert_array_equal(memory.bow_aim_probabilities(masked, names, aligned)[:2], masked[:2])
+
+
 def test_multistep_outcome_updates_preceding_actions_without_crossing_a_gap_or_replaying_reward(tmp_path):
     a=np.eye(4,dtype=np.float32)
     s=np.array([.8,.1,.4],np.float32)
