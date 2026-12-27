@@ -34,8 +34,9 @@ def _foreground_changed(a, b, motion):
 
 
 class WalkExam:
-    def __init__(self, collector):
+    def __init__(self, collector, *, ack_gap: float = 1.5):
         self.collector = collector
+        self.ack_gap = float(ack_gap)
         self.stats = Counter()
         self.seq = -1
         self.discoveries = 0
@@ -70,7 +71,7 @@ class WalkExam:
         if self.previous is not None and now < max(self.sampled, self.last_ack):
             self.stats["clock_reversal"] += 1
             self._finish(None, now)
-        elif self.previous is not None and now - self.last_ack > 1.5:
+        elif self.previous is not None and now - self.last_ack > self.ack_gap:
             self.stats["ack_gap"] += 1
             self._finish(None, now)
         if self.previous is not None and now - self.started >= _WINDOW:
@@ -78,6 +79,12 @@ class WalkExam:
                 return True
             self._timeout(now)
         return self.previous is not None
+
+    def touch_keep(self, zone, now):
+        if (self.previous is not None and self.zone == zone
+                and now is not None and now >= self.last_ack
+                and now - self.last_ack <= self.ack_gap):
+            self.last_ack = now
 
     def _timeout(self, now):
         self.stats["windows_completed"] += 1

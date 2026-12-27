@@ -4635,6 +4635,8 @@ class _WalkWire:
                 self.interrupt()
                 return
             if getattr(actions, "last_hold_was_keep", False) and not self.calls:
+                if self.zone is not None and hasattr(self.exam, "touch_keep"):
+                    self.exam.touch_keep((self.zone["zone_key"], self.zone["zone_kind"]), self.after)
                 return
             if len(self.calls) != 1:
                 self.interrupt()
@@ -6492,7 +6494,7 @@ def _play(
                 perf_events = None
         if perf_events is not None and _WalkExam is not None:
             try:
-                diag._walk_wire = _WalkWire(_WalkExam(perf_events))
+                diag._walk_wire = _WalkWire(_WalkExam(perf_events, ack_gap=2.8))
             except Exception:
                 diag._walk_wire = None
         perf_prev_deaths = _policy_baselines["combat_prev_deaths"]

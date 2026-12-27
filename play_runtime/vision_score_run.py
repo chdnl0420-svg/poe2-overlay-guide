@@ -130,6 +130,7 @@ class ScoreRun:
         self.resolved = None
         self.shot = self.shot_result = None
         self.target_trace = self.observed_hit = None
+        self._survey_hold = None
 
     def hold_failed(self,captured,zone,reason):
         if self.pending:
@@ -539,6 +540,7 @@ class ScoreRun:
             self.edge_once = self.edge_peak = None
             self.enemy_seen = -10.
             self.was_open.clear()
+            self._survey_hold = None
         self.policy.set_surface(None)
         dt = captured - self.last_frame
         self.last_frame = captured
@@ -572,6 +574,7 @@ class ScoreRun:
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
             if self.book.last_clear == zone:
+                self._survey_hold = None
                 scene = replace(scene,offset=None,remaining=None)
             elif atlas and frame is self.reader.frame and captured-self.last_danger>=2.:
                 raw=self.reader.original
@@ -581,6 +584,18 @@ class ScoreRun:
                     cost=self.survey.cost
                     if cost is None and observed is not None and observed in scene.frontiers:
                         cost=remaining_surface(overlay[1],observed)
+                    if observed is not None and self.survey.goal is not None:
+                        self._survey_hold=(zone,self.survey.goal,observed,cost,0)
+                    elif (observed is None and self._survey_hold is not None
+                            and self._survey_hold[0]==zone and self._survey_hold[4]<4
+                            and self.survey.zone==zone and self.survey.pair):
+                        h_zone,h_goal,h_off,h_cost,h_miss=self._survey_hold
+                        self._survey_hold=(h_zone,h_goal,h_off,h_cost,h_miss+1)
+                        observed=h_off
+                        cost=h_cost
+                        self.survey.goal=h_goal
+                    elif observed is None:
+                        self._survey_hold=None
                     self.policy.set_surface(cost)
                     remaining=cost.distance if cost is not None else None
                     if observed is not None and (scene.offset is not None or observed in scene.frontiers):
@@ -593,6 +608,7 @@ class ScoreRun:
             elif atlas and scene.goal_id is None and self.survey.zone == zone and self.survey.goal is not None:
                 scene = replace(scene, goal_id=self.survey.goal)
         else:
+            self._survey_hold = None
             self.exploration.interrupt()
             self.target_trace = None
             self.edge_once = None

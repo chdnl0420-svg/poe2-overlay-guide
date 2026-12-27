@@ -24,7 +24,10 @@ class Landmark:
         distance = math.hypot(*offset) if remaining is None else remaining
         if (old is None or math.dist(old,offset)>65 or (before is None)!=(remaining is None)
                 or (remaining is not None and abs(remaining-before)>85)):
-            self.best = min(distance, self.best if self.best is not None else distance)
+            if old is None and self.best is not None and distance - self.best >= 65.:
+                self.best = distance
+            else:
+                self.best = min(distance, self.best if self.best is not None else distance)
             return 0.
         if remaining is not None and (math.dist(old,offset)<3 or remaining>=before):
             return 0.
