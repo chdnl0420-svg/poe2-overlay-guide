@@ -168,7 +168,7 @@ class WaystoneSupply:
             self._tier = tier
             self._reset()
 
-    def _reset(self):
+    def _reset(self, *, keep_bag=False):
         self.closing_shop = False
         self.stash_at = self.device_at = -math.inf
         self.stash_seen = self.device_seen = self.received = 0
@@ -180,7 +180,8 @@ class WaystoneSupply:
         self.verified_body = None
         self.stash_tab_offer = self.stash_tab_ack = None
         self.seen_shop_tiers = {}
-        self.bag_readings = {}
+        if not keep_bag:
+            self.bag_readings = {}
         self._unsent_receipt = None
 
     def shop_opened(self, zone, captured):
@@ -225,7 +226,7 @@ class WaystoneSupply:
             self.armed_at = -math.inf
             return ()
         if type(bag_t1) is int and bag_t1 > 0:
-            self._reset()
+            self._reset(keep_bag=True)
             return ()
         if screen == "atlas" and slot_empty is False:
             self.device_at = -math.inf
@@ -358,7 +359,7 @@ def _bag_stock(reader, frame, cursor, desired=1, supply=None):
     free = 60-len(occupied)
     if desired != 1:
         points = occupied
-    if supply is not None and (desired != 1 or len(points) > 1):
+    if supply is not None:
         current = {}
         for y,y2 in zip(ys,ys[1:]):
             for x,x2 in zip(xs,xs[1:]):
@@ -367,7 +368,7 @@ def _bag_stock(reader, frame, cursor, desired=1, supply=None):
                     tile = raw[y+6:y2-6,x+6:x2-6]
                     current[center] = cv2.resize(tile,(16,16),interpolation=cv2.INTER_AREA).tobytes()
         if cursor:
-            cell = next((p for p in current if max(abs(a-b) for a,b in zip(cursor,p)) <= 5),None)
+            cell = next((p for p in current if max(abs(a-b) for a,b in zip(cursor,p)) <= 6),None)
             if cell:
                 value = _inspected_item(reader,frame,cursor)
                 if value is not None:
@@ -703,15 +704,16 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         return scene
     if screen == "stash" and "personal" in scene.signals:
         alternatives = tuple(t for t in scene.targets if t.name in ("close","tab","unread")) if not chat else ()
+        kept = alternatives if not chat else tuple(t for t in scene.targets if t.name == "close")
         def with_options(extra=()):
-            return tuple(dict.fromkeys((*extra,*alternatives)))
+            return tuple(dict.fromkeys((*extra,*kept)))
         slot = stash_tier_slot(reader.original,supply.tier,reader,cursor)
         count = slot[1] if slot else stash_t1_count(reader.original) if supply.tier == 1 else None
         if count is not None and count > 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=count,map_tab_active=True)
             if bag:
-                return replace(scene,targets=alternatives if not chat else tuple(t for t in scene.targets if t.name=="close"))
+                return replace(scene,targets=kept)
             point = slot[0]
             acknowledged = supply.stash_tab_ack
             if slot[2] or (acknowledged and acknowledged[:2] == (zone,supply.tier) and 0 <= captured-acknowledged[2] <= 20.):
@@ -733,7 +735,7 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             if bag is None and bag_points:
                 return replace(scene,targets=with_options(Target("unread",p) for p in bag_points))
             if supply.stash_at == captured:
-                return replace(scene,targets=alternatives if not chat else tuple(t for t in scene.targets if t.name=="close"),
+                return replace(scene,targets=kept,
                                signals=scene.signals+(("supply_empty_t1",) if supply.tier==1 else ())+("supply_empty_tier",))
             if bag is None or bag==0:
                 return replace(scene,targets=alternatives)

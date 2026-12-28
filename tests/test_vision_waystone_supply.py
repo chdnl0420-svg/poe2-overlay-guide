@@ -740,3 +740,67 @@ def test_doryani_target_detects_narrow_and_edge_nameplates_and_exposes_closed_hu
     ambiguous_frame, ambiguous_reader = make_plate([(748, 174, 21), (847, 312, 20)])
     assert doryani_target(ambiguous_frame, ambiguous_reader) is None
 
+
+def test_single_t1_bag_waystone_caches_tile_stamp_and_preserves_stash_close_on_chat_move(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod, vision_score_scene as sc, vision_session as sess
+
+    frame = np.full((576, 960, 3), 42, np.uint8)
+    frame[402:404, 7:306] = 95
+    frame[320:440, 650:910] = 0
+    xs = np.arange(650, 910, 20)
+    ys = np.arange(320, 440, 20)
+    point = (660, 330)
+    frame[324:335, 654:665] = 150
+    monkeypatch.setattr(sc, "_grid_axis", lambda a, b, c, n: xs if n == 12 else ys)
+    monkeypatch.setattr(sc, "_tier_marks", lambda *unused: (point,))
+    monkeypatch.setattr(mod, "stash_tier_slot", lambda *a: ((41, 97), 0, None))
+    monkeypatch.setattr(mod, "_stash_contents", lambda *a: ((34, 220),))
+
+    reader = SimpleNamespace(
+        frame=frame,
+        original=frame,
+        item_tier=lambda _, pt: 1 if max(abs(pt[0] - point[0]), abs(pt[1] - point[1])) <= 6 else 0,
+        region=lambda *a: [],
+    )
+    supply = WaystoneSupply(tmp_path)
+    assert mod._bag_stock(reader, frame, point, 1, supply)[:2] == (1, 59)
+    assert mod._bag_stock(reader, frame, (294, 35), 1, supply) == (1, 59, ())
+
+    close = sc.Target("close", (294, 35))
+    stash = sc.Scene("stash", (close,), signals=("personal", "bag_marked"))
+    seen_hover = mod.observe_supply_scene(supply, reader, frame, stash, point, "채팅 입력창", True, ZONE, 1.)
+    assert seen_hover.targets == (close,)
+    seen_close = mod.observe_supply_scene(supply, reader, frame, stash, (294, 35), "채팅 입력창", True, ZONE, 2.)
+    assert seen_close.targets == (close,)
+
+    views = iter((seen_hover, seen_close))
+    sent = []
+    offer = SimpleNamespace(screen="stash", action=sc.Option("click", point=(294, 35), label="close"))
+    assert sess._score_ui(
+        offer,
+        {"client": (0, 0, 960, 576)},
+        lambda: next(views),
+        lambda cmd, params: sent.append((cmd, params["x"], params["y"])) or {"ok": True},
+    )
+    assert sent == [("mouse_curve", 294, 35), ("click", 294, 35)]
+
+    atlas_scene = sc.Scene("atlas", (sc.Target("stone", point), sc.Target("close", (600, 20))), signals=("selected", "slot_empty"))
+    assert mod.observe_supply_scene(supply, reader, frame, atlas_scene, point, "", True, ZONE, 3.) == atlas_scene
+    assert mod._bag_stock(reader, frame, (294, 35), 1, supply) == (1, 59, ())
+
+    frame[324:335, 654:665] = 180
+    assert mod._bag_stock(reader, frame, (294, 35), 1, supply) == (None, 59, (point,))
+    miss_empty = mod.observe_supply_scene(supply, reader, frame, stash, (294, 35), "채팅 입력창", True, ZONE, 4.)
+    assert close in miss_empty.targets and sc.Target("unread", point) in miss_empty.targets
+
+    monkeypatch.setattr(mod, "stash_tier_slot", lambda *a: ((41, 97), 1, True))
+    miss_stocked = mod.observe_supply_scene(supply, reader, frame, stash, (294, 35), "채팅 입력창", True, ZONE, 5.)
+    assert close in miss_stocked.targets and sc.Target("unread", point) in miss_stocked.targets
+
+    assert mod._bag_stock(reader, frame, point, 1, supply)[:2] == (1, 59)
+    supply.tier = 2
+    assert not supply.bag_readings
+
+
