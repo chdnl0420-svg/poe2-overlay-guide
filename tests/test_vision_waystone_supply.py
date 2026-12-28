@@ -686,3 +686,57 @@ def test_multiple_tier_marks_in_t1_bag_are_audited_once_per_unchanged_item(monke
     assert mod._bag_stock(reader,frame,points[1],1,supply)[0] == 1
     frame[324:335,654:665]=30
     assert mod._bag_stock(reader,frame,None,1,supply)[0] is None
+
+
+def test_doryani_target_detects_narrow_and_edge_nameplates_and_exposes_closed_hub_click(tmp_path):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime.vision_waystone_supply import WaystoneSupply, doryani_target
+    from play_runtime.vision_score_scene import Scene, Target, options
+
+    def make_plate(points):
+        frame = np.full((576, 960, 3), 78, np.uint8)
+        borders = set()
+        for cx, cy, width in points:
+            frame[cy - 6:cy + 7, cx - 19:cx + 20] = 18
+            left = cx - width // 2
+            frame[cy - 4:cy + 4, left:left + width] = 225
+            border_x = cx + width // 2 + 10
+            if border_x + 2 <= 960:
+                frame[cy - 4:cy + 4, border_x:border_x + 2] = 210
+                borders.add((cx, cy, border_x))
+
+        def region(_img, box, _scale):
+            bx0, by0, bx1, by1 = box
+            hits = []
+            for cx, cy, _w in points:
+                if bx0 <= cx <= bx1 and by0 <= cy <= by1:
+                    noisy = any(px == cx and py == cy and bx1 > border_x for px, py, border_x in borders)
+                    hits.append(dict(text="도리아니1" if noisy else "도리아니", x=4, y=2, w=max(8, bx1 - bx0 - 8), h=10))
+            return hits
+
+        return frame, SimpleNamespace(frame=frame, original=frame, region=region)
+
+    for expected, blob_w in (((748, 174), 21), ((774, 411), 24), ((847, 312), 20), ((85, 210), 21)):
+        frame, reader = make_plate([(expected[0], expected[1], blob_w)])
+        cache = WaystoneSupply(tmp_path)
+        detected = doryani_target(frame, reader, cache=cache, captured=10.)
+        assert detected == expected
+        reader_cached = SimpleNamespace(
+            frame=frame,
+            original=frame,
+            region=lambda *_a: (_ for _ in ()).throw(AssertionError("cache miss")),
+        )
+        assert doryani_target(frame, reader_cached, cache=cache, captured=10.5) == expected
+        closed_hub = Scene("hideout", (Target("supply_vendor", detected),), inventory_closed=True,
+                           signals=("supply_seek_vendor",))
+        assert any(opt.kind == "click" and opt.label == "supply_vendor" and opt.point == detected
+                   for opt in options(closed_hub, ()))
+
+    open_inv = Scene("hideout", (Target("supply_vendor", (748, 174)),), inventory_closed=False,
+                     signals=("supply_seek_vendor",))
+    assert not any(opt.label == "supply_vendor" for opt in options(open_inv, ()))
+
+    ambiguous_frame, ambiguous_reader = make_plate([(748, 174, 21), (847, 312, 20)])
+    assert doryani_target(ambiguous_frame, ambiguous_reader) is None
+

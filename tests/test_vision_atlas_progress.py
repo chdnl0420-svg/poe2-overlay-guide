@@ -335,3 +335,67 @@ def test_atlas_icon_too_close_to_edges_is_not_classified():
     gray=np.zeros((576,960),np.uint8)
     for pt in ((0,120),(958,120),(208,0),(208,575)):
         assert _icon_pattern(gray,pt,12.) is None
+
+
+def test_covered_atlas_tree_title_and_close_button_stay_observable_without_false_positives(monkeypatch):
+    from play_runtime import vision_score_scene as vision, vision_atlas_mapping as mapping
+
+    frame = np.full((576, 960, 3), 92, np.uint8)
+    frame[6:150, 475:675] = 18
+    reader = vision.Reader()
+    reader.bind(frame, frame, 1.)
+    monkeypatch.setattr(mapping, "_detect_atlas_top_chrome", lambda *args: True)
+    monkeypatch.setattr(mapping, "_detect_inventory_panel_header", lambda *a, **k: False)
+    monkeypatch.setattr(vision, "_close_button", lambda *_args: None)
+
+    rows_3x = [row("아틀라", 44, 12, 25, 10)]
+    rows_4x = []
+    header_rows = []
+
+    def region(_f, box, scale):
+        if box == (420, 1, 540, 36) and scale == 4.:
+            return list(rows_4x)
+        if box == (410, 1, 540, 36) and scale == 3.:
+            return list(rows_3x)
+        if box == (0, 0, 960, 96) and scale == 2.:
+            return list(header_rows)
+        return []
+
+    monkeypatch.setattr(reader, "region", region)
+    observed = reader.read(frame, "hideout", "", None, False, False, private_hub=True)
+    assert observed is not None
+    assert observed.screen == "atlas_tree"
+    assert observed.targets == ()
+    assert set(observed.signals) == {"atlas_close_ready", "covered_title"}
+
+    progress = AtlasProgress()
+    progress.requested = True
+    progress._missing_since = 5.
+    kept = progress.panel(reader, frame, observed, None, "")
+    assert kept == observed
+    assert progress.requested is True
+    assert progress._missing_since is None
+    choice_labels = {(c.kind, c.label) for c in vision.options(kept, ())}
+    assert choice_labels == {("wait", ""), ("panel", "close_atlas_tree")}
+
+    assert reader.read(frame, "hideout", "", None, False, False, private_hub=False) is None
+    assert reader.read(frame, "town", "", None, False, False, private_hub=True) is None
+    assert reader.read(frame, "field", "", None, False, False, private_hub=True).screen == "field"
+    assert reader.read(frame, "field", "메뉴 또는 패널", None, False, False, private_hub=True) is None
+
+    bright = frame.copy()
+    bright[6:150, 475:675] = 95
+    assert reader.read(bright, "hideout", "", None, False, False, private_hub=True) is None
+
+    rows_3x[:] = [row("아틀", 44, 12, 18, 10)]
+    assert reader.read(frame, "hideout", "", None, False, False, private_hub=True) is None
+
+    rows_3x[:] = [row("아틀라", 44, 12, 25, 10), row("패시브 스킬 트리", 40, 12, 80, 10)]
+    assert reader.read(frame, "hideout", "", None, False, False, private_hub=True) is None
+
+    rows_3x[:] = [row("아틀라", 44, 12, 25, 10)]
+    header_rows[:] = [row("캐릭터 패시브 트리", 410, 14, 96, 12)]
+    assert progress.panel(reader, frame, observed, None, "") is None
+
+    reader.close()
+

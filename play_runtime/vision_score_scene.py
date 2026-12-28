@@ -339,6 +339,7 @@ def activation_point(frame, slot):
 _SCREENS = ("field", "town", "hideout", "atlas", "death", "waypoint", "stash")
 _TARGETS = ("button", "ring", "revive", "waypoint", "hideout", "device", "node", "unread",
             "stone", "activate", "close", "stash", "tab", "ladder", "loot", "inventory")
+_EXTRA_TARGETS = ("open_atlas_tree", "close_atlas_tree", "supply_vendor", "supply_shop", "buy_t1", "atlas_allocate")
 _KEYS = ("move_up", "move_down", "move_left", "move_right", "mouse_right", "dodge",
          "flask", *(f"skill_{i}" for i in range(1, 9)))
 _TYPES = ("wait", "play", "click", "hover", "transfer")
@@ -400,8 +401,10 @@ def options(scene, bound):
         landmark = (scene.inventory_closed and scene.screen in ("hideout","town")
                     and t.name in ("waypoint","device","ring","stash")
                     and 65 <= x < 895 and 60 <= y < 435)
+        vendor_plate = (scene.inventory_closed and scene.screen == "hideout"
+                        and t.name == "supply_vendor" and 65 <= x <= 890 and 45 <= y <= 435)
         inventory_close = scene.screen == "stash" and t.name == "close" and 929 <= x < 953 and 23 <= y < 54
-        if not (sidebar or landmark or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
+        if not (sidebar or landmark or vendor_plate or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "buy_t1": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
@@ -492,8 +495,9 @@ def tracked_point(action, before, after, scene):
     distance = np.linalg.norm(delta)
     x,y = action.point
     u,v = same[0]
+    y_min, y_max = (45, 436) if action.label == "supply_vendor" else (60, 435)
     if (scene.screen=="hideout" and scene.inventory_closed and action.label in ("device","stash","supply_vendor")
-            and 4<distance<=240 and 65<=x<895 and 65<=u<895 and 60<=y<435 and 60<=v<435):
+            and 4<distance<=240 and 65<=x<895 and 65<=u<895 and y_min<=y<y_max and y_min<=v<y_max):
         glyph=cv2.cvtColor(before[y-5:y+6,x-12:x+13],cv2.COLOR_BGR2GRAY)
         area=cv2.cvtColor(after[v-9:v+10,u-16:u+17],cv2.COLOR_BGR2GRAY)
         if glyph.std()>20 and cv2.minMaxLoc(cv2.matchTemplate(area,glyph,cv2.TM_CCOEFF_NORMED))[1]>=.73:
@@ -510,17 +514,21 @@ def tracked_point(action, before, after, scene):
 
 
 PRE_BAR_ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
-ACTION_DIM = PRE_BAR_ACTION_DIM + 1
-TARGET_SLICE = slice(len(_TYPES)+len(_KEYS),len(_TYPES)+len(_KEYS)+len(_TARGETS))
+EXTRA_ACTION_START = PRE_BAR_ACTION_DIM + 1
+ACTION_DIM = EXTRA_ACTION_START + len(_EXTRA_TARGETS)
+TARGET_SLICE = np.r_[len(_TYPES)+len(_KEYS):len(_TYPES)+len(_KEYS)+len(_TARGETS), EXTRA_ACTION_START:ACTION_DIM]
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
 _SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied")
 STATE_DIM = PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS) + 3
 
 
 def action_groups(vectors):
-    categorical = vectors[:, :len(_TYPES)+len(_KEYS)+len(_TARGETS)].copy()
+    base = len(_TYPES) + len(_KEYS) + len(_TARGETS)
+    categorical = vectors[:, :base].copy()
     movement = categorical[:, len(_TYPES):len(_TYPES)+4]
     movement[:] = movement.max(axis=1, keepdims=True)
+    if vectors.shape[1] > EXTRA_ACTION_START:
+        return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:ACTION_DIM]))
     return categorical
 
 
@@ -536,7 +544,9 @@ def features(frame, scene, choices, embedding, previous):
                       *(float(flag in scene.signals) for flag in COMBAT_SIGNALS),
                       float(scene.offset is not None),
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
-    actions = np.array([_action_vector(frame, opt) + [float(bool(aim_relation(opt,scene.bars)))]
+    actions = np.array([_action_vector(frame, opt)
+                        + [float(bool(aim_relation(opt,scene.bars))),
+                           *(float(opt.label == t) for t in _EXTRA_TARGETS)]
                         for opt in choices], np.float32)
     return state, actions
 
@@ -943,6 +953,27 @@ class Reader:
             self.ocr.close()
             self.ocr = None
 
+    def _covered_atlas_tree(self, frame):
+        rows = self.region(frame, (410, 1, 540, 36), 3.)
+        normalized = [("".join(r["text"].lower().split()), r) for r in rows]
+        if any("패시브" in t or "캐릭터" in t or "passive" in t for t, _ in normalized):
+            return None
+        matches = [
+            r for t, r in normalized
+            if len(t) >= 3 and "아틀라스스킬".startswith(t) and 35 <= r["x"] <= 95 and 6 <= r["y"] <= 22
+        ]
+        if len(matches) != 1:
+            return None
+        r = matches[0]
+        x0 = max(450, 410 + r["x"] + r["w"] - 2)
+        x1 = min(720, 410 + r["x"] + r["w"] + 190)
+        if x1 <= x0:
+            return None
+        tooltip = frame[6:150, x0:x1]
+        if tooltip.size == 0 or (cv2.cvtColor(tooltip, cv2.COLOR_BGR2GRAY) < 45).mean() < .65:
+            return None
+        return Scene("atlas_tree", (), signals=("atlas_close_ready", "covered_title"))
+
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None):
         if detail == "채팅 입력창":
             if kind == "hideout" and private_hub:
@@ -987,9 +1018,14 @@ class Reader:
                     close=_close_button(frame,(585,5,632,43))
                     if close:
                         return Scene("atlas_tree",(Target("close",close),),signals=("atlas_close_ready",))
-                if title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
+                elif title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
                     obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                     return self.atlas(frame, obs, cursor)
+                elif (kind == "hideout" and private_hub and detail in ("", "메뉴 또는 패널")
+                      and _close_button(frame, (585, 5, 632, 43)) is None):
+                    covered = self._covered_atlas_tree(frame)
+                    if covered is not None:
+                        return covered
             if kind == "hideout" and private_hub and detail in ("", "메뉴 또는 패널"):
                 close = _close_button(frame,(592,8,616,26))
                 if close:

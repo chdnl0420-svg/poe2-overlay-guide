@@ -336,6 +336,34 @@ def _should_allow_atlas_static_frozen_screen(live_snap, atlas_controller) -> boo
     )
 
 
+def _should_allow_score_hub_static_frozen_screen(
+    live_snap,
+    *,
+    score_run,
+    zone_kind: str,
+    frame,
+) -> bool:
+    if live_snap is None or score_run is None or zone_kind not in ("hideout", "town"):
+        return False
+    if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
+        return False
+    state_val = getattr(live_snap.state, "value", str(live_snap.state))
+    if not (
+        state_val == "frozen_screen"
+        and live_snap.reason_code == "frozen_world"
+        and live_snap.safe_for_window_calls
+    ):
+        return False
+    from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
+    from .vision_score_scene import _close_button
+    return bool(
+        _detect_atlas_top_chrome(frame, 576, 960)
+        or _close_button(frame, (592, 8, 616, 26)) is not None
+        or _detect_inventory_panel_header(frame, 576, 960, client_y=False)
+        or _detect_inventory_panel_header(frame, 576, 960, client_y=True)
+    )
+
+
 def _write_atlas_worker_heartbeats(
     bot,
     sample,
@@ -7613,7 +7641,18 @@ def _play(
                         in_static_atlas_ui = _should_allow_atlas_static_frozen_screen(
                             live_snap, atlas_controller
                         )
-                        if in_static_wp_ui or in_static_atlas_ui:
+                        _hub_zone_kind = str(
+                            getattr(zone_tracker, "log_zone_kind", "")
+                            or getattr(zone_tracker, "zone_kind", "")
+                            or ""
+                        )
+                        in_static_score_hub_ui = _should_allow_score_hub_static_frozen_screen(
+                            live_snap,
+                            score_run=score_run,
+                            zone_kind=_hub_zone_kind,
+                            frame=frame,
+                        )
+                        if in_static_wp_ui or in_static_atlas_ui or in_static_score_hub_ui:
                             release_held_inputs()
                             liveness.reset()
                         else:

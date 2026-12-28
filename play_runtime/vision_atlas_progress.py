@@ -188,6 +188,11 @@ class AtlasProgress:
                         rows.append(item)
         observation=self.observe(frame,rows,cursor,short_title=bool(close))
         if not observation.tree_open:
+            if (scene is not None and scene.screen == "atlas_tree" and "covered_title" in scene.signals
+                    and not any(_text(r) in {"패시브스킬트리", "캐릭터패시브트리", "passiveskilltree"}
+                                for r in header if r["y"] < 65)):
+                self._missing_since = None
+                return scene
             if scene is not None and scene.screen=="atlas" and "atlas" in scene.signals:
                 self.requested=False
                 self._missing_since=None

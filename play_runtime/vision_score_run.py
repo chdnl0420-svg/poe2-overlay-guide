@@ -1469,7 +1469,7 @@ class ScoreRun:
         adjustment = ()
         if scene.screen == "field" and scene.bars and self.combat.samples:
             names = [self._name(c) for c in choices]
-            aligned = vectors[:, -1]
+            aligned = vectors[:, PRE_BAR_ACTION_DIM]
             adjustment = (self.combat.values(names, aligned=aligned),)
         elif (scene.screen in self.interface.screens or
               (scene.screen=="field" and scene.targets and not scene.bars and "boss_visible" not in scene.signals)):

@@ -249,10 +249,10 @@ class ScorePolicy:
         error = expected - ((h @ self.weights) * a).sum(axis=1)
         credit = a
         if self.targets is not None:
-            identified = a[:,self.targets].any(axis=1)
-            credit = a.copy()
-            credit[identified] = 0.
-            credit[identified,self.targets] = a[identified,self.targets]
+            target_mask = np.zeros(a.shape[1], bool)
+            target_mask[self.targets] = True
+            identified = a[:, target_mask].any(axis=1)
+            credit = np.where(identified[:, None], np.where(target_mask, a, 0.), a)
         norm = np.maximum(1., (a * credit).sum(axis=1) * (h * h).sum(axis=1))
         lower = np.minimum(-1.,scores / 4.)
         delta = (.19 / len(rows)) * credit * (np.clip(error, lower, 1.) / norm)[:, None]
@@ -313,7 +313,14 @@ class ScorePolicy:
             if (not add_context and width not in (self.state_dim,previous_dim)) or width > self.state_dim:
                 raise ValueError("incompatible policy")
             action_width = data["arr_1"].shape[1]
-            if action_width not in (self.action_dim,previous_action_dim) or action_width > self.action_dim:
+            allowed_actions = {self.action_dim}
+            if isinstance(previous_action_dim, (tuple, list, set)):
+                allowed_actions.update(previous_action_dim)
+            elif previous_action_dim is not None:
+                allowed_actions.add(previous_action_dim)
+                if previous_action_dim + 1 < self.action_dim:
+                    allowed_actions.add(previous_action_dim + 1)
+            if action_width not in allowed_actions or action_width > self.action_dim:
                 raise ValueError("incompatible actions")
             def actions(matrix):
                 return np.pad(matrix,((0,0),(0,self.action_dim-action_width)))

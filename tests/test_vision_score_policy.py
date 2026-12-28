@@ -314,3 +314,102 @@ def test_multistep_outcome_updates_preceding_actions_without_crossing_a_gap_or_r
         fresh=ScorePolicy(tmp_path/str(score),3,4,seed=29)
         fresh.update(n,a[2],score,None,None)
         assert fresh.learn_terminal()==0
+
+
+def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_reverse_preference(tmp_path):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import (
+        ACTION_DIM,
+        PRE_BAR_ACTION_DIM,
+        STATE_DIM,
+        TARGET_SLICE,
+        Scene,
+        Target,
+        action_groups,
+        features,
+        options,
+    )
+
+    assert PRE_BAR_ACTION_DIM == 42
+    assert STATE_DIM == 186
+    assert ACTION_DIM == 49
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    hub = Scene(
+        "hideout",
+        (Target("device", (420, 220)), Target("supply_vendor", (748, 174))),
+        inventory_closed=True,
+        signals=("atlas_check_available", "supply_seek_vendor"),
+    )
+    hub_opts = options(hub, ())
+    state, mat = features(frame, hub, hub_opts, [.05] * 96, None)
+    assert mat.shape[1] == 49
+    open_idx = next(i for i, o in enumerate(hub_opts) if o.label == "open_atlas_tree")
+    vendor_idx = next(i for i, o in enumerate(hub_opts) if o.label == "supply_vendor" and o.duration == .58)
+    device_idx = next(i for i, o in enumerate(hub_opts) if o.label == "device" and o.duration == .58)
+    wait_idx = next(i for i, o in enumerate(hub_opts) if o.kind == "wait")
+
+    assert mat[open_idx, 43] == 1. and not mat[open_idx, 44:49].any()
+    assert mat[vendor_idx, 45] == 1.
+    groups = action_groups(mat)
+    assert not np.array_equal(groups[open_idx], groups[wait_idx])
+    assert not np.array_equal(groups[vendor_idx], groups[device_idx])
+
+    tree_scene = Scene("atlas_tree", (Target("atlas_allocate", (400, 210)),), signals=("atlas_close_ready",))
+    tree_opts = options(tree_scene, ())
+    _, tree_mat = features(frame, tree_scene, tree_opts, [.05] * 96, None)
+    close_tree_idx = next(i for i, o in enumerate(tree_opts) if o.label == "close_atlas_tree")
+    alloc_idx = next(i for i, o in enumerate(tree_opts) if o.label == "atlas_allocate" and o.duration == .58)
+    assert tree_mat[close_tree_idx, 44] == 1.
+    assert tree_mat[alloc_idx, 48] == 1.
+
+    dialog_scene = Scene("vendor_dialog", (Target("supply_shop", (520, 500)),))
+    dialog_opts = options(dialog_scene, ())
+    _, dialog_mat = features(frame, dialog_scene, dialog_opts, [.05] * 96, None)
+    shop_idx = next(i for i, o in enumerate(dialog_opts) if o.label == "supply_shop" and o.duration == .58)
+    assert dialog_mat[shop_idx, 46] == 1.
+
+    vendor_scene = Scene("vendor", (Target("buy_t1", (188, 161)),))
+    vendor_opts = options(vendor_scene, ())
+    vendor_state, vendor_mat = features(frame, vendor_scene, vendor_opts, [.05] * 96, None)
+    buy_idx = next(i for i, o in enumerate(vendor_opts) if o.label == "buy_t1")
+    assert vendor_mat[buy_idx, 47] == 1.
+
+    for legacy_dim in (42, 43):
+        root = tmp_path / f"legacy_{legacy_dim}"
+        rl_dir = root / "score_rl"
+        legacy = ScorePolicy(rl_dir, STATE_DIM, legacy_dim, seed=21)
+        legacy_actions = mat[:, :legacy_dim]
+        legacy.update(state, legacy_actions[device_idx], .8, state, legacy_actions)
+        legacy.save()
+        expected_vals = legacy.values(state, legacy_actions)
+
+        resumed = ScoreRun(root, SimpleNamespace(), f"resume_{legacy_dim}")
+        try:
+            assert resumed.policy.updates == legacy.updates
+            assert not resumed.policy.weights[:, 43:49].any()
+            neutral_mat = mat.copy()
+            neutral_mat[:, 43:49] = 0.
+            np.testing.assert_allclose(resumed.policy.values(state, neutral_mat), expected_vals, atol=1e-6)
+            assert resumed.policy.replay[-1][1].shape == (49,)
+            assert resumed.policy.replay[-1][4].shape == (len(hub_opts), 49)
+        finally:
+            resumed.close()
+
+    for sign in (1., -1.):
+        pol = ScorePolicy(tmp_path / f"sign_{sign}", STATE_DIM, ACTION_DIM, seed=15,
+                          group_by=action_groups, targets=TARGET_SLICE)
+        before_hub = pol.probabilities(state, mat)
+        before_device_val = float(pol.values(state, mat)[device_idx])
+        for _ in range(20):
+            pol.update(state, mat[open_idx], sign * 1.0, None, None)
+            pol.update(state, mat[vendor_idx], sign * 1.0, None, None)
+            pol.update(vendor_state, vendor_mat[buy_idx], sign * 1.0, None, None)
+        after_hub = pol.probabilities(state, mat)
+        after_vendor = pol.probabilities(vendor_state, vendor_mat)
+        assert sign * (after_hub[open_idx] - before_hub[open_idx]) > .05
+        assert sign * (after_hub[vendor_idx] - before_hub[vendor_idx]) > .05
+        assert abs(float(pol.values(state, mat)[device_idx]) - before_device_val) < 1e-6
+        assert sign * (after_vendor[buy_idx] - .5) > .15
+

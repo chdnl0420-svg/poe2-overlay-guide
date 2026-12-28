@@ -97,30 +97,41 @@ def _unique_point(rows, names, bounds):
 
 
 def doryani_target(frame, reader, cache=None, captured=0.):
+    if frame is None or frame.ndim != 3 or frame.shape[0] < 450 or frame.shape[1] < 910:
+        return None
     names = {"도리아니", "doryani"}
     point = None
-    candidates = set()
+    candidates = {}
     views = [frame]
     if frame is getattr(reader,"frame",None) and reader.original is not None and reader.original.shape[0]>576:
         views.append(cv2.resize(reader.original,(960,576),interpolation=cv2.INTER_AREA))
     for view in views:
-        area = view[41:380,100:846]
+        if view.ndim != 3 or view.shape[0] < 450 or view.shape[1] < 910:
+            continue
+        area = view[41:430,70:885]
         ink = cv2.inRange(cv2.cvtColor(area,cv2.COLOR_BGR2HSV),(0,0,104),(180,98,255))
         blobs = cv2.morphologyEx(ink,cv2.MORPH_CLOSE,np.ones((3,5),np.uint8))
         for left,top,w,h,n in cv2.connectedComponentsWithStats(blobs)[2][1:]:
-            if not (23<=w<=35 and 7<=h<=12 and n>.42*w*h):
+            if not (20<=w<=35 and 7<=h<=12 and n>.42*w*h):
                 continue
-            x,y = int(100+left+w//2),int(41+top+h//2)
-            plate = cv2.cvtColor(view[y-6:y+7,x-19:x+20],cv2.COLOR_BGR2GRAY)
+            x,y = int(70+left+w//2),int(41+top+h//2)
+            if not (65<=x<=890 and 45<=y<=435):
+                continue
+            crop = view[y-6:y+7,x-19:x+20]
+            if crop.shape[:2] != (13,39):
+                continue
+            plate = cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
             if min((plate[:2]<64).mean(),(plate[-3:-1]<64).mean())>=.82 and np.count_nonzero(plate>125)>=16:
-                candidates.add((x,y))
-    for x,y in sorted(candidates):
+                half = int(w//2 + (8 if w<24 else 9))
+                candidates[(x,y)] = max(candidates.get((x,y),0),half)
+    for (x,y),half in sorted(candidates.items()):
         if len(candidates) == 1 and cache is not None and cache.vendor_plate is not None:
             at,old,template = cache.vendor_plate
             if (0 <= captured-at <= .75 and old==(x,y)
                     and np.array_equal(template,frame[y-6:y+7,x-19:x+20])):
                 return old
-        lines = [reader.region(frame,(x-23,y-7,x+23,y+7),scale) for scale in (3.,4.)]
+        box = (max(0,x-half),max(0,y-7),min(frame.shape[1],x+half),min(frame.shape[0],y+7))
+        lines = [reader.region(frame,box,scale) for scale in (3.,4.)]
         if any(len(line)!=1 for line in lines):
             continue
         labels = {"".join(line[0]["text"].split()).casefold() for line in lines}

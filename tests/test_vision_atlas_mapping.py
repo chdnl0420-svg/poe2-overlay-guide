@@ -1860,6 +1860,54 @@ def test_hud_passes_real_plaza_measured_margins_and_blocks_loading_or_dark_death
     assert bot.is_active_ingame_hud_bgr(dark_death) is False
 
 
+def test_score_hub_static_frozen_screen_recovers_only_for_open_hub_panels(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import vision_session, vision_score_scene, vision_atlas_mapping
+    from play_runtime.vision_liveness import LivenessState
+
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    snap_frozen = SimpleNamespace(
+        state=LivenessState.FROZEN_SCREEN,
+        reason_code="frozen_world",
+        safe_for_window_calls=True,
+    )
+    snap_hung = SimpleNamespace(
+        state=LivenessState.FROZEN_SCREEN,
+        reason_code="game_hung",
+        safe_for_window_calls=False,
+    )
+    score_run = object()
+
+    state = {"chrome": False, "close": None, "inv": False}
+    monkeypatch.setattr(vision_atlas_mapping, "_detect_atlas_top_chrome", lambda *_a: state["chrome"])
+    monkeypatch.setattr(vision_score_scene, "_close_button", lambda *_a: state["close"])
+    monkeypatch.setattr(vision_atlas_mapping, "_detect_inventory_panel_header", lambda *_a, **_k: state["inv"])
+
+    assert vision_session._should_allow_score_hub_static_frozen_screen(
+        snap_frozen, score_run=score_run, zone_kind="hideout", frame=frame
+    ) is False
+
+    for key, val in (("chrome", True), ("close", (604, 16)), ("inv", True)):
+        state = {"chrome": False, "close": None, "inv": False}
+        state[key] = val
+        for hub_kind in ("hideout", "town"):
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=score_run, zone_kind=hub_kind, frame=frame
+            ) is True
+        for non_hub in ("field", "combat", "unknown", ""):
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=score_run, zone_kind=non_hub, frame=frame
+            ) is False
+        assert vision_session._should_allow_score_hub_static_frozen_screen(
+            snap_frozen, score_run=None, zone_kind="hideout", frame=frame
+        ) is False
+        assert vision_session._should_allow_score_hub_static_frozen_screen(
+            snap_hung, score_run=score_run, zone_kind="hideout", frame=frame
+        ) is False
+
+
+
 
 
 
