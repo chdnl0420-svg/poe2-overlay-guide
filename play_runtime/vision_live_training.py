@@ -17,8 +17,11 @@ def _judge():
 
 
 def _local_judge():
-    from . import vision_local_judge
-    return vision_local_judge
+    try:
+        from . import vision_local_judge
+        return vision_local_judge
+    except ImportError:
+        return None
 
 
 def _safe_file(path: Path) -> bool:

@@ -95,12 +95,6 @@ class VisionActivityRecorderTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        find_log_patcher = patch(
-            "play_runtime.vision_town_recording._find_log_path",
-            return_value=None,
-        )
-        find_log_patcher.start()
-        self.addCleanup(find_log_patcher.stop)
 
     def _clean_headers(self):
         state = MagicMock()
@@ -272,78 +266,6 @@ class VisionActivityRecorderTests(unittest.TestCase):
         saved_map = _read_saved_frame(rec, row_map["frame"])
         self.assertFalse(saved_map[240:, :448].any())
         self.assertGreater(int(saved_map[112:224, 224:432].mean()), 100)
-
-    def test_town_recorder_waypoint_verified_signal_uses_feature_detection_and_masked_frame(self):
-        frame = _make_safe_frame(165)
-        frame[:96, :] = (230, 180, 40)
-        frame[240:, :448] = (200, 120, 40)
-
-        calls = []
-        layout_seen = []
-        menu_seen = []
-
-        class FeatureAwareTownRecorder:
-            def __init__(self, root):
-                self.root = root
-
-            def observe(self, frame, t, kind, actions, cursor, *, utc_ms=None, waypoint_verified=False):
-                calls.append((frame.copy(), kind, waypoint_verified, type(waypoint_verified)))
-                return {"zone": "Ziggurat", "target": None, "quest_target": None}
-
-        header_state = MagicMock()
-        header_state.visible_panels = {"waypoint"}
-        layout_ok = {"val": True}
-        menu_ok = {"val": False}
-
-        def fake_layout(f):
-            layout_seen.append(bool(f[:96, :].any()))
-            return layout_ok["val"]
-
-        def fake_menu(f):
-            menu_seen.append(bool(f[:96, :].any()))
-            return menu_ok["val"]
-
-        with _FakeTownModule(FeatureAwareTownRecorder), patch(
-            "ui_header_detector.detect_ui_headers", return_value=header_state
-        ), patch("play_runtime.panels.waypoint_layout", side_effect=fake_layout), patch(
-            "play_runtime.story_travel.waypoint_menu", side_effect=fake_menu
-        ):
-            rec = ActivityRecorder(self.root)
-            self.addCleanup(rec.close)
-
-            self.assertIsNotNone(rec.observe(frame, 1.0, "waypoint", [], [0.55, 0.35], utc_ms=1000))
-            self.assertEqual(layout_seen, [True])
-            self.assertEqual(menu_seen, [])
-
-            layout_ok["val"] = False
-            menu_ok["val"] = True
-            self.assertIsNotNone(rec.observe(frame, 2.0, "waypoint", ["mouse_left"], [0.55, 0.35], utc_ms=2000))
-            self.assertEqual(len(layout_seen), 2)
-            self.assertEqual(menu_seen, [True])
-
-            menu_ok["val"] = False
-            self.assertIsNotNone(rec.observe(frame, 3.0, "waypoint", [], [0.55, 0.35], utc_ms=3000))
-
-            header_state.visible_panels = {"world"}
-            layout_ok["val"] = True
-            self.assertIsNotNone(rec.observe(frame, 4.0, "waypoint", ["mouse_left"], [0.55, 0.35], utc_ms=4000))
-
-            header_state.visible_panels = set()
-            layout_ok["val"] = True
-            self.assertIsNotNone(rec.observe(frame, 5.0, "waypoint", [], [0.55, 0.35], utc_ms=5000))
-
-            layout_count_before_town = len(layout_seen)
-            menu_count_before_town = len(menu_seen)
-            self.assertIsNotNone(rec.observe(frame, 6.0, "town", ["move_up"], [0.55, 0.50], utc_ms=6000))
-            self.assertEqual(len(layout_seen), layout_count_before_town)
-            self.assertEqual(len(menu_seen), menu_count_before_town)
-
-        self.assertEqual(len(calls), 6)
-        for received_frame, _, _, wp_type in calls:
-            self.assertIs(wp_type, bool)
-            self.assertFalse(received_frame[:96, :].any())
-            self.assertFalse(received_frame[240:, :448].any())
-        self.assertEqual([c[2] for c in calls], [True, True, False, False, False, False])
 
     def test_town_recorder_waypoint_verified_opt_in_attribute_and_legacy_safety(self):
         frame = _make_safe_frame(165)

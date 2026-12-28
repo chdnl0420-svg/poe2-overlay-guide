@@ -1457,10 +1457,6 @@ public static class AgComputerUseNative
         if (File.Exists(Path.Combine(dir, "panel_hold.flag")))
             return false;
 
-        POINT cursor;
-        if (!GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y)
-            return false;
-
         if ((GetAsyncKeyState(0x02) & 0x8000) != 0)
             return false;
 
@@ -2035,24 +2031,7 @@ public static class AgComputerUseNative
     public static bool IsAttackCursorInAllowedCombatArea(int cx, int cy, int left, int top, int width, int height)
     {
         if (width < 320 || height < 200) return false;
-        if (cx < left + 5 || cx >= left + width - 5 || cy < top + 35 || cy >= top + height - 5) return false;
-        long dx = cx - left;
-        long dy = cy - top;
-        if (dy < 35) return false;
-        if (dx * 100L >= 10L * width && dx * 100L < 62L * width)
-        {
-            if (dy * 100L < 12L * height || dy * 100L > 80L * height) return false;
-            if (dx * 960L < 435L * width && dy * 576L >= 245L * height) return false;
-            return true;
-        }
-        if (dx * 100L >= 62L * width && dx * 100L <= 90L * width)
-        {
-            if (dy * 100L < 14L * height || dy * 100L > 78L * height) return false;
-            if (dx * 100L >= 82L * width && dy * 100L <= 36L * height) return false;
-            if (dx * 100L >= 80L * width && dy * 100L >= 70L * height) return false;
-            return true;
-        }
-        return false;
+        return cx >= left + 5 && cx < left + width - 5 && cy >= top + 35 && cy < top + height - 5;
     }
 
     private static bool SendVkVerified(ushort vk, bool keyUp)
@@ -3225,7 +3204,7 @@ function Handle-Action([string]$action, $p) {
       if ($holdMs -lt 5) { $holdMs = 5 } elseif ($holdMs -gt 200) { $holdMs = 200 }
       if ($btn -eq 'right' -and $hasPos -and ($p.PSObject.Properties.Name -contains 'aimed') -and $p.aimed) {
         $ok = [AgComputerUseNative]::ClickAimed($x,$y,$holdMs,$GameHwnd,$GamePid,$StateDir)
-        if (-not $ok) { return @{ ok = $false; error = 'AIM_CHANGED' } }
+        if (-not $ok) { return @{ ok = $false; error = 'INPUT_BLOCKED' } }
         return @{ ok = $true; rightDownMs = [AgComputerUseNative]::LastRightDownMs }
       }
       if (($p.PSObject.Properties.Name -contains 'ctrl') -and $p.ctrl) {

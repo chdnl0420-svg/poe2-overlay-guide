@@ -11,8 +11,6 @@ from play_runtime.poe2_build_calculator import (
     diagnose_offense_vs_defense,
     evaluate_upgrade_delta,
 )
-from play_runtime.vision_build_rl import recommend_build_focus
-from play_runtime.vision_trade_rl import score_trade_candidate_upgrade
 from mcp_server import Poe2GuideMCPServer, TOOL_DEFINITIONS
 
 
@@ -97,18 +95,12 @@ def test_upgrade_delta_and_offense_vs_defense_diagnosis() -> None:
     trap_eval = evaluate_upgrade_delta(base, glass_trap)
     assert trap_eval["recommend"] == "downgrade"
 
-    # 4th-axis trade helper integration
-    trade_eval = score_trade_candidate_upgrade(base, good_upgrade)
-    assert trade_eval["recommend"] == "upgrade"
-
-    # 5th-axis build diagnosis: low lightning res + high death rate -> need_defense
     diag_def = diagnose_offense_vs_defense(base, recent_death_rate=0.35, clear_speed_norm=0.7)
     assert diag_def["verdict"] == "need_defense"
     assert any("weak_resist" in r or "recent_death_rate_high" in r for r in diag_def["reasons"])
 
-    # Healthy defense + slow clear speed -> need_offense
     tanky = {**base, "life": 3200, "lightning_res_pct": 75, "chaos_res_pct": 30, "armour": 8000, "recovery_per_sec": 450}
-    diag_off = recommend_build_focus(tanky, recent_death_rate=0.0, clear_speed_norm=0.2)
+    diag_off = diagnose_offense_vs_defense(tanky, recent_death_rate=0.0, clear_speed_norm=0.2)
     assert diag_off["verdict"] == "need_offense"
 
 
@@ -208,8 +200,6 @@ def test_conversion_local_vs_global_skill_level_debuffs_and_ailments() -> None:
 
 def test_korean_and_english_item_text_upgrade_and_mcp(tmp_path: Path) -> None:
     from play_runtime.poe2_build_calculator import evaluate_item_text_upgrade, parse_poe2_mods_text
-    from play_runtime.vision_trade_rl import score_trade_item_text_upgrade
-    from play_runtime.vision_build_rl import evaluate_passive_mods_delta
 
     cur_bow = """아이템 종류: 활
 희귀도: 희귀
@@ -265,11 +255,6 @@ Adds 15 to 30 Cold Damage
     assert res["recommend"] == "upgrade"
     assert res["dps_delta_pct"] > 50.0
     assert res["ehp_delta_pct"] > 20.0
-
-    # 4th-axis & 5th-axis helpers
-    assert score_trade_item_text_upgrade(base_stats, cur_bow, cand_bow)["recommend"] == "upgrade"
-    pas = evaluate_passive_mods_delta(base_stats, "번개 저항 +10%", "투사체 피해 35% 증가\n번개 저항 +35%\n최대 생명력 +80")
-    assert pas["recommend"] == "upgrade"
 
     # MCP server live dispatch with current_item_text + candidate_item_text
     server = Poe2GuideMCPServer(base_dir=tmp_path)

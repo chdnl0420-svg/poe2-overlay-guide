@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from play_runtime.vision_meta_rl import META_AXES
 from play_runtime.vision_performance_events import (
     FAILURE_EVIDENCE,
+    META_AXES,
     SUCCESS_EVIDENCE_BY_AXIS,
     VisionPerformanceEventCollector,
     events_path,
@@ -586,139 +586,6 @@ def test_atlas_quest_and_map_clear_observations(tmp_path):
     assert cleared is not None
     assert cleared["outcome"] == "success"
     assert cleared["evidence"] == "map_clear"
-
-
-def test_async_evaluate_interval_only_if_changed_end_session_and_defensive_exceptions(tmp_path, monkeypatch):
-    mono = [1000.0]
-    wall = [1700002000.0]
-    calls = []
-    started_ev = threading.Event()
-    release_ev = threading.Event()
-
-    def slow_eval(root):
-        calls.append(Path(root))
-        started_ev.set()
-        release_ev.wait(timeout=2.0)
-
-    monkeypatch.setitem(
-        sys.modules,
-        "play_runtime.vision_performance_exam",
-        SimpleNamespace(evaluate=slow_eval),
-    )
-
-    collector = VisionPerformanceEventCollector(
-        tmp_path,
-        session_id="sess_eval_1",
-        pure_vision_ai=True,
-        active=True,
-        model_id="model_eval",
-        clock=lambda: wall[0],
-        mono_clock=lambda: mono[0],
-    )
-    assert collector.maybe_schedule_evaluate() is False
-    mono[0] += 120.0
-    assert collector.maybe_schedule_evaluate() is False
-
-    cond = stable_condition_hash(difficulty="t1", task="exit", area="zone_e")
-    collector.open_trial(axis="route_rl", condition=cond, trial_id="t_open_1")
-    t0 = time.monotonic()
-    scheduled = collector.maybe_schedule_evaluate()
-    assert scheduled is True
-    assert (time.monotonic() - t0) < 0.5
-    assert started_ev.wait(timeout=1.0)
-    release_ev.set()
-    collector.wait_for_evaluate(timeout=2.0)
-    assert calls == [tmp_path]
-
-    mono[0] += 30.0
-    wall[0] += 30.0
-    collector.open_trial(axis="combat_rl", condition=cond, trial_id="t_open_2")
-    assert collector.maybe_schedule_evaluate() is False
-
-    mono[0] += 35.0
-    wall[0] += 35.0
-    started_ev.clear()
-    release_ev.set()
-    assert collector.maybe_schedule_evaluate() is True
-    collector.wait_for_evaluate(timeout=2.0)
-    assert len(calls) == 2
-
-    assert collector.end_session(wait_timeout=2.0) != []
-    assert len(calls) == 3
-    rows = _read_rows(tmp_path)
-    final_by_tid = {r["trial_id"]: r for r in rows if r["outcome"] != "pending"}
-    assert final_by_tid["t_open_1"]["outcome"] == "unknown"
-    assert final_by_tid["t_open_1"]["evidence"] == "session_end"
-    assert final_by_tid["t_open_2"]["outcome"] == "unknown"
-    assert final_by_tid["t_open_2"]["evidence"] == "session_end"
-
-    assert collector.end_session(wait_timeout=2.0) == []
-    assert len(calls) == 3
-
-    def exploding_eval(_root):
-        raise RuntimeError("grader exploded")
-
-    monkeypatch.setitem(
-        sys.modules,
-        "play_runtime.vision_performance_exam",
-        SimpleNamespace(evaluate=exploding_eval),
-    )
-    collector2 = VisionPerformanceEventCollector(
-        tmp_path,
-        session_id="sess_eval_2",
-        pure_vision_ai=True,
-        active=True,
-        model_id="model_eval",
-        clock=lambda: wall[0],
-        mono_clock=lambda: mono[0],
-    )
-    collector2.open_trial(axis="route_rl", condition=cond, trial_id="t_boom_1")
-    collector2.end_session(wait_timeout=2.0)
-
-
-def test_end_to_end_integration_with_sibling_vision_performance_exam(tmp_path):
-    from play_runtime import vision_performance_exam
-
-    mono = [500.0]
-    wall = [1700003000.0]
-    collector = VisionPerformanceEventCollector(
-        tmp_path,
-        session_id="sess_e2e_1",
-        pure_vision_ai=True,
-        active=True,
-        model_id="ed23b488db07d5c1",
-        policy_id="pol_fixed_checkpoint_1",
-        clock=lambda: wall[0],
-        mono_clock=lambda: mono[0],
-    )
-    for idx in range(20):
-        tid = collector.note_exit_attempt_acked(
-            from_zone_key="act2_deshar",
-            from_zone_kind="field",
-            difficulty="tier_1",
-            attempt_key=f"e2e_exit_{idx}",
-        )
-        assert tid is not None
-        mono[0] += 1.0
-        wall[0] += 1.0
-        collector.observe_zone_state(
-            zone_key="act2_spires",
-            zone_kind="field",
-            trusted_transition=True,
-            deaths_delta=0,
-            transition_seq=idx + 1,
-        )
-        mono[0] += 1.0
-        wall[0] += 1.0
-
-    collector.end_session(wait_timeout=3.0)
-    latest = vision_performance_exam.read_summary(tmp_path)
-    assert latest["version"] == 1
-    assert latest["axes"]["route_rl"]["samples"] == 20
-    assert latest["axes"]["route_rl"]["successes"] == 20
-    assert latest["axes"]["route_rl"]["verdict"] == "baseline"
-    assert latest["axes"]["trade_craft_rl"]["samples"] == 0
-    assert latest["axes"]["build_research_rl"]["samples"] == 0
 
 
 def test_xp_flicker_and_training_subdir_and_nan_ts_defensive(tmp_path):

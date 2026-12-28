@@ -225,18 +225,6 @@ def test_weapon_set_1_and_2_separate_allocation_cap_guard_and_independent_ab(tmp
     assert "무기I 1" in line and "무기II 1" in line
 
 
-def test_vision_session_records_passive_research_status(tmp_path):
-    from play_runtime import vision_session
-
-    assert vision_session._PassiveBuildResearcher is not None
-    assert vision_session._summarize_passive_research is not None
-    diag = vision_session._SessionDiag(tmp_path, preview=False, practice=True)
-    diag.record_passive_research({"total": 2, "adopted": 1, "rolled_back": 1})
-    with diag._lock:
-        payload = diag._build_status_payload_locked()
-    assert payload["passive_research"] == {"total": 2, "adopted": 1, "rolled_back": 1}
-
-
 def test_exploration_mode_unlocks_strategy_freedom_while_keeping_hard_floors(tmp_path):
     researcher = PassiveBuildResearcher(root=tmp_path, exploration_mode=True, max_refund_nodes=5)
     allocs = tuple(PassiveNode(f"old_{i}", f"기존{i}", "utility") for i in range(5))

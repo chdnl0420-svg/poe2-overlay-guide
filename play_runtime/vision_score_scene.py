@@ -398,6 +398,8 @@ def options(scene, bound):
         x, y = t.point
         if t.name not in _ALLOWED.get(scene.screen, ()):
             continue
+        if not (12 <= x <= 947 and 12 <= y <= 563):
+            continue
         sidebar = (scene.screen == "waypoint" and t.name in ("hideout", "unread")
                    and 903 <= x <= 947 and 84 <= y <= 443)
         landmark = (scene.inventory_closed and scene.screen in ("hideout","town")
@@ -406,7 +408,7 @@ def options(scene, bound):
         vendor_plate = (scene.inventory_closed and scene.screen == "hideout"
                         and t.name == "supply_vendor" and 65 <= x <= 890 and 45 <= y <= 435)
         inventory_close = scene.screen == "stash" and t.name == "close" and 929 <= x < 953 and 23 <= y < 54
-        if not (sidebar or landmark or vendor_plate or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
+        if not (scene.inventory_closed or sidebar or landmark or vendor_plate or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "buy_t1": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
@@ -424,12 +426,11 @@ def options(scene, bound):
         targets = tuple(dict.fromkeys(targets))
         if isinstance(bound,dict) and bound.get("mouse_left")=="Freezing_Mark":
             for x,y in targets:
-                if 110<=x<595 and 90<=y<=442 and (x>=440 or y<240):
+                if 12 <= x <= 947 and 12 <= y <= 563:
                     choices.append(Option("play",("mouse_left",),(x,y)))
         projected = dict.fromkeys(aim_point(x,y) for x,y in targets)
-        visible = tuple((x,y) for x,y in projected if 110 <= x <= 755 and 90 <= y <= 442)
-        skill_points = tuple(dict.fromkeys((580,round(245+(y-245)*100./(x-480))) if x>=595 else (x,y)
-                                           for x,y in visible))
+        visible = tuple((x,y) for x,y in projected if 12 <= x <= 947 and 12 <= y <= 563)
+        skill_points = visible
         for key in _KEYS[4:]:
             if key not in bound:
                 continue
@@ -461,27 +462,7 @@ def options(scene, bound):
                 if "flask_empty" not in scene.signals:
                     choices.append(Option("play", (key,)))
             else:
-                choices.extend(Option("play", (key,), p) for p in visible if p[0] < 595)
-    if scene.screen=="field" and (scene.zones is not None or scene.frame is not None):
-        zones=scene.zones
-        frame_view=scene.frame
-        blocked=set()
-        for x,y in {c.point for c in choices if c.kind=="play" and c.point}:
-            if not (12<=x<=960-13 and 12<=y<=576-13):
-                blocked.add((x,y))
-                continue
-            if zones is not None:
-                masks=[zones.forbidden,zones.waypoint_mask]
-                if (x>=595 or x/960>=.62) and zones.attack_mask is not None:
-                    masks.append(zones.attack_mask)
-                if any(m[y-12:y+13,x-12:x+13].any() for m in masks):
-                    blocked.add((x,y))
-                    continue
-            if frame_view is not None and (
-                    vision_io_core.ground_label_at(frame_view,(x,y))
-                    or vision_io_core.waypoint_destination(frame_view,(x,y))):
-                blocked.add((x,y))
-        choices=[c for c in choices if c.kind!="play" or c.point not in blocked]
+                choices.extend(Option("play", (key,), p) for p in visible)
     return choices
 
 
@@ -528,21 +509,26 @@ def tracked_point(action, before, after, scene):
 PRE_BAR_ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
 EXTRA_ACTION_START = PRE_BAR_ACTION_DIM + 1
 EXTRA_TARGETS_END = EXTRA_ACTION_START + len(_EXTRA_TARGETS)
-ACTION_DIM = EXTRA_TARGETS_END + 1
-TARGET_SLICE = np.r_[len(_TYPES)+len(_KEYS):len(_TYPES)+len(_KEYS)+len(_TARGETS), EXTRA_ACTION_START:EXTRA_TARGETS_END]
+ROLE_ACTION_START = EXTRA_TARGETS_END + 1
+ROLE_ACTION_END = ROLE_ACTION_START + 4
+ACTION_DIM = ROLE_ACTION_END + 2
+TARGET_SLICE = np.r_[
+    len(_TYPES)+len(_KEYS):len(_TYPES)+len(_KEYS)+len(_TARGETS),
+    EXTRA_ACTION_START:EXTRA_TARGETS_END,
+    ROLE_ACTION_START:ROLE_ACTION_END,
+]
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
 _SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied")
 _HUB_SIGNALS = ("atlas_check_available", "atlas_checked")
 _FLASK_SIGNALS = ("flask_liquid", "flask_empty")
+_FIELD_STATE_SIGNALS = ("incomplete_map", "early_exit_pending")
 STATE_DIM = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS)
-             + len(_HUB_SIGNALS) + len(_FLASK_SIGNALS) + 1 + 3)
+             + len(_HUB_SIGNALS) + len(_FLASK_SIGNALS) + len(_FIELD_STATE_SIGNALS) + 1 + 3)
 
 
 def action_groups(vectors):
     base = len(_TYPES) + len(_KEYS) + len(_TARGETS)
     categorical = vectors[:, :base].copy()
-    movement = categorical[:, len(_TYPES):len(_TYPES)+4]
-    movement[:] = movement.max(axis=1, keepdims=True)
     if vectors.shape[1] > EXTRA_ACTION_START:
         return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END]))
     return categorical
@@ -550,6 +536,8 @@ def action_groups(vectors):
 
 def features(frame, scene, choices, embedding, previous):
     names = {t.name for t in scene.targets}
+    completed_map = scene.screen == "field" and ("map_cleared" in scene.signals or "complete" in scene.signals)
+    incomplete_map = scene.screen == "field" and not completed_map
     recoverable = (min(max(0., 1. - scene.life), max(0., float(scene.life_lost)))
                    if scene.screen == "field" and 0. < scene.life <= 1. else 0.)
     state = np.array([*embedding, *(float(name == scene.screen) for name in _SCREENS),
@@ -562,13 +550,23 @@ def features(frame, scene, choices, embedding, previous):
                       *(float(flag in scene.signals) for flag in COMBAT_SIGNALS),
                       *(float(flag in scene.signals) for flag in _HUB_SIGNALS),
                       *(float(flag in scene.signals) for flag in _FLASK_SIGNALS),
+                      float(incomplete_map),
+                      float("early_exit_pending" in scene.signals),
                       recoverable,
                       float(scene.offset is not None),
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
+    flask_need = max(0., 1. - scene.life) if 0. < scene.life < .95 else 0.
+    flask_full = float(scene.life >= .95)
     actions = np.array([_action_vector(frame, opt)
                         + [float(bool(aim_relation(opt,scene.bars))),
                            *(float(opt.label == t) for t in _EXTRA_TARGETS),
-                           float(aim_relation(opt,scene.bars) == "direct")]
+                           float(aim_relation(opt,scene.bars) == "direct"),
+                           float(incomplete_map and opt.label == "ring"),
+                           float(incomplete_map and opt.label == "button"),
+                           float(completed_map and opt.label == "ring"),
+                           float(scene.screen == "hideout" and opt.label == "ring"),
+                           flask_need if "flask" in opt.keys else 0.,
+                           flask_full if "flask" in opt.keys else 0.]
                         for opt in choices], np.float32)
     return state, actions
 
@@ -933,7 +931,7 @@ class Reader:
                 return match
             self.frontier_misses += 1
             if self.frontier_misses < 2:
-                return None
+                return self.frontier
         self.frontier = min(points,key=lambda p:np.linalg.norm(p),default=None)
         self.frontier_misses = 0
         return self.frontier
@@ -1056,7 +1054,7 @@ class Reader:
                     )
                     if purchase:
                         return "vendor"
-                if observed is None and _dialog_rows(self, frame):
+                if (observed is None or observed.screen == "hideout") and _dialog_rows(self, frame):
                     return "vendor_dialog"
             if observed is not None and observed.screen in allowed:
                 return observed.screen
@@ -1076,6 +1074,8 @@ class Reader:
             self._bag_tiers.update(bag_tiers)
 
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None):
+        if detail == "일시정지 메뉴 또는 대화창":
+            return None
         if detail == "채팅 입력창":
             if kind == "hideout" and private_hub:
                 from .vision_atlas_mapping import _detect_inventory_panel_header
@@ -1086,15 +1086,9 @@ class Reader:
                     if stash_border_only(frame,close):
                         return self.stash(frame,cursor)
             return None
-        if (detail in ("", "사망 화면", "생명력 확인 실패", "HUD 미감지","메뉴 또는 패널") and kind in ("combat", "field")
+        if (kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
-            if detail=="메뉴 또는 패널":
-                if frame is not self.frame:
-                    return None
-                hp="".join("".join(r["text"].split()) for r in self.region(frame,(15,425,110,452),4.))
-                if not re.fullmatch(r"생명력[:：]?0/[1-9][0-9,]*",hp):
-                    return None
             rows = self.region(frame, (410,375,560,455), 4.)
             matched = any("사망했습니다" in "".join(r["text"].split()) or
                           "you died" in r["text"].lower() for r in rows if r["y"] < 38)
@@ -1105,7 +1099,6 @@ class Reader:
                     p = 410 + round(row["x"] + row["w"]/2), 375 + round(row["y"] + row["h"]/2)
                     if 430 < p[0] < 542 and 414 < p[1] < 445:
                         return Scene("death", (Target("revive", p),))
-            if detail:
                 return None
         if kind in ("town", "hideout"):
             from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
@@ -1115,19 +1108,19 @@ class Reader:
                                 for row in self.region(frame, (420,1,540,36), 4.))
                 if title in ("순간이동", "waypoint", "teleport"):
                     return self.waypoint(frame, cursor)
-                if title=="아틀라스스킬" and kind=="hideout" and private_hub and detail in ("","메뉴 또는 패널"):
+                if title=="아틀라스스킬" and kind=="hideout" and private_hub:
                     close=_close_button(frame,(585,5,632,43))
                     if close:
                         return Scene("atlas_tree",(Target("close",close),),signals=("atlas_close_ready",))
                 if title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
                     obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                     return self.atlas(frame, obs, cursor)
-                if (kind == "hideout" and private_hub and detail in ("", "메뉴 또는 패널")
+                if (kind == "hideout" and private_hub
                         and _close_button(frame, (585, 5, 632, 43)) is None):
                     covered = self._covered_atlas_tree(frame)
                     if covered is not None:
                         return covered
-            if kind == "hideout" and private_hub and detail in ("", "메뉴 또는 패널"):
+            if kind == "hideout" and private_hub:
                 close = _close_button(frame,(592,8,616,26))
                 if close:
                     tab = self.region(frame,(571,26,622,51),4.)
@@ -1136,10 +1129,8 @@ class Reader:
             if top_chrome:
                 return None
             if any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
-                if private_hub and kind == "hideout" and detail in ("메뉴 또는 패널",""):
+                if private_hub and kind == "hideout":
                     return self.stash(frame,cursor)
-                return None
-            if detail:
                 return None
             offset = landmark_offset(self.original, "device" if private_hub else "waypoint") if frame is self.frame else None
             if kind == "hideout" and not private_hub:
@@ -1156,7 +1147,7 @@ class Reader:
                 supply = self.supply_position(self.original,offset) if frame is self.frame else None
                 hub = replace(hub,signals=("bag_unmarked",),supply_offset=supply)
             return replace(hub,inventory_closed=True,offset=offset)
-        if detail or kind not in ("field", "combat"):
+        if kind not in ("field", "combat"):
             return None
         scan=map_pool.submit(frontier_offsets,self.original) if atlas and map_pool and frame is self.frame else None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
@@ -1379,39 +1370,6 @@ class Reader:
                 continue
             targets.append(Target("unread",(x,y)))
         return targets
-
-    def recheck_activation(self, frame, detail, approved, approved_frame):
-        if (approved.screen != "atlas" or "inserted" not in approved.signals
-                or not self._matches_desired_tier(self.desired_tier)):
-            return None
-        confirmed = {str(s) for s in approved.signals if re.fullmatch(r"slot_tier_\d+",str(s))}
-        if ("slot_tier_one" in approved.signals and not self._matches_desired_tier(1)
-                or confirmed and confirmed != {f"slot_tier_{self.desired_tier}"}
-                or not confirmed and "slot_tier_one" not in approved.signals):
-            return None
-        current = self.read(frame,"hideout",detail,None,False,False,private_hub=True)
-        if current is None or current.screen != "atlas" or not {"selected","occupied"}.issubset(current.signals):
-            return None
-        slots = [target for target in approved.targets if target.name == "unread"]
-        if len(slots) != 1 or slots[0] not in current.targets:
-            return None
-        x,y = slots[0].point
-        if (not (10<=x<=942 and 9<=y<=556)
-                or any(getattr(p,"shape",None)!=(576,960,3) or p.dtype!=np.uint8 for p in (frame,approved_frame))):
-            return None
-        area = np.s_[y-9:y+20,x-10:x+18]
-        before,after = approved_frame[area].astype(np.int16),frame[area].astype(np.int16)
-        blue,green,red = (before-after).transpose(2,0,1)
-        bright = np.maximum(before.max(axis=2),after.max(axis=2))>85
-        if (np.abs(red).max()>5 or np.abs(blue+green).max()>10
-                or np.any(np.maximum(np.abs(blue),np.abs(green)) > np.where(bright,5,28))):
-            return None
-        def ink(patch):
-            return (patch.min(axis=2)>80) & (np.ptp(patch,axis=2)<35)
-        reference = ink(before)
-        if np.count_nonzero(reference)<20 or not np.array_equal(reference,ink(after)):
-            return None
-        return current
 
     def atlas(self, frame, obs, cursor):
         if frame is self.frame and not obs.atlas_node_selected and not obs.atlas_nodes:

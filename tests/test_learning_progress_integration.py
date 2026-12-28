@@ -107,8 +107,6 @@ class LearningProgressIntegrationTests(unittest.TestCase):
             "pending": 0,
         }
         self.api.session.run.return_value = "종료"
-        self.api.companions.run_companions.return_value = {}
-        self.api.companions.format_companion_lines.return_value = []
 
         modules = patch.dict(
             sys.modules,
@@ -117,15 +115,10 @@ class LearningProgressIntegrationTests(unittest.TestCase):
                 "play_runtime.vision_teacher": self.api.teacher,
                 "play_runtime.vision_judge": self.api.judge,
                 "play_runtime.vision_session": self.api.session,
-                "play_runtime.vision_companions": self.api.companions,
             },
         )
         modules.start()
         self.addCleanup(modules.stop)
-
-        comp_patch = patch.object(learning_page_mod, "vision_companions", self.api.companions)
-        comp_patch.start()
-        self.addCleanup(comp_patch.stop)
 
         self.page = LearningPage(lambda: False, self.root)
         self.page.resize(860, 640)
@@ -338,40 +331,17 @@ class LearningProgressIntegrationTests(unittest.TestCase):
             emit_and_pause("train_100", emit, "학습 진행 100% 학습 완료", cancel)
             return "학습 중지" if cancel.is_set() else "학습 완료"
 
-        def fake_companions(root, cancel, emit=None, *, log=None, **kwargs):
-            stage_calls.append("companions")
-            assert callable(emit), "run_companions must receive a progress emitter"
-            companion_steps = (
-                ("companion_ui_start", "UI 보조 시험 시작"),
-                ("companion_ui_done", "UI 보조 시험 완료"),
-                ("companion_nav_start", "이동 보조 시험 시작"),
-                ("companion_nav_skip", "이동 보조 시험 건너뜀"),
-                ("companion_quest_start", "퀘스트 보조 시험 시작"),
-                ("companion_quest_error", "퀘스트 보조 시험 오류"),
-            )
-            for step_name, msg in companion_steps:
-                if cancel.is_set():
-                    return {"cancelled": True}
-                emit_and_pause(step_name, emit, msg, cancel)
-            return {
-                "ui": {"status": "ran"},
-                "navigation": {"status": "skipped"},
-                "quest": {"status": "error", "error": "fake quest error"},
-            }
-
         self.api.teacher.grade.side_effect = fake_grade
         self.api.bridge.train_vision.side_effect = fake_train
-        self.api.companions.run_companions.side_effect = fake_companions
 
         page.vision_train.click()
         self._pump_events()
 
-        # Immediately on click, before the worker emits any progress, the bar must already be visible.
         self._assert_indeterminate_or_wait_state("click_immediate", forbidden_percents=(7, 35, 100))
 
         observed_steps: list[str] = []
         ui_snapshots: dict[str, str] = {}
-        total_expected_steps = 11
+        total_expected_steps = 5
 
         for _ in range(total_expected_steps):
             step = gate.wait_until_paused(self.app)
@@ -457,8 +427,7 @@ class LearningProgressIntegrationTests(unittest.TestCase):
             self.assertTrue(box_visible, f"_vision_progress_box flickered hidden on {msg!r}")
             self.assertTrue(bar_visible, f"vision_progress flickered hidden on {msg!r}")
 
-        # Genuine stage order: teacher -> neural training -> companion exams.
-        self.assertEqual(stage_calls, ["teacher", "train", "companions"])
+        self.assertEqual(stage_calls, ["teacher", "train"])
         self.assertEqual(
             observed_steps,
             [
@@ -467,12 +436,6 @@ class LearningProgressIntegrationTests(unittest.TestCase):
                 "api_grade_cap",
                 "train_35",
                 "train_100",
-                "companion_ui_start",
-                "companion_ui_done",
-                "companion_nav_start",
-                "companion_nav_skip",
-                "companion_quest_start",
-                "companion_quest_error",
             ],
         )
 
@@ -533,7 +496,6 @@ class LearningProgressIntegrationTests(unittest.TestCase):
 
         self.api.teacher.grade.side_effect = fake_grade
         self.api.bridge.train_vision.side_effect = fake_train
-        self.api.companions.run_companions.return_value = {}
 
         # Run 1: advance to 35%, then cancel via real toggle button click.
         page.vision_train.click()

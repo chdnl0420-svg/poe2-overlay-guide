@@ -18,7 +18,10 @@ def launch(tmp_path, monkeypatch, *, delay=0, denied=False, preview=False, busy=
     )
     monkeypatch.setattr(session, "_resolve_client_log_path", lambda **kwargs: log)
     monkeypatch.setattr(session, "_activate_game", _activate)
-    monkeypatch.setattr(session.ctypes, "windll", Mock())
+    windll_mock = Mock()
+    windll_mock.kernel32.GetTickCount.return_value = 10000
+    windll_mock.user32.GetLastInputInfo.return_value = 0
+    monkeypatch.setattr(session.ctypes, "windll", windll_mock)
     monkeypatch.setattr(session.demo, "_verify", Mock())
     monkeypatch.setattr(session.demo, "_activate", Mock(side_effect=session.demo._End("focus_failed")))
     env.focus_restore.return_value = not denied and not delay

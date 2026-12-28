@@ -1,12 +1,9 @@
 """Translate a single policy prediction into bounded, synchronous worker calls."""
 
 from collections import deque
-from dataclasses import dataclass
 import math
 from time import monotonic
 import uuid
-
-from . import vision_ranged
 
 
 _DIRECTIONS = ("up", "down", "left", "right")
@@ -21,153 +18,6 @@ _RATE_WINDOW_SECONDS = 1.0
 _HOLD_LEASE_MS = 350
 _HOLD_KEEP_INTERVAL = 0.12
 _CHANNEL_MAX_HOLD_SECONDS = 2.0
-_TOWN_PERMIT_KEY = "_vision_town_click_permit"
-_TOWN_PERMIT_TOKEN = object()
-_TOWN_WAYPOINT_CLOSE_POINT = (612, 32)
-_TOWN_WAYPOINT_CLOSE_POINTS = ((612, 32), (600, 15), (750, 25))
-_HEX_CHARS = frozenset("0123456789abcdef")
-
-
-@dataclass(frozen=True)
-class _TownClickPermit:
-    frame_id: int
-    client: tuple[int, int, int, int]
-    cursor: tuple[float, float]
-    point: tuple[int, int]
-    decision_id: str
-    kind: str
-    game_hwnd: int | None
-    _token: object
-
-
-def _is_hex64(value):
-    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_CHARS for ch in value)
-
-
-def clear_town_permit(shot):
-    if isinstance(shot, dict):
-        shot.pop(_TOWN_PERMIT_KEY, None)
-
-
-def attach_town_permit(shot, decision):
-    clear_town_permit(shot)
-    if not isinstance(shot, dict):
-        return None
-    if (
-        shot.get("ok") is not True
-        or shot.get("cropFallback") is not False
-        or shot.get("emergencyStopped")
-        or shot.get("nativeFatal")
-    ):
-        return None
-    frame_id = shot.get("frameId")
-    if type(frame_id) is not int:
-        return None
-    rect = shot.get("client")
-    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
-        return None
-    if any(type(n) is not int or abs(n) > 65535 for n in rect):
-        return None
-    x, y, w, h = rect
-    if w < 320 or h < 200:
-        return None
-    if getattr(decision, "allow", None) is not True:
-        return None
-    kind = getattr(decision, "kind", None)
-    if kind not in ("waypoint_open", "waypoint_select"):
-        return None
-    if getattr(decision, "actions", None) != ("mouse_left",):
-        return None
-    decision_id = getattr(decision, "decision_id", None)
-    if not isinstance(decision_id, str) or not decision_id:
-        return None
-    if not _is_hex64(getattr(decision, "model_sha256", None)):
-        return None
-    if not _is_hex64(getattr(decision, "exam_id", None)):
-        return None
-    if getattr(decision, "frame_id", None) != frame_id:
-        return None
-    cursor = getattr(decision, "cursor", None)
-    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
-        return None
-    u, v = cursor
-    if any(type(n) not in (int, float) for n in cursor):
-        return None
-    uf, vf = float(u), float(v)
-    if not (math.isfinite(uf) and math.isfinite(vf) and 0.0 <= uf <= 1.0 and 0.0 <= vf <= 1.0):
-        return None
-    expected_px = (
-        max(0, min(959, int(round(uf * 960)))),
-        max(0, min(575, int(round(vf * 576)))),
-    )
-    target_px = getattr(decision, "target_px", None)
-    verified_px = getattr(decision, "verified_px", None)
-    if (
-        not isinstance(target_px, (tuple, list))
-        or len(target_px) != 2
-        or tuple(target_px) != expected_px
-        or not isinstance(verified_px, (tuple, list))
-        or len(verified_px) != 2
-        or any(type(n) is not int for n in verified_px)
-    ):
-        return None
-    px, py = expected_px
-    if kind == "waypoint_open":
-        if not (65 < px < 895 and 95 < py < 444):
-            return None
-    else:
-        if not (45 < px < 908 and 76 < py < 469):
-            return None
-        if any(math.hypot(px - cx, py - cy) <= 28.0 for cx, cy in _TOWN_WAYPOINT_CLOSE_POINTS):
-            return None
-    dx, dy = round(uf * w), round(vf * h)
-    point = (x + dx, y + dy)
-    shot[_TOWN_PERMIT_KEY] = _TownClickPermit(
-        frame_id=frame_id,
-        client=(x, y, w, h),
-        cursor=(uf, vf),
-        point=point,
-        decision_id=decision_id,
-        kind=kind,
-        game_hwnd=shot.get("gameHwnd"),
-        _token=_TOWN_PERMIT_TOKEN,
-    )
-    return {"x": point[0], "y": point[1]}
-
-
-def _validate_town_permit(shot, prediction, frame):
-    if not isinstance(shot, dict):
-        return None
-    permit = shot.get(_TOWN_PERMIT_KEY)
-    if not isinstance(permit, _TownClickPermit) or permit._token is not _TOWN_PERMIT_TOKEN:
-        return None
-    if (
-        not hasattr(frame, "shape")
-        or not hasattr(frame, "dtype")
-        or frame.shape != (576, 960, 3)
-        or frame.dtype != "uint8"
-    ):
-        return None
-    if not isinstance(prediction, dict) or prediction.get("keys") != ["mouse_left"]:
-        return None
-    confidence = prediction.get("confidence")
-    if type(confidence) not in (int, float) or not math.isfinite(confidence) or not (.70 <= confidence <= 1):
-        return None
-    cursor = prediction.get("cursor")
-    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
-        return None
-    if any(type(n) not in (int, float) for n in cursor):
-        return None
-    if (float(cursor[0]), float(cursor[1])) != permit.cursor:
-        return None
-    if shot.get("frameId") != permit.frame_id:
-        return None
-    rect = shot.get("client")
-    if not isinstance(rect, (tuple, list)) or len(rect) != 4 or tuple(rect) != permit.client:
-        return None
-    if shot.get("gameHwnd") != permit.game_hwnd:
-        return None
-    return {"x": permit.point[0], "y": permit.point[1]}
 
 
 def _safe_walk_point(x, y, w, h):
@@ -226,27 +76,16 @@ def _resolve_point(prediction, shot, frame, *, sampled=None):
     x, y, w, h = rect
     if w < 320 or h < 200:
         return None, "invalid_client", False
-    if prediction.get("keys") == ["mouse_left"]:
-        town_point = _validate_town_permit(shot, prediction, frame)
-        if town_point is not None:
-            return town_point, "", False
     walk_only = isinstance(prediction.get("keys"), list) and is_walk_only(prediction["keys"])
-    if .10 <= u < .62 and .12 <= v <= .80:
-        dx, dy = round(u*w), round(v*h)
-        if not (dx*100 >= 62*w or dy < 35 or (dx*960 < 435*w and dy*576 >= 245*h)):
-            return {"x": x+dx, "y": y+dy}, "", False
-        if not walk_only:
-            if dx*100 >= 62*w:
-                permitted, _ = vision_ranged.validate_permit(shot, prediction, frame, sampled=sampled)
-                if permitted is not None:
-                    return permitted, "", True
-            return None, "cursor_masked", False
-    elif not walk_only:
-        if u >= .62:
-            permitted, _ = vision_ranged.validate_permit(shot, prediction, frame, sampled=sampled)
-            if permitted is not None:
-                return permitted, "", True
-        return None, "cursor_bounds", False
+    if not walk_only:
+        if not (0.02 <= u <= 0.98 and 0.02 <= v <= 0.98):
+            return None, "cursor_bounds", False
+        from .vision_atlas_mapping import _detect_inventory_panel_header, is_point_in_equipped_danger_zone
+        if any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True)):
+            if is_point_in_equipped_danger_zone(float(u), float(v)):
+                return None, "equipped_danger_zone_blocked", False
+        dx, dy = round(u * w), round(v * h)
+        return {"x": x + dx, "y": y + dy}, "", False
     return _safe_walk_point(x, y, w, h), "", False
 
 
@@ -341,97 +180,6 @@ def drop_reason(prediction, shot, frame, bindings):
         return "invalid_input"
 
 
-def extract_safe_walk_prediction(prediction, shot, frame, bindings):
-    if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
-            or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
-        return None
-    if not isinstance(prediction, dict):
-        return None
-    confidence = prediction.get("confidence")
-    if type(confidence) not in (int, float) or not math.isfinite(confidence) or not (.70 <= confidence <= 1):
-        return None
-    cursor = prediction.get("cursor")
-    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
-        return None
-    u, v = cursor
-    if any(type(n) not in (int, float) for n in cursor) or not (math.isfinite(u) and math.isfinite(v)):
-        return None
-    if not isinstance(shot, dict) or "client" not in shot:
-        return None
-    rect = shot["client"]
-    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
-        return None
-    if any(type(n) is not int or abs(n) > 65535 for n in rect):
-        return None
-    x, y, w, h = rect
-    if w < 320 or h < 200:
-        return None
-    keys = prediction.get("keys")
-    if not isinstance(keys, list) or not keys or any(type(k) is not str for k in keys):
-        return None
-    actions = set(keys)
-    if len(actions) != len(keys):
-        return None
-    if not (actions & _MOUSE_BUTTONS) or not (actions <= _ALLOWED_MIXED_KEYS):
-        return None
-    moves = [f"move_{d}" for d in _DIRECTIONS if f"move_{d}" in actions]
-    if not moves or not is_walk_only(moves):
-        return None
-    if not isinstance(bindings, dict):
-        return None
-    safe_point = _safe_walk_point(x, y, w, h)
-    plan, reason = _plan_or_reason(moves, bindings, safe_point)
-    if reason or not plan or any(item[0] != "walk_pulse" for item in plan):
-        return None
-    return dict(prediction, keys=moves)
-
-
-def extract_bounds_recovery_walk(prediction, shot, frame, bindings):
-    """Convert a repeatedly bounds-blocked click into a safe walk-only prediction (no mouse click)."""
-    if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
-            or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
-        return None
-    if not isinstance(prediction, dict):
-        return None
-    confidence = prediction.get("confidence")
-    if type(confidence) not in (int, float) or not math.isfinite(confidence) or not (.70 <= confidence <= 1):
-        return None
-    cursor = prediction.get("cursor")
-    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
-        return None
-    u, v = cursor
-    if any(type(n) not in (int, float) for n in cursor) or not (math.isfinite(u) and math.isfinite(v)):
-        return None
-    if not isinstance(shot, dict) or "client" not in shot:
-        return None
-    rect = shot["client"]
-    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
-        return None
-    if any(type(n) is not int or abs(n) > 65535 for n in rect):
-        return None
-    x, y, w, h = rect
-    if w < 320 or h < 200:
-        return None
-    if not isinstance(bindings, dict):
-        return None
-    du = float(u) - 0.5
-    dv = float(v) - 0.5
-    moves = []
-    if abs(dv) >= 0.08:
-        moves.append("move_down" if dv > 0 else "move_up")
-    if abs(du) >= 0.08:
-        moves.append("move_right" if du > 0 else "move_left")
-    if not moves:
-        moves = ["move_up"]
-    if not is_walk_only(moves):
-        return None
-    safe_point = _safe_walk_point(x, y, w, h)
-    plan, reason = _plan_or_reason(moves, bindings, safe_point)
-    if reason or not plan or any(item[0] != "walk_pulse" for item in plan):
-        return None
-    return dict(prediction, keys=moves)
-
-
 def _is_safe_channel_char(ch):
     return isinstance(ch, str) and len(ch) == 1 and (
         ("A" <= ch <= "Z" and ch not in "WASDXIC") or ("0" <= ch <= "9")
@@ -475,10 +223,6 @@ class VisionActions:
             raise ValueError("max_commands must be a positive integer")
         if type(window_seconds) not in (int, float) or not (0 < window_seconds < float("inf")):
             raise ValueError("window_seconds must be a positive finite number")
-        self._ready = {}
-        self._max_commands = max_commands
-        self._window_seconds = float(window_seconds)
-        self._dispatches = deque()
         self.last_drop_reason = ""
         self._owner = uuid.uuid4().hex
         self._seq = 0
@@ -493,7 +237,6 @@ class VisionActions:
         self._channel_sample = None
         self._channel_sample_end = 0.
         self.hold_deadline = None
-        self._channel_locked = None
         self.last_hold_was_keep = False
 
     @property
@@ -549,51 +292,8 @@ class VisionActions:
             self._clear_hold_state()
         return released
 
-    def is_click_on_cooldown(self, now=None):
-        t = monotonic() if now is None else now
-        until = self._ready.get("click", 0)
-        return type(until) in (int, float) and math.isfinite(until) and t < until
-
-    def has_ready_non_move(self, keys, now=None):
-        if not isinstance(keys, (list, tuple)):
-            return False
-        t = monotonic() if now is None else now
-        for name in keys:
-            if name in _MOVE_KEYS:
-                continue
-            group = "click" if name in _MOUSE_BUTTONS else name
-            until = self._ready.get(group, 0)
-            if not (type(until) in (int, float) and math.isfinite(until) and t < until):
-                return True
-        return False
-
-    def _prune(self, now):
-        while self._dispatches and now - self._dispatches[0] >= self._window_seconds:
-            self._dispatches.popleft()
-
-    def _has_budget(self, now, count):
-        self._prune(now)
-        return len(self._dispatches) + count <= self._max_commands
-
-    def _consume_slot(self, now):
-        self._prune(now)
-        if len(self._dispatches) >= self._max_commands:
-            return False
-        self._dispatches.append(now)
-        return True
-
     def release(self, worker):
         return self._release_hold(worker)
-
-    def _maybe_clear_channel_lock(self, prediction):
-        if self._channel_locked is None:
-            return
-        if not isinstance(prediction, dict):
-            return
-        keys = prediction.get("keys")
-        if isinstance(keys, list) and all(type(k) is str for k in keys):
-            if self._channel_locked not in keys:
-                self._channel_locked = None
 
     def step_sustained(
         self,
@@ -614,7 +314,6 @@ class VisionActions:
         hold_attempted = False
         dispatching = False
         try:
-            self._maybe_clear_channel_lock(prediction)
             if role_by_key is None:
                 roles = {}
             elif isinstance(role_by_key, dict):
@@ -665,21 +364,6 @@ class VisionActions:
                 self._release_hold(raw_release)
                 self.last_drop_reason = "invalid_sample"
                 return False
-            if self._held_attack_role == "channel":
-                still_channeling = (
-                    (self._held_attack_label == skill_name and skill_is_channel)
-                    or (self._held_attack_label == "mouse_right" and right_is_channel)
-                )
-                if (
-                    still_channeling
-                    and self._channel_started_at is not None
-                    and (now - self._channel_started_at) >= _CHANNEL_MAX_HOLD_SECONDS - 1e-9
-                ):
-                    capped_label = self._held_attack_label
-                    self._release_hold(raw_release)
-                    self._channel_locked = capped_label
-                    self.last_drop_reason = "channel_cap"
-                    return False
             if sampled_channel and sampled is self._channel_sample and now >= self._channel_sample_end:
                 self._release_hold(raw_release)
                 self.last_drop_reason = "channel_elapsed"
@@ -697,8 +381,6 @@ class VisionActions:
             desired_attack_role = ""
             attack_vks = {}
             oneshots = []
-            channel_locked_hit = False
-            cooldown_blocked = False
 
             if skill_is_channel:
                 ch = chr(codes[skill_name])
@@ -706,92 +388,45 @@ class VisionActions:
                     self._release_hold(raw_release)
                     self.last_drop_reason = "unsafe_binding"
                     return False
-                if self._channel_locked == skill_name:
-                    channel_locked_hit = True
-                else:
-                    attack_token = "channel:" + ch
-                    continuing = (
-                        self._held_attack == attack_token
-                        and self._held_attack_label == skill_name
-                        and self._held_attack_role == "channel"
-                    )
-                    if continuing or now >= self._ready.get(skill_name, 0):
-                        desired_attack = attack_token
-                        desired_attack_label = skill_name
-                        desired_attack_role = "channel"
-                        attack_vks[skill_name] = codes[skill_name]
-                    else:
-                        cooldown_blocked = True
+                attack_token = "channel:" + ch
+                desired_attack = attack_token
+                desired_attack_label = skill_name
+                desired_attack_role = "channel"
+                attack_vks[skill_name] = codes[skill_name]
             elif skill_name is not None:
                 item = plan_by_key.get(skill_name)
                 if item is not None:
-                    if now >= self._ready.get(item[2], 0):
-                        oneshots.append(item)
-                    else:
-                        cooldown_blocked = True
+                    oneshots.append(item)
 
             if right_is_sustained:
                 if not desired_attack:
-                    if right_is_channel and self._channel_locked == "mouse_right":
-                        channel_locked_hit = True
-                    else:
-                        continuing = (
-                            self._held_attack == "right"
-                            and self._held_attack_label == "mouse_right"
-                            and self._held_attack_role == right_role
-                        )
-                        if continuing or now >= self._ready.get("click", 0):
-                            desired_attack = "right"
-                            desired_attack_label = "mouse_right"
-                            desired_attack_role = right_role
-                            attack_vks["mouse_right"] = codes["mouse_right"]
-                        else:
-                            cooldown_blocked = True
+                    desired_attack = "right"
+                    desired_attack_label = "mouse_right"
+                    desired_attack_role = right_role
+                    attack_vks["mouse_right"] = codes["mouse_right"]
             elif "mouse_right" in actions and not desired_attack:
                 item = plan_by_key.get("mouse_right")
                 if item is not None:
-                    if now >= self._ready.get(item[2], 0):
-                        oneshots.append(item)
-                    else:
-                        cooldown_blocked = True
+                    oneshots.append(item)
 
             if "mouse_left" in actions:
                 item = plan_by_key.get("mouse_left")
                 if item is not None:
-                    if now >= self._ready.get(item[2], 0):
-                        oneshots.append(item)
-                    else:
-                        cooldown_blocked = True
+                    oneshots.append(item)
 
             if "dodge" in actions:
                 item = plan_by_key.get("dodge")
                 if item is not None:
-                    if now >= self._ready.get(item[2], 0):
-                        oneshots.append(item)
-                        desired_attack = desired_attack_label = desired_attack_role = ""
-                        attack_vks.clear()
-                    else:
-                        cooldown_blocked = True
+                    oneshots.append(item)
+                    desired_attack = desired_attack_label = desired_attack_role = ""
+                    attack_vks.clear()
 
             oneshots.sort(key=lambda item: (item[0], item[2] or ""))
-
-            has_right_exec = desired_attack == "right" or any(
-                a == "click" and p.get("button") == "right" for a, p, _, _ in oneshots
-            )
-            if used_ranged and not has_right_exec:
-                self._release_hold(raw_release)
-                self.last_drop_reason = "channel_locked" if channel_locked_hit else "cooldown"
-                return False
 
             wants_hold = bool(desired_dir or desired_attack)
             if not wants_hold and not oneshots:
                 self._release_hold(raw_release)
-                if channel_locked_hit:
-                    self.last_drop_reason = "channel_locked"
-                elif cooldown_blocked:
-                    self.last_drop_reason = "cooldown"
-                else:
-                    self.last_drop_reason = "invalid_plan"
+                self.last_drop_reason = "invalid_plan"
                 return False
 
             released_channel_start = None
@@ -847,26 +482,6 @@ class VisionActions:
                 self.last_hold_was_keep = True
                 return True
 
-            if not self._has_budget(now, len(commands)):
-                self._release_hold(raw_release)
-                self.last_drop_reason = "rate_limit"
-                return False
-
-            starting_new_attack = bool(desired_attack) and (
-                desired_attack != self._held_attack
-                or desired_attack_label != self._held_attack_label
-                or desired_attack_role != self._held_attack_role
-            )
-            attack_group = None
-            attack_delay = 0
-            if starting_new_attack:
-                if desired_attack_label == "mouse_right":
-                    attack_group = "click"
-                    attack_delay = 0.18
-                else:
-                    attack_group = desired_attack_label
-                    attack_delay = 0.25
-
             dispatching = True
             for action, params, group, delay in commands:
                 if allow() is not True:
@@ -874,10 +489,6 @@ class VisionActions:
                     self.last_drop_reason = "allow_veto"
                     return False
                 attempt_at = monotonic()
-                if not self._consume_slot(attempt_at):
-                    self._release_hold(raw_release)
-                    self.last_drop_reason = "rate_limit"
-                    return False
                 if action == "mouse_curve":
                     res = worker(action, params)
                     if not isinstance(res, dict) or res.get("ok") is not True:
@@ -889,11 +500,7 @@ class VisionActions:
                     lease = _HOLD_LEASE_MS
                     self.hold_deadline = None
                     if sampled_channel and desired_attack.startswith("channel:"):
-                        channel_start = (self._channel_started_at if self._held_attack == desired_attack
-                                         else released_channel_start)
-                        cap = (attempt_at if channel_start is None else channel_start) + _CHANNEL_MAX_HOLD_SECONDS
                         end = self._channel_sample_end if sampled is self._channel_sample else attempt_at + sampled.duration
-                        end = min(cap, end)
                         self.hold_deadline = min(end, attempt_at + lease / 1000.)
                         lease = min(lease, int((end - attempt_at) * 1000))
                         if lease < 1:
@@ -908,8 +515,6 @@ class VisionActions:
                         "seq": seq,
                         "owner": self._owner,
                     }
-                    if attack_group:
-                        self._ready[attack_group] = attempt_at + attack_delay
                     self.last_hold_was_keep = state_unchanged and not oneshots
                     hold_attempted = True
                     res = worker("vision_hold", hold_params)
@@ -938,8 +543,6 @@ class VisionActions:
                     else:
                         self._channel_started_at = None
                 else:
-                    if group:
-                        self._ready[group] = attempt_at + delay
                     res = worker(action, params)
                     if not isinstance(res, dict) or res.get("ok") is not True:
                         self._release_hold(raw_release)
@@ -959,7 +562,7 @@ class VisionActions:
         if self.holding:
             self._release_hold(worker)
         try:
-            point, point_reason, used_ranged = _resolve_point(prediction, shot, frame)
+            point, point_reason, _ = _resolve_point(prediction, shot, frame)
             if point is None:
                 self.last_drop_reason = point_reason or "invalid_point"
                 return False
@@ -967,29 +570,14 @@ class VisionActions:
             if not plan:
                 self.last_drop_reason = plan_reason or "invalid_plan"
                 return False
-            now = monotonic()
-            pending = [item for item in plan if now >= self._ready.get(item[2], 0)]
-            if not pending:
-                self.last_drop_reason = "cooldown"
-                return False
-            if used_ranged and not any(a == "click" and p.get("button") == "right" for a, p, _, _ in pending):
-                self.last_drop_reason = "cooldown"
-                return False
+            pending = list(plan)
             if not is_walk_only(prediction["keys"]):
                 pending.insert(0, ("mouse_curve", dict(point, duration=55), None, 0))
-            if not self._has_budget(now, len(pending)):
-                self.last_drop_reason = "rate_limit"
-                return False
             for action, params, group, delay in pending:
                 if allow() is not True:
+                    self._release_hold(worker)
                     self.last_drop_reason = "allow_veto"
                     return False
-                attempt_at = monotonic()
-                if not self._consume_slot(attempt_at):
-                    self.last_drop_reason = "rate_limit"
-                    return False
-                if group:
-                    self._ready[group] = attempt_at + delay
                 if worker(action, params).get("ok") is not True:
                     self.last_drop_reason = "worker_error"
                     return False

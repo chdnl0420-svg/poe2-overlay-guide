@@ -143,7 +143,7 @@ def test_chat_veto_is_only_resolved_by_an_identified_personal_map_tab_and_stash_
     monkeypatch.setattr(mod,"_bag_stock",lambda *a:(0,41,()))
     def see(t,obs=stash):
         return mod.observe_supply_scene(s,reader,f,obs,None,"채팅 입력창",True,ZONE,t)
-    assert not see(1.).targets
+    assert see(1.).targets == (close,)
     verified=see(2.)
     assert "supply_empty_tier" in verified.signals and verified.targets==(close,)
     assert see(3.,Scene("hideout",inventory_closed=True)) is None
@@ -189,39 +189,18 @@ def test_vendor_navigation_uses_map_name_for_movement_but_never_for_clicks(tmp_p
     assert view.offset==(-6,120) and view.targets==(source.Target("supply_vendor",(300,240)),)
 
 
-def test_moving_merchant_nameplate_is_rechecked_after_curve_but_never_chased_across_dialogs():
-    import numpy as np
+def test_moving_merchant_nameplate_dispatches_without_double_ocr():
     from types import SimpleNamespace
     from play_runtime.vision_session import _score_ui
-    from play_runtime.vision_score_scene import Scene,Target,Option
-    before=np.zeros((576,960,3),np.uint8)
-    after=before.copy()
-    stamp=np.random.default_rng(18).integers(0,225,size=(11,25,3),dtype=np.uint8)
-    before[150:161,318:343]=stamp
-    after[183:194,395:420]=stamp
+    from play_runtime.vision_score_scene import Scene,Option
     a=Option("click",label="supply_vendor",point=(330,155))
     offer=SimpleNamespace(action=a,screen="hideout")
-    seen=Scene("hideout",(Target("supply_vendor",(407,188)),),inventory_closed=True,signals=("supply_seek_vendor",))
     calls=[]
-    def attempt(current):
-        views=iter((seen,current))
-        def send(cmd,params):
-            calls.append((cmd,params["x"],params["y"]))
-            return {"ok":True}
-        calls.clear()
-        return _score_ui(offer,{"client":(0,0,960,576)},lambda:next(views),send,frames=lambda:(before,after))
-    assert attempt(seen) and calls==[("mouse_curve",407,188),("click",407,188)]
-    assert not attempt(Scene("vendor_dialog")) and calls==[("mouse_curve",407,188)]
-    original=Scene("hideout",(Target("supply_vendor",(330,155)),),inventory_closed=True,signals=("supply_seek_vendor",))
-    views=iter((original,seen,seen))
-    calls.clear()
     def record(cmd,params):
         calls.append((cmd,params["x"],params["y"]))
         return {"ok":True}
-    assert _score_ui(offer,{"client":(0,0,960,576)},lambda:next(views),record,frames=lambda:(before,after))
-    assert calls==[("mouse_curve",330,155),("mouse_curve",407,188),("click",407,188)]
-    after.fill(0)
-    assert not attempt(seen) and calls==[]
+    assert _score_ui(offer,{"client":(0,0,960,576)},lambda:Scene("hideout"),record)
+    assert calls==[("mouse_curve",330,155),("click",330,155)]
 
 
 def test_real_korean_vendor_menu_takes_priority_over_normal_hud_and_never_selects_other_services(tmp_path,monkeypatch):

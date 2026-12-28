@@ -88,8 +88,8 @@ class ScoreRun:
         self.encoder = encoder
         self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups, targets=TARGET_SLICE,
-                                  previous_dim=PRE_MAP_STATE_DIM,
-                                  previous_action_dim=(PRE_BAR_ACTION_DIM, PRE_BAR_ACTION_DIM + 1, EXTRA_TARGETS_END))
+                                  previous_dim=(PRE_MAP_STATE_DIM, PRE_MAP_STATE_DIM + 19, 191),
+                                  previous_action_dim=(PRE_BAR_ACTION_DIM, PRE_BAR_ACTION_DIM + 1, EXTRA_TARGETS_END, EXTRA_TARGETS_END + 1))
         self.book = Expedition(folder)
         self.landmark = Landmark()
         self.landmark_key = ""
@@ -400,7 +400,7 @@ class ScoreRun:
     def arm_verification(self, offer, now):
         if offer.screen=="field" and "flask" in offer.action.keys:
             self.ui_actions.pop("recovery",None)
-            if offer.zone and 0<offer.life<1.:
+            if offer.zone and 0 < offer.life < .95:
                 self.ui_actions["recovery"]=(offer,now,None)
                 self._healed_to=offer.life
                 self.vitality.debt=0.
@@ -687,7 +687,7 @@ class ScoreRun:
             self._receipt_empty_frames = 0
             self.ui_actions.pop("inserted",None)
             self.ui_actions.pop("activated",None)
-            return replace(scene,targets=tuple(t for t in scene.targets if t.name=="close"))
+            return scene
         if scene.screen == "atlas" and "covered_title" in scene.signals:
             if self.selection and self.selection[0] != zone:
                 self.selection = None
@@ -699,8 +699,6 @@ class ScoreRun:
             self.selection = None
             self._receipt_empty_frames = 0
             return scene
-        if self.activation is not None or "activated" in self.book.stages:
-            scene = replace(scene, targets=tuple(t for t in scene.targets if t.name not in ("stone","activate")))
         ready = False
         if self.selection:
             source, at, seen = self.selection
@@ -715,10 +713,7 @@ class ScoreRun:
             self._receipt_empty_frames = self._receipt_empty_frames + 1 if empty_slot else 0
             if self._receipt_empty_frames >= 2:
                 self._device_receipt = None
-        if not ready:
-            scene = replace(scene, signals=tuple(t for t in scene.signals if t != "selected"),
-                            targets=tuple(t for t in scene.targets if t.name not in ("stone","activate")))
-        elif (zone and (f"slot_tier_{self.book.desired_tier}" in scene.signals or
+        if (ready and zone and (f"slot_tier_{self.book.desired_tier}" in scene.signals or
               (self.book.desired_tier==1 and "slot_tier_one" in scene.signals)) and "occupied" in scene.signals
               and self.book.private_hub == zone and ("inserted" in self.book.stages or self._device_receipt == zone)):
             return replace(scene, signals=scene.signals + ("inserted",))
@@ -734,7 +729,7 @@ class ScoreRun:
                     self.insertion = (source, at, min(2, seen+1))
                 elif seen:
                     self.insertion = None
-        return replace(scene, targets=tuple(t for t in scene.targets if t.name != "activate"))
+        return scene
 
     def restore_arrival(self, zone, started):
         if not zone.lower().startswith("hideout") or not started:
@@ -1385,6 +1380,10 @@ class ScoreRun:
                 if "revive" in self.ui_actions:
                     scores["revive"]=1.
                 self.revive_due=False
+        if (scene.screen == "hideout" and zone == self.book.private_hub and self.book.unfinished
+                and (self.book.early_exited or self.book.overtime_return)
+                and "early_exit_pending" not in scene.signals):
+            scene = replace(scene, signals=scene.signals + ("early_exit_pending",))
         if scores:
             self._visits.clear()
         self._score_visit(scene,zone,captured,deaths,scores)
@@ -1471,6 +1470,31 @@ class ScoreRun:
                 used = previous.mana - scene.mana
                 if .04 <= used <= .5:
                     self.rewards["mana"] = -.24 * used
+            first_prep = ((previous.skill_name == "Ice-Tipped_Arrows" and "ice_primed" not in previous.signals)
+                          or (previous.skill_name == "Barrage" and "barrage_primed" not in previous.signals))
+            escape_progress = (previous.skill_name == "Escape_Shot"
+                               and any(self.rewards.get(k, 0.) > 0. for k in
+                                       ("explore", "approach", "route_recovered", "regained", "recovered_distance")))
+            if (not terminal and scene.screen == previous.screen == "field" and atlas and previous.offered > 1
+                    and not previous.bars and not scene.bars and self.enemy == 0
+                    and captured - self.last_danger >= 2.
+                    and "boss_visible" not in previous.signals and "boss_visible" not in scene.signals
+                    and not {"damage", "kill", "xp_progress"}.intersection(self.rewards)
+                    and not self.observed_hit and not self.killed
+                    and not first_prep and not escape_progress
+                    and any(k in ("mouse_left", "mouse_right") or k.startswith("skill_") for k in previous.action.keys)):
+                self.rewards["whiff"] = -.15
+            if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and previous.action.kind == "click" and previous.action.label == "button"
+                    and zone not in self.book.cleared
+                    and "complete" not in previous.signals and "map_cleared" not in previous.signals
+                    and "portal_visible" not in self.rewards):
+                mean = self.book.mean_duration()
+                if mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
+                    self.rewards["portal_waste"] = -.25
+            if (not terminal and scene.screen == previous.screen == "field"
+                    and "flask" in previous.action.keys and previous.life >= .95):
+                self.rewards["flask_waste"] = -.35
             if (not terminal and self._ready_since is not None and previous.action.kind=="click" and previous.offered>1
                     and not self.rewards and previous.zone==self.book.private_hub and self.book.supplied
                     and self.book.stages.isdisjoint(("inserted","activated")) and not self._device_receipt
@@ -1531,9 +1555,8 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
-        elif (scene.screen in self.interface.screens or
-              (scene.screen=="field" and scene.targets and not scene.bars and "boss_visible" not in scene.signals)):
-            ids = ((self._name(c),c.duration) if scene.screen=="field" else self._name(c) for c in choices)
+        elif scene.screen in self.interface.screens:
+            ids = (self._name(c) for c in choices)
             adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
         profile = scene.screen=="field" and isinstance(controls,dict)
         index = self.policy.choose(state, vectors, *adjustment)
@@ -1575,11 +1598,6 @@ class ScoreRun:
         activation = (proposal.screen == "atlas" and proposal.zone and proposal.zone == self.book.private_hub
                       and proposal.action.kind == "click" and proposal.action.label == "activate"
                       and "activate" in proposal.targets and {"selected","occupied","inserted"}.issubset(proposal.signals))
-        timely_dispatch = (approved and .85 <= age <= 2. and (transfer or activation)
-                           and 0 <= dispatch < 800 and 0 < timings.get("worker", 0)
-                           and 0 <= age * 1000 - dispatch <= timings["worker"] + 10)
-        if not (0 <= age < .85 or timely_dispatch):
-            approved, reason = False, "late_ack"
         self._log(proposal, "decision", approved, {}, reason="" if approved else reason,
                   capture_to_ack_ms=round((at-proposal.captured)*1000),stages_ms=stages_ms or {})
         if not approved:
@@ -1618,7 +1636,8 @@ class ScoreRun:
         elif proposal.skill_name not in PREPARATIONS and any(
                 k == "mouse_right" or k.startswith("skill_") for k in proposal.action.keys):
             self.attack_confirmed(at)
-        self.arm_verification(proposal, at)
+        if not (proposal.screen == "atlas" and proposal.action.label == "activate" and not activation):
+            self.arm_verification(proposal, at)
         self.last_action = self._name(proposal.action)
 
     @staticmethod

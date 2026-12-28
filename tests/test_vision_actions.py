@@ -20,12 +20,14 @@ def predict(*keys):
     return dict(keys=list(keys), cursor=[.6, .5], confidence=.95)
 
 
-def test_single_left_and_shared_cooldown(context, monkeypatch):
+def test_single_left_dispatches_without_virtual_cooldown(context, monkeypatch):
     adapter = vision_actions.VisionActions()
     monkeypatch.setattr(vision_actions, "monotonic", lambda: 10)
     assert adapter.step(predict("mouse_left"), **context)
-    assert not adapter.step(predict("mouse_left"), **context)
+    assert adapter.step(predict("mouse_left"), **context)
     assert context["worker"].call_args_list == [
+        call("mouse_curve", dict(x=-600, y=380, duration=55)),
+        call("click", dict(x=-600, y=380, button="left", aimed=True, holdMs=40)),
         call("mouse_curve", dict(x=-600, y=380, duration=55)),
         call("click", dict(x=-600, y=380, button="left", aimed=True, holdMs=40)),
     ]
@@ -60,8 +62,8 @@ def test_key(context, name, key):
 
 
 @pytest.mark.parametrize("change", [
-    dict(confidence=.1), dict(confidence=float("nan")), dict(cursor=[.2, .6]),
-    dict(cursor=[.5, .95]), dict(cursor=[float("inf"), .4]), dict(cursor=None),
+    dict(confidence=.1), dict(confidence=float("nan")), dict(cursor=[.01, .5]),
+    dict(cursor=[.5, .99]), dict(cursor=[float("inf"), .4]), dict(cursor=None),
     dict(keys=[]), dict(keys=["move_left", "move_right"]),
     dict(keys=["move_down", "move_up"]), dict(keys=["mouse_left", "mouse_right"]),
     dict(keys=["skill_5", "skill_6"]), dict(keys=["move_left", "skill_7"]),
@@ -90,24 +92,6 @@ def test_abort_mid_step(context, failure):
     assert context["worker"].call_count == 1
 
 
-def test_cooldown_keeps_movement_and_recovers(context, monkeypatch):
-    clock = Mock(return_value=10.)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    worker = context["worker"]
-    prediction = predict("mouse_right", "skill_5", "move_left")
-    assert adapter.step(prediction, **context)
-    assert worker.call_args_list[1].args[1]["button"] == "right"
-    worker.reset_mock()
-    assert adapter.step(prediction, **context)
-    assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve", "walk_pulse"]
-    clock.return_value += 1
-    worker.reset_mock()
-    assert adapter.step(prediction, **context)
-    assert [c.args[0] for c in worker.call_args_list] == [
-        "mouse_curve", "click", "press_key", "walk_pulse"]
-
-
 @pytest.mark.parametrize("action", ["mouse_left", "mouse_x1", "skill_6", "logout",
                                     "/exit", "trade", "chat", "weapon_swap", "Ctrl+Q",
                                     "inventory", "character", "press_key", "Shift"])
@@ -118,6 +102,10 @@ def test_unsafe_mix_blocks_whole_prediction(context, action):
 
 
 def test_inventory_target(context):
+    frame = context["frame"]
+    frame[40:56, 740:860:2] = (30, 175, 225)
+    frame[40:56, 741:860:2] = (20, 95, 130)
+    frame[42:54, 935:948:2] = (30, 150, 210)
     prediction = predict("mouse_right") | dict(cursor=[.72, .45])
     assert not vision_actions.VisionActions().step(prediction, **context)
     context["worker"].assert_not_called()
@@ -127,200 +115,6 @@ def test_guard_loss_after_attack(context):
     context["allow"].side_effect = [True, True, RuntimeError()]
     assert not vision_actions.VisionActions().step(predict("mouse_right", "move_up"), **context)
     assert context["worker"].call_count == 2
-
-
-def test_rolling_second_cap_across_all_command_types(context, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    worker = context["worker"]
-    allow = context["allow"]
-
-    assert adapter.step(predict("mouse_right", "skill_5", "move_left"), **context)
-    clock.return_value = 10.1
-    assert adapter.step(predict("dodge", "move_up"), **context)
-    clock.return_value = 10.2
-    assert adapter.step(predict("mouse_right", "move_left"), **context)
-    clock.return_value = 10.3
-    assert adapter.step(predict("skill_5", "move_down"), **context)
-    clock.return_value = 10.4
-    assert adapter.step(predict("mouse_right", "move_right"), **context)
-    clock.return_value = 10.5
-    assert adapter.step(predict("move_left"), **context)
-    clock.return_value = 10.6
-    assert adapter.step(predict("move_left"), **context)
-    clock.return_value = 10.7
-    assert adapter.step(predict("move_left"), **context)
-    clock.return_value = 10.8
-    assert adapter.step(predict("move_left"), **context)
-
-    assert worker.call_count == 20
-    assert {c.args[0] for c in worker.call_args_list} == {
-        "mouse_curve", "click", "press_key", "walk_pulse"}
-
-    worker.reset_mock()
-    allow.reset_mock()
-    clock.return_value = 10.99
-    assert not adapter.step(predict("move_left"), **context)
-    worker.assert_not_called()
-    allow.assert_not_called()
-
-    clock.return_value = 11.0
-    assert adapter.step(predict("mouse_right", "skill_5", "move_left"), **context)
-    assert worker.call_count == 4
-
-    worker.reset_mock()
-    allow.reset_mock()
-    assert not adapter.step(predict("move_left"), **context)
-    worker.assert_not_called()
-    allow.assert_not_called()
-
-
-def test_insufficient_budget_rejects_whole_plan_without_partial_dispatch(context, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    worker = context["worker"]
-    allow = context["allow"]
-
-    for _ in range(18):
-        assert adapter.step(predict("move_left"), **context)
-    assert worker.call_count == 18
-
-    worker.reset_mock()
-    allow.reset_mock()
-    clock.return_value = 10.95
-    assert not adapter.step(predict("mouse_right", "skill_5", "move_left"), **context)
-    worker.assert_not_called()
-    allow.assert_not_called()
-
-    assert adapter.step(predict("move_left"), **context)
-    assert [c.args[0] for c in worker.call_args_list] == ["walk_pulse"]
-
-    worker.reset_mock()
-    clock.return_value = 11.0
-    assert adapter.step(predict("mouse_right", "skill_5", "move_left"), **context)
-    assert [c.args[0] for c in worker.call_args_list] == [
-        "mouse_curve", "click", "press_key", "walk_pulse"]
-
-
-@pytest.mark.parametrize("failure", [TimeoutError(), RuntimeError(), {"ok": False}, None])
-def test_attempted_calls_counted_on_exceptions_and_failures(context, monkeypatch, failure):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    worker = context["worker"]
-    worker.side_effect = [failure] * 20
-
-    for _ in range(20):
-        assert not adapter.step(predict("move_left"), **context)
-    assert worker.call_count == 20
-
-    worker.reset_mock()
-    worker.side_effect = None
-    worker.return_value = {"ok": True}
-    assert not adapter.step(predict("move_left"), **context)
-    worker.assert_not_called()
-
-    clock.return_value = 11.0
-    assert adapter.step(predict("move_left"), **context)
-    assert worker.call_count == 1
-
-
-def test_mid_plan_exception_counts_each_attempted_call(context, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    worker = context["worker"]
-
-    for _ in range(18):
-        assert adapter.step(predict("move_left"), **context)
-    worker.reset_mock()
-    worker.side_effect = [{"ok": True}, TimeoutError()]
-    assert not adapter.step(predict("dodge"), **context)
-    assert worker.call_count == 2
-
-    worker.reset_mock()
-    worker.side_effect = None
-    worker.return_value = {"ok": True}
-    assert not adapter.step(predict("move_left"), **context)
-    worker.assert_not_called()
-
-
-def test_allow_stop_never_counts_unattempted_commands(context, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    worker = context["worker"]
-    allow = context["allow"]
-
-    for _ in range(16):
-        assert adapter.step(predict("move_left"), **context)
-    assert worker.call_count == 16
-
-    worker.reset_mock()
-    allow.side_effect = [True, False]
-    assert not adapter.step(predict("mouse_right", "move_left"), **context)
-    assert worker.call_count == 1
-
-    worker.reset_mock()
-    allow.side_effect = None
-    allow.return_value = True
-    assert adapter.step(predict("mouse_right", "move_left"), **context)
-    assert worker.call_count == 3
-
-    worker.reset_mock()
-    assert not adapter.step(predict("move_left"), **context)
-    worker.assert_not_called()
-
-
-def test_release_never_delayed_and_does_not_reset_budget(context, monkeypatch):
-    import time
-
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    sleep_spy = Mock(side_effect=AssertionError("must not sleep"))
-    monkeypatch.setattr(time, "sleep", sleep_spy)
-    adapter = vision_actions.VisionActions()
-    worker = context["worker"]
-
-    for _ in range(20):
-        assert adapter.step(predict("move_left"), **context)
-    worker.reset_mock()
-
-    assert not adapter.step(predict("move_left"), **context)
-    assert adapter.release(worker) is True
-    assert not hasattr(adapter, "reset")
-
-    clock.return_value = 10.5
-    assert not adapter.step(predict("move_left"), **context)
-    worker.assert_not_called()
-    sleep_spy.assert_not_called()
-
-
-def test_cap_is_per_dispatcher_and_preserves_individual_cooldowns(context, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter_a = vision_actions.VisionActions()
-    adapter_b = vision_actions.VisionActions()
-    worker = context["worker"]
-
-    for _ in range(20):
-        assert adapter_a.step(predict("move_left"), **context)
-    worker.reset_mock()
-
-    assert not adapter_a.step(predict("move_left"), **context)
-    assert adapter_b.step(predict("mouse_right", "skill_5", "move_left"), **context)
-    assert worker.call_count == 4
-
-    for _ in range(14):
-        assert adapter_b.step(predict("move_left"), **context)
-    assert worker.call_count == 18
-
-    worker.reset_mock()
-    clock.return_value = 10.1
-    assert adapter_b.step(predict("mouse_right", "skill_5", "move_left"), **context)
-    assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve", "walk_pulse"]
 
 
 @pytest.mark.parametrize("kwargs", [

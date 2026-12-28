@@ -332,8 +332,8 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     )
 
     assert PRE_BAR_ACTION_DIM == 42
-    assert STATE_DIM == 191
-    assert ACTION_DIM == 50
+    assert STATE_DIM == 193
+    assert ACTION_DIM == 56
 
     frame = np.zeros((576, 960, 3), np.uint8)
     hub = Scene(
@@ -344,7 +344,7 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     )
     hub_opts = options(hub, ())
     state, mat = features(frame, hub, hub_opts, [.05] * 96, None)
-    assert mat.shape[1] == 50
+    assert mat.shape[1] == 56
     open_idx = next(i for i, o in enumerate(hub_opts) if o.label == "open_atlas_tree")
     vendor_idx = next(i for i, o in enumerate(hub_opts) if o.label == "supply_vendor" and o.duration == .58)
     device_idx = next(i for i, o in enumerate(hub_opts) if o.label == "device" and o.duration == .58)
@@ -388,12 +388,12 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
         resumed = ScoreRun(root, SimpleNamespace(), f"resume_{legacy_dim}")
         try:
             assert resumed.policy.updates == legacy.updates
-            assert not resumed.policy.weights[:, legacy_dim:50].any()
+            assert not resumed.policy.weights[:, legacy_dim:ACTION_DIM].any()
             neutral_mat = mat.copy()
-            neutral_mat[:, legacy_dim:50] = 0.
+            neutral_mat[:, legacy_dim:ACTION_DIM] = 0.
             np.testing.assert_allclose(resumed.policy.values(state, neutral_mat), expected_vals, atol=1e-6)
-            assert resumed.policy.replay[-1][1].shape == (50,)
-            assert resumed.policy.replay[-1][4].shape == (len(hub_opts), 50)
+            assert resumed.policy.replay[-1][1].shape == (ACTION_DIM,)
+            assert resumed.policy.replay[-1][4].shape == (len(hub_opts), ACTION_DIM)
         finally:
             resumed.close()
 
@@ -451,14 +451,14 @@ def test_direct_and_projected_aim_and_flask_context_and_186_upgrade_compatibilit
     p_vec = features(frame, proj_scene, p_opts, [.05] * 96, None)[1][
         next(i for i, o in enumerate(p_opts) if aim_relation(o, proj_scene.bars) == "projected")
     ]
-    assert ACTION_DIM == 50
+    assert ACTION_DIM == 56
     assert d_vec[PRE_BAR_ACTION_DIM] == 1. and p_vec[PRE_BAR_ACTION_DIM] == 1.
-    assert d_vec[-1] != p_vec[-1]
+    assert d_vec[49] != p_vec[49]
 
     s_liquid, _ = features(frame, Scene("field", life=.6, life_lost=.4, signals=("flask_liquid",), offset=(32, -16)), d_opts, [.05] * 96, None)
     s_empty, _ = features(frame, Scene("field", life=.6, life_lost=.4, signals=("flask_empty",), offset=(32, -16)), d_opts, [.05] * 96, None)
     s_no_loss, _ = features(frame, Scene("field", life=.6, life_lost=0., signals=("flask_liquid",), offset=(32, -16)), d_opts, [.05] * 96, None)
-    assert STATE_DIM == 191
+    assert STATE_DIM == 193
     assert not np.array_equal(s_liquid, s_empty)
     assert not np.array_equal(s_liquid, s_no_loss)
     np.testing.assert_array_equal(s_liquid[-3:], s_empty[-3:])

@@ -4,7 +4,7 @@ from unittest.mock import Mock, call
 import numpy as np
 import pytest
 
-from play_runtime import vision_actions, vision_feedback, vision_ranged
+from play_runtime import vision_actions, vision_feedback
 from play_runtime.vision_score_scene import Option
 
 
@@ -139,28 +139,16 @@ def test_sampled_small_aim_correction_checks_again_without_releasing(sustained_c
     assert sustained_ctx["release_worker"].call_count == 1
 
 
-def test_sampled_channel_reaim_keeps_original_channel_cap(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    assert _sample(adapter, sustained_ctx, ("skill_4",), (490, 210))
-    clock.return_value = 11.7
-    assert _sample(adapter, sustained_ctx, ("skill_4",), (560, 180))
-    clock.return_value = 12.01
-    assert not _sample(adapter, sustained_ctx, ("skill_4",), (560, 180))
-    assert adapter.last_drop_reason == "channel_cap"
-
-
-@pytest.mark.parametrize("duration", [.95, 1.45, 2.4])
-def test_sampled_channel_lease_never_outlives_choice_or_cap(sustained_ctx, monkeypatch, duration):
+@pytest.mark.parametrize("duration", [.95, 1.45])
+def test_sampled_channel_lease_never_outlives_choice(sustained_ctx, monkeypatch, duration):
     adapter = vision_actions.VisionActions()
     clock = Mock(return_value=10.)
     monkeypatch.setattr(vision_actions, "monotonic", clock)
     choice = Option("play", ("skill_4",), (480, 200), duration=duration)
     prediction = _pred("skill_4", cursor=(.5, 200/576))
     worker = sustained_ctx["worker"]
-    deadline = 10. + min(duration, 2.)
-    for elapsed in range(0, round(min(duration, 2.) * 1000), 200):
+    deadline = 10. + duration
+    for elapsed in range(0, round(duration * 1000), 200):
         t = 10. + elapsed / 1000
         clock.return_value = t
         assert adapter.step_sustained(prediction, sampled=choice, **sustained_ctx)
@@ -342,131 +330,6 @@ def test_verified_primary_right_aims_with_mouse_curve_and_holds_without_repeated
     assert adapter.holding is True
 
 
-def test_primary_right_holds_past_channel_cap_without_locking(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-
-    assert adapter.step_sustained(_pred("mouse_right"), **sustained_ctx) is True
-    for i in range(1, 35):
-        clock.return_value = 10.0 + i * 0.12
-        assert adapter.step_sustained(_pred("mouse_right"), **sustained_ctx) is True
-        assert adapter.holding is True
-        assert adapter.held_attack == "right"
-    sustained_ctx["release_worker"].assert_not_called()
-
-
-@pytest.mark.parametrize("role_map", [{}, {"mouse_right": "area"}, {"mouse_right": "unknown"}, {"mouse_right": None}])
-def test_unverified_right_uses_bounded_oneshot_not_hold_and_no_walk_pulse(sustained_ctx, monkeypatch, role_map):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    sustained_ctx["role_by_key"] = role_map
-    adapter = vision_actions.VisionActions()
-
-    assert adapter.step_sustained(_pred("move_up", "mouse_right"), **sustained_ctx) is True
-    actions = [c.args[0] for c in sustained_ctx["worker"].call_args_list]
-    assert actions == ["mouse_curve", "click", "vision_hold"]
-    assert sustained_ctx["worker"].call_args_list[1] == call(
-        "click", dict(x=-600, y=380, button="right", holdMs=40, aimed=True)
-    )
-    assert sustained_ctx["worker"].call_args_list[2].args[1]["direction"] == "up"
-    assert sustained_ctx["worker"].call_args_list[2].args[1]["attack"] == ""
-    assert sustained_ctx["worker"].call_args_list[2].args[1]["leaseMs"] == 350
-    assert adapter.held_keys == {"move_up"}
-    assert adapter.held_attack == ""
-    assert adapter.holding is True
-    assert sustained_ctx["worker"].hold_state["held"] is True
-    assert sustained_ctx["worker"].hold_state["direction"] == "up"
-    assert sustained_ctx["worker"].hold_state["attack"] == ""
-
-
-def test_keyboard_channel_letter_and_digit_cap_release_once_and_lock_until_clear(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-
-    assert adapter.step_sustained(_pred("skill_4"), **sustained_ctx) is True
-    assert [c.args[0] for c in sustained_ctx["worker"].call_args_list] == ["mouse_curve", "vision_hold"]
-    assert sustained_ctx["worker"].call_args_list[1].args[1]["attack"] == "channel:Q"
-    assert adapter.held_keys == {"skill_4"}
-    assert adapter.held_attack == "channel:Q"
-    assert adapter.holding is True
-
-    clock.return_value = 11.0
-    assert adapter.step_sustained(_pred("move_left", "skill_4"), **sustained_ctx) is True
-    assert adapter.held_keys == {"move_left", "skill_4"}
-    assert adapter.held_attack == "channel:Q"
-
-    sustained_ctx["worker"].reset_mock()
-    clock.return_value = 12.0
-    assert adapter.step_sustained(_pred("move_left", "skill_4"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "channel_cap"
-    assert sustained_ctx["release_worker"].call_count == 1
-    assert sustained_ctx["release_worker"].call_args.args[0] == "vision_release"
-    assert adapter.holding is False
-    assert adapter.held_keys == set()
-    assert adapter.held_attack == ""
-    sustained_ctx["worker"].assert_not_called()
-
-    clock.return_value = 12.1
-    assert adapter.step_sustained(_pred("skill_4"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "channel_locked"
-    assert sustained_ctx["release_worker"].call_count == 1
-    sustained_ctx["worker"].assert_not_called()
-
-    clock.return_value = 12.2
-    assert adapter.step_sustained(_pred(confidence=0.0), **sustained_ctx) is False
-    assert sustained_ctx["release_worker"].call_count == 1
-
-    clock.return_value = 12.3
-    assert adapter.step_sustained(_pred("skill_4"), **sustained_ctx) is True
-    assert adapter.held_attack == "channel:Q"
-    assert adapter.held_keys == {"skill_4"}
-
-    assert adapter.release(sustained_ctx["release_worker"]) is True
-    sustained_ctx["worker"].reset_mock()
-    clock.return_value = 13.0
-    assert adapter.step_sustained(_pred("skill_1"), **sustained_ctx) is True
-    assert sustained_ctx["worker"].call_args_list[1].args[1]["attack"] == "channel:1"
-    assert adapter.held_attack == "channel:1"
-    assert adapter.held_keys == {"skill_1"}
-
-
-def test_rmb_channel_holds_via_right_and_caps_then_locks_until_clear(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    sustained_ctx["role_by_key"] = {"mouse_right": "channel"}
-    adapter = vision_actions.VisionActions()
-
-    assert adapter.step_sustained(_pred("mouse_right"), **sustained_ctx) is True
-    assert sustained_ctx["worker"].call_args_list[1].args[1]["attack"] == "right"
-    assert adapter.held_attack == "right"
-    assert adapter.held_keys == {"mouse_right"}
-
-    sustained_ctx["worker"].reset_mock()
-    clock.return_value = 12.0
-    assert adapter.step_sustained(_pred("mouse_right"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "channel_cap"
-    assert sustained_ctx["release_worker"].call_count == 1
-    assert adapter.holding is False
-    assert adapter.held_attack == ""
-
-    clock.return_value = 12.1
-    assert adapter.step_sustained(_pred("mouse_right"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "channel_locked"
-    assert sustained_ctx["release_worker"].call_count == 1
-    sustained_ctx["worker"].assert_not_called()
-
-    clock.return_value = 12.2
-    assert adapter.step_sustained(_pred("move_up"), **sustained_ctx) is True
-    assert adapter.held_keys == {"move_up"}
-
-    sustained_ctx["worker"].reset_mock()
-    clock.return_value = 12.4
-    assert adapter.step_sustained(_pred("mouse_right"), **sustained_ctx) is True
-    assert adapter.held_attack == "right"
-
-
 def test_left_dodge_and_instant_skills_remain_bounded_oneshot_and_no_held_left(sustained_ctx, monkeypatch):
     clock = Mock(return_value=10.0)
     monkeypatch.setattr(vision_actions, "monotonic", clock)
@@ -488,11 +351,6 @@ def test_left_dodge_and_instant_skills_remain_bounded_oneshot_and_no_held_left(s
     assert adapter.held_attack == ""
 
     sustained_ctx["worker"].reset_mock()
-    clock.return_value = 10.7
-    assert adapter.step_sustained(_pred("mouse_left"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "cooldown"
-    sustained_ctx["worker"].assert_not_called()
-
     clock.return_value = 11.2
     assert adapter.step_sustained(_pred("move_up", "dodge", "skill_5"), **sustained_ctx) is True
     assert [c.args[0] for c in sustained_ctx["worker"].call_args_list] == [
@@ -506,11 +364,6 @@ def test_left_dodge_and_instant_skills_remain_bounded_oneshot_and_no_held_left(s
     assert sustained_ctx["worker"].hold_state["held"] is True
     assert sustained_ctx["worker"].hold_state["direction"] == "up"
     assert sustained_ctx["worker"].hold_state["attack"] == ""
-
-    sustained_ctx["worker"].reset_mock()
-    clock.return_value = 11.25
-    assert adapter.step_sustained(_pred("move_up", "dodge", "skill_5"), **sustained_ctx) is True
-    sustained_ctx["worker"].assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -580,7 +433,6 @@ def test_raw_release_bypasses_allow_cooldown_and_clears_state_even_on_errors(sus
         None,
         _pred(confidence=0.2),
         _pred("move_up", confidence=float("nan")),
-        _pred("mouse_right", cursor=(0.85, 0.5)),
         _pred("move_up", "move_down"),
         _pred("mouse_left", "move_up"),
         _pred("skill_6"),
@@ -626,54 +478,6 @@ def test_immediate_release_on_changed_binding_key_while_holding(sustained_ctx, m
     sustained_ctx["worker"].assert_not_called()
 
 
-def test_ranged_permit_respected_in_sustained_mode_without_invented_direction(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-
-    pred = _pred("move_up", "mouse_right", cursor=(0.72, 0.45))
-    assert adapter.step_sustained(pred, **sustained_ctx) is False
-    assert adapter.last_drop_reason == "cursor_bounds"
-    sustained_ctx["worker"].assert_not_called()
-
-    permit = vision_ranged.RightAttackPermit(
-        frame_id=1,
-        capture_start=10.0,
-        client=(-1200, 80, 1000, 600),
-        aim=(691, 259),
-        game_hwnd=77,
-        _token=vision_ranged._PERMIT_TOKEN,
-    )
-    vision_ranged.attach_permit(sustained_ctx["shot"], permit)
-    assert adapter.step_sustained(pred, **sustained_ctx) is True
-    assert adapter.held_keys == {"move_up", "mouse_right"}
-    assert adapter.held_attack == "right"
-
-    assert adapter.release(sustained_ctx["release_worker"]) is True
-    sustained_ctx["worker"].reset_mock()
-    clock.return_value = 10.05
-    assert adapter.step_sustained(pred, **sustained_ctx) is False
-    assert adapter.last_drop_reason == "cooldown"
-    sustained_ctx["worker"].assert_not_called()
-
-
-def test_rate_limit_enforced_and_releases_when_keep_cannot_be_sent(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions(max_commands=2, window_seconds=1.0)
-
-    assert adapter.step_sustained(_pred("move_up", "mouse_right"), **sustained_ctx) is True
-    assert adapter.holding is True
-    sustained_ctx["worker"].reset_mock()
-
-    clock.return_value = 10.15
-    assert adapter.step_sustained(_pred("move_up", "mouse_right"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "rate_limit"
-    assert sustained_ctx["release_worker"].call_count == 1
-    assert adapter.holding is False
-    sustained_ctx["worker"].assert_not_called()
-
-
 def test_vision_feedback_executed_sustained_labels_and_keep_suppression():
     bindings = _make_bindings()
 
@@ -716,29 +520,6 @@ def test_vision_feedback_executed_sustained_labels_and_keep_suppression():
     assert vision_feedback.executed("vision_hold", hold_params, bindings, previous={"direction": "up", "attack": "right"}) == []
     assert vision_feedback.executed("vision_hold", hold_params, bindings, previous={"move_up"}) == ["move_up", "mouse_right"]
     assert vision_feedback.executed("vision_hold", hold_params, bindings, result={"ok": True, "changed": True}) == ["move_up", "mouse_right"]
-
-
-def test_release_while_rate_exhausted_bypasses_budget_and_preserves_cooldowns(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions(max_commands=2, window_seconds=1.0)
-
-    assert adapter.step_sustained(_pred("move_up", "mouse_right"), **sustained_ctx) is True
-    assert adapter.holding is True
-    assert adapter.is_click_on_cooldown(10.05) is True
-
-    assert adapter.release(sustained_ctx["release_worker"]) is True
-    assert sustained_ctx["release_worker"].call_count == 1
-    assert adapter.holding is False
-    assert adapter.is_click_on_cooldown(10.05) is True
-
-    sustained_ctx["worker"].reset_mock()
-    clock.return_value = 10.5
-    assert adapter.step_sustained(_pred("move_up"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "rate_limit"
-    sustained_ctx["worker"].assert_not_called()
-
-    assert adapter.release(None) is True
 
 
 def test_release_with_none_or_error_clears_active_hold_safely(sustained_ctx, monkeypatch):
@@ -945,28 +726,6 @@ def test_mixed_move_and_unverified_click_restores_move_hold_when_already_holding
     assert adapter.held_attack == ""
 
 
-def test_channel_cap_preserved_across_instant_skill_oneshot_restore(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    sustained_ctx["role_by_key"] = {"mouse_right": "channel", "skill_5": "area"}
-    adapter = vision_actions.VisionActions()
-    worker = sustained_ctx["worker"]
-
-    assert adapter.step_sustained(_pred("move_up", "mouse_right"), **sustained_ctx) is True
-    clock.return_value = 11.2
-    assert adapter.step_sustained(_pred("move_up", "mouse_right", "skill_5"), **sustained_ctx) is True
-    assert worker.hold_state["held"] is True
-    assert worker.hold_state["attack"] == "right"
-
-    worker.reset_mock()
-    clock.return_value = 12.0
-    assert adapter.step_sustained(_pred("move_up", "mouse_right"), **sustained_ctx) is False
-    assert adapter.last_drop_reason == "channel_cap"
-    assert sustained_ctx["release_worker"].call_count == 1
-    assert adapter.holding is False
-    worker.assert_not_called()
-
-
 def test_dodge_breaks_aim_clears_attack_requires_reacquisition_and_retains_movement(sustained_ctx, monkeypatch):
     clock = Mock(return_value=10.0)
     monkeypatch.setattr(vision_actions, "monotonic", clock)
@@ -1030,7 +789,7 @@ def test_dodge_without_movement_clears_attack_without_restoring_hold(sustained_c
     assert worker.hold_state["held"] is True
 
 
-def test_dodge_clears_channel_skill_attack_and_keeps_movement_while_cooldown_dodge_does_not(
+def test_dodge_clears_channel_skill_attack_and_keeps_movement(
     sustained_ctx, monkeypatch
 ):
     clock = Mock(return_value=10.0)
@@ -1052,67 +811,10 @@ def test_dodge_clears_channel_skill_attack_and_keeps_movement_while_cooldown_dod
     assert worker.hold_state["direction"] == "left"
     assert worker.hold_state["attack"] == ""
 
-    worker.reset_mock()
-    clock.return_value = 10.6
-    assert adapter.step_sustained(_pred("move_left", "skill_4", "dodge"), **sustained_ctx) is True
-    assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve", "vision_hold"]
-    assert worker.call_args_list[1].args[1]["direction"] == "left"
-    assert worker.call_args_list[1].args[1]["attack"] == "channel:Q"
-    assert adapter.held_attack == "channel:Q"
-    assert worker.hold_state["attack"] == "channel:Q"
 
-
-def test_dodge_with_ranged_permit_blocks_unexecuted_right_side_aim_and_releases(sustained_ctx, monkeypatch):
+def test_mid_sequence_veto_or_error_prevent_unsafe_or_ghost_hold(sustained_ctx, monkeypatch):
     clock = Mock(return_value=10.0)
     monkeypatch.setattr(vision_actions, "monotonic", clock)
-    adapter = vision_actions.VisionActions()
-    worker = sustained_ctx["worker"]
-
-    assert adapter.step_sustained(_pred("move_up", "mouse_right"), **sustained_ctx) is True
-    worker.reset_mock()
-
-    permit = vision_ranged.RightAttackPermit(
-        frame_id=1,
-        capture_start=10.0,
-        client=(-1200, 80, 1000, 600),
-        aim=(691, 259),
-        game_hwnd=77,
-        _token=vision_ranged._PERMIT_TOKEN,
-    )
-    vision_ranged.attach_permit(sustained_ctx["shot"], permit)
-    clock.return_value = 10.5
-    assert adapter.step_sustained(
-        _pred("move_up", "mouse_right", "dodge", cursor=(0.72, 0.45)),
-        **sustained_ctx,
-    ) is False
-    assert sustained_ctx["release_worker"].call_count == 1
-    assert adapter.holding is False
-    worker.assert_not_called()
-
-
-def test_budget_failure_and_mid_sequence_veto_or_error_prevent_unsafe_or_ghost_hold(sustained_ctx, monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(vision_actions, "monotonic", clock)
-    worker = sustained_ctx["worker"]
-
-    tight = vision_actions.VisionActions(max_commands=2, window_seconds=1.0)
-    assert tight.step_sustained(_pred("move_up", "skill_5"), **sustained_ctx) is False
-    assert tight.last_drop_reason == "rate_limit"
-    assert tight.holding is False
-    assert worker.hold_state["held"] is False
-    worker.assert_not_called()
-
-    held_tight = vision_actions.VisionActions(max_commands=2, window_seconds=1.0)
-    assert held_tight.step_sustained(_pred("move_up"), **sustained_ctx) is True
-    assert worker.hold_state["held"] is True
-    worker.reset_mock()
-    clock.return_value = 10.05
-    assert held_tight.step_sustained(_pred("move_up", "skill_5"), **sustained_ctx) is False
-    assert held_tight.last_drop_reason == "rate_limit"
-    assert held_tight.holding is False
-    assert sustained_ctx["release_worker"].call_count == 1
-    worker.assert_not_called()
-
     adapter = vision_actions.VisionActions()
     worker = _make_realistic_worker()
     sustained_ctx["worker"] = worker

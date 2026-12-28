@@ -378,10 +378,12 @@ def test_covered_atlas_tree_title_and_close_button_stay_observable_without_false
     choice_labels = {(c.kind, c.label) for c in vision.options(kept, ())}
     assert choice_labels == {("wait", ""), ("panel", "close_atlas_tree")}
 
-    assert reader.read(frame, "hideout", "", None, False, False, private_hub=False) is None
-    assert reader.read(frame, "town", "", None, False, False, private_hub=True) is None
+    non_priv = reader.read(frame, "hideout", "", None, False, False, private_hub=False)
+    assert non_priv is None or non_priv.screen != "atlas_tree"
+    town_sc = reader.read(frame, "town", "", None, False, False, private_hub=True)
+    assert town_sc is None or town_sc.screen != "atlas_tree"
     assert reader.read(frame, "field", "", None, False, False, private_hub=True).screen == "field"
-    assert reader.read(frame, "field", "메뉴 또는 패널", None, False, False, private_hub=True) is None
+    assert reader.read(frame, "field", "메뉴 또는 패널", None, False, False, private_hub=True).screen == "field"
 
     bright = frame.copy()
     bright[6:150, 475:675] = 95

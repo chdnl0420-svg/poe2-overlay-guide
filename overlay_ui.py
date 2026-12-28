@@ -50,7 +50,7 @@ import gem_guide
 from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
-from play_runtime import guide_control, vision_town_goal
+from play_runtime import guide_control
 from minimap_stitcher import (
     MinimapStitcher,
     default_stitched_map_dir,
@@ -3714,25 +3714,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._quest_scene_token += 1
         if reset_watcher:
             self.quest_tracker_watcher.reset()
-        root = self._town_goal_root()
-        had_goal = self._verified_town_goal is not None
         self._verified_town_goal = None
         self._last_verified_log_stat = None
         if reason:
             self._town_goal_wait_reason = reason
-        if root is not None:
-            learning_page = getattr(self, "learning_page", None)
-            is_playing_fn = getattr(learning_page, "is_playing", None)
-            if callable(is_playing_fn) and is_playing_fn():
-                return
-            should_clear = had_goal
-            if not should_clear:
-                try:
-                    should_clear = (root / vision_town_goal.TOWN_GOAL_FILENAME).exists()
-                except OSError:
-                    should_clear = True
-            if should_clear:
-                vision_town_goal.publish_goal(root, None)
         self._sync_town_goal_display()
 
     def _handle_poe2_quest_inactive(self, reason: str) -> None:
@@ -3767,29 +3752,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         return "확정 가능한 다음 구역 없음"
 
     def _validate_existing_town_goal_freshness(self) -> None:
-        goal = self._verified_town_goal
-        if goal is None:
-            return
-        now = time.time()
-        obs = float(goal.get("observed_at") or 0.0)
-        if now < obs or (now - obs) > vision_town_goal.MAX_FRESHNESS_SECONDS:
-            self._invalidate_town_goal("퀘스트 관측 만료", bump_scene=False, reset_watcher=True)
-            return
-        log_path = self._current_verified_log_path()
-        if log_path is None:
-            self._invalidate_town_goal("실제 게임 로그 미연결", bump_scene=True, reset_watcher=True)
-            return
-        cur_stat = self._stat_log_file(log_path)
-        if cur_stat is None:
-            self._invalidate_town_goal("게임 로그 구역 확인 대기", bump_scene=True, reset_watcher=True)
-            return
-        if cur_stat != self._last_verified_log_stat:
-            zones = list(self.store.get_zones())
-            log_zone = vision_town_goal.latest_zone(log_path, zones)
-            self._last_verified_log_stat = cur_stat
-            if not log_zone or log_zone != goal.get("zone"):
-                reason = "앱 구역과 게임 로그 불일치" if log_zone else "게임 로그 구역 확인 대기"
-                self._invalidate_town_goal(reason, bump_scene=True, reset_watcher=True)
+        return
 
     def _on_quest_observation_ready(
         self,
@@ -3835,29 +3798,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._invalidate_town_goal("게임 로그 변경 — 퀘스트 재확인 대기", bump_scene=True, reset_watcher=True)
             return
 
-        quests = list(quests_obj) if isinstance(quests_obj, list) else []
-        log_zone = log_zone_obj if isinstance(log_zone_obj, str) else ""
-        zones = list(self.store.get_zones())
-        goal = vision_town_goal.resolve_goal(
-            cur_zone,
-            quests,
-            zones,
-            log_zone=log_zone,
-            observed_at=observed_at,
-            now=time.time(),
-        )
-        root = self._town_goal_root()
-        if goal is None:
-            reason = self._town_goal_wait_reason_for_miss(quests, cur_log_path, log_zone or None, zones)
-            self._invalidate_town_goal(reason, bump_scene=False, reset_watcher=False)
-            return
-        published = vision_town_goal.publish_goal(root, goal) if root is not None else None
-        if published is None:
-            self._invalidate_town_goal("목표 저장 실패", bump_scene=False, reset_watcher=False)
-            return
-        self._verified_town_goal = published
+        self._verified_town_goal = None
         self._town_goal_wait_reason = ""
-        self._last_verified_log_stat = self._stat_log_file(cur_log_path)
         self._sync_town_goal_display()
 
     def _poll_quest_tracker(self) -> None:
@@ -3914,11 +3856,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             zones_snapshot = list(self.store.get_zones())
 
             def _emit_observed(quests: List[Dict[str, str]], observed_at: float) -> None:
-                log_zone = (
-                    vision_town_goal.latest_zone(log_path, zones_snapshot)
-                    if log_path is not None
-                    else None
-                )
                 self.quest_observation_ready.emit(
                     scene_token,
                     cur_hwnd,
@@ -3926,7 +3863,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     expected_log_path,
                     quests,
                     observed_at,
-                    log_zone,
+                    None,
                 )
 
             on_observed = _emit_observed

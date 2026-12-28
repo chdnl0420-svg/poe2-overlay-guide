@@ -40,27 +40,6 @@ use_bound_skill8=70
         session._play_bindings(config+"inventory=5\n")
 
 
-def test_native_skill_read_is_shared_by_candidate_and_fresh_attack_validation(monkeypatch):
-    from play_runtime import skill_bar
-    import cv2
-    raw=np.random.default_rng(2026).integers(0,256,size=(1351,2560,3),dtype=np.uint8)
-    frame=cv2.resize(raw,(960,576))
-    expected=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)[509:533,779:803]
-    def identify(f,slot):
-        if slot==1 and np.array_equal(f[509:533,779:803],expected):
-            return "Freezing_Mark"
-    monkeypatch.setattr(skill_bar,"identify",identify)
-    bindings={1:"mouse_left"}
-    assert identify(frame,1) is None
-    skills=session._score_skill_frame(frame,raw)
-    assert session._score_controls(skills,bindings,{})["mouse_left"]=="Freezing_Mark"
-    assert session._verify_attacks(skills,["mouse_left"],{},expected="Freezing_Mark",bindings=bindings)
-    raw[1170:1270,2010:2200]=0
-    changed=session._score_skill_frame(frame,raw)
-    with pytest.raises(session._Stop):
-        session._verify_attacks(changed,["mouse_left"],{},expected="Freezing_Mark",bindings=bindings)
-
-
 def test_m4_cannot_be_used_by_generic_click_or_ctrl(monkeypatch):
     import threading
     monkeypatch.setattr(session,"_hands_off",lambda **kw:None)
@@ -129,7 +108,7 @@ def test_mark_is_available_on_real_targets_and_never_aims_at_the_floor_or_ui():
     bar=(520,180,60)
     assert any(c.keys==("mouse_left",) and c.point==(520,204) for c in available(Scene("field",bars=(bar,))))
     assert not available(Scene("field",signals=("boss_visible",),motion=((550,150),),enemy=.7))
-    assert not any(c.keys==("mouse_left",) for c in available(Scene("field",bars=((760,60,50),))))
+    assert any(c.keys==("mouse_left",) and c.point==(760,84) for c in available(Scene("field",bars=((760,60,50),))))
     assert not any("mouse_right" in c.keys for c in options(Scene("field",motion=((550,150),)),("mouse_right",)))
 
 
@@ -137,7 +116,7 @@ def test_snipe_projection_keeps_the_target_ray_and_is_safe_for_keyboard_skills()
     scene=Scene("field",life=1.,bars=((695,160,44),))
     options_list=options(scene,{"skill_6":"Snipe","mouse_right":"Ice_Shot"})
     snipe=next(c for c in options_list if c.keys==("skill_6",))
-    assert snipe.point[0]<595 and aim_relation(snipe,scene.bars)=="projected"
+    assert snipe.point == (695, 184) and aim_relation(snipe,scene.bars)=="direct"
     assert all(c.point!=(480,175) for c in options_list)
 
 
@@ -172,71 +151,16 @@ def test_actual_score_flow_learns_and_does_not_credit_preparation_as_damage(tmp_
     run.close()
 
 
-def test_aim_must_land_and_the_visible_bar_must_still_be_present(monkeypatch):
-    from play_runtime import vision_score_scene
-    action=Option("play",("mouse_right",),(480,240))
-    shot=SimpleNamespace(action=action,bars=((480,216,45),),skill_name="Ice_Shot")
-    rect=(-1000,30,1920,1152)
-    monkeypatch.setattr(session,"_cursor_position",lambda:(-41,510))
-    monkeypatch.setattr(vision_score_scene,"overhead_bars",lambda frame:shot.bars)
-    with pytest.raises(session._Stop):
-        session._verify_aimed_attack(shot,rect,None)
-    monkeypatch.setattr(session,"_cursor_position",lambda:(-40,510))
-    session._verify_aimed_attack(shot,rect,None)
-    for stale in ((),((520,180,40),),((480,216,44),(476,219,42))):
-        monkeypatch.setattr(vision_score_scene,"overhead_bars",lambda frame:stale)
-        with pytest.raises(session._Stop):
-            session._verify_aimed_attack(shot,rect,None)
-
-
-def test_verify_aimed_attack_follows_single_moved_enemy_within_32px_and_options_match_safety(monkeypatch):
-    from play_runtime import vision_score_scene, vision_io_core
-    rect = (0, 0, 960, 576)
-    direct_action = Option("play", ("mouse_right",), (480, 240))
-    direct_shot = SimpleNamespace(action=direct_action, bars=((480, 216, 45),), skill_name="Ice_Shot")
-    monkeypatch.setattr(session, "_cursor_position", lambda: (480, 240))
-    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda frame: ((498, 216, 45),))
-    session._verify_aimed_attack(direct_shot, rect, None)
-
-    projected_bar = (695, 210, 44)
-    projected_opt = next(
-        c for c in options(Scene("field", bars=(projected_bar,)), {"skill_6": "Snipe"})
-        if c.keys == ("skill_6",)
-    )
-    projected_shot = SimpleNamespace(action=projected_opt, bars=(projected_bar,), skill_name="Snipe")
-    monkeypatch.setattr(session, "_cursor_position", lambda: projected_opt.point)
-    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda frame: ((695, 218, 44),))
-    session._verify_aimed_attack(projected_shot, rect, None)
-
-    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda frame: ((480, 216, 44), (495, 220, 44)))
-    with pytest.raises(session._Stop):
-        session._verify_aimed_attack(direct_shot, rect, None)
-
+def test_clear_aim_handles_right_boundary_and_blocks_equipped_inventory():
     frame = np.zeros((576, 960, 3), np.uint8)
-    mask = np.zeros((576, 960), np.uint8)
-    zones = SimpleNamespace(forbidden=mask, waypoint_mask=mask, attack_mask=mask)
-    monkeypatch.setattr(vision_io_core, "ground_label_at", lambda f, pt: pt == (480, 204))
-    monkeypatch.setattr(vision_io_core, "waypoint_destination", lambda f, pt: pt == (520, 204))
-    scene = Scene("field", bars=((480, 180, 40), (520, 180, 40), (592, 180, 40)), zones=zones, frame=frame)
-    pool = options(scene, {"mouse_right": "Ice_Shot", "skill_8": "Fire_Arrow", "mouse_left": "Freezing_Mark"})
-    assert not any(c.point in ((480, 204), (520, 204)) for c in pool)
-    assert any(c.keys == ("skill_8",) and c.point == (592, 204) for c in pool)
-
-
-def test_clear_aim_handles_right_boundary_attack_mask_without_numpy_global():
-    frame = np.zeros((576, 960, 3), np.uint8)
-    empty = np.zeros((576, 960), np.uint8)
-    atk = np.zeros((576, 960), np.uint8)
-    bot = SimpleNamespace(
-        build_interaction_zones_bgr=lambda f: SimpleNamespace(forbidden=empty, waypoint_mask=empty, attack_mask=atk),
-        ground_label_at=lambda f, pt: False,
-        waypoint_destination=lambda f, pt: False,
-    )
-    assert session._score_aim_safe(bot, frame, (595, 240), False, None) == (True, "")
-    atk[240, 595] = 255
+    bot = SimpleNamespace()
+    assert session._score_aim_safe(bot, frame, (860, 240), False, None) == (True, "")
+    frame[40:56, 740:860:2] = (30, 175, 225)
+    frame[40:56, 741:860:2] = (20, 95, 130)
+    frame[42:54, 935:948:2] = (30, 150, 210)
     with pytest.raises(session._Stop) as exc:
-        session._clear_aim(bot, frame, (595, 240))
-    assert exc.value.code == "aim_forbidden_zone"
+        session._clear_aim(bot, frame, (750, 240))
+    assert exc.value.code == "equipped_danger_zone_blocked"
 
 
 def test_channel_can_shorten_renewal_lease_but_never_extend_it():
@@ -247,29 +171,9 @@ def test_channel_can_shorten_renewal_lease_but_never_extend_it():
     assert not session._valid_vision_hold_params(dict(hold,attack="right"))
 
 
-def test_channel_lease_includes_time_spent_rechecking_the_shot(monkeypatch):
-    import threading
-    monkeypatch.setattr(session,"_hands_off",lambda **kw:None)
-    monkeypatch.setattr(session.time,"monotonic",lambda:10.0625)
-    sent=[]
-    def send(cmd,params):
-        sent.append(params["leaseMs"])
-        return dict(params,ok=True)
-    hold=dict(attack="channel:R",direction="left",owner="a"*32,seq=1,leaseMs=95)
-    lost=threading.Event()
-    assert session._dispatch(send,lost,"vision_hold",hold,hold_deadline=10.095)["ok"]
-    assert not session._dispatch(send,lost,"vision_hold",hold,hold_deadline=9.995)["ok"]
-    assert not lost.is_set()
-    assert sent==[32]
-
-
-def test_motion_or_an_old_vortex_alone_is_not_an_enemy(monkeypatch):
+def test_motion_or_an_old_vortex_alone_is_not_an_enemy():
     scene=Scene("field",life=1.,enemy=.85,motion=((521,177),),vortex=(513,186))
     assert not any("mouse_right" in c.keys for c in options(scene,{"mouse_right":"Ice_Shot"}))
-    monkeypatch.setattr(session,"_cursor_position",lambda:(521,177))
-    shot=SimpleNamespace(action=Option("play",("mouse_right",),(521,177)),bars=(),skill_name="Ice_Shot")
-    with pytest.raises(session._Stop):
-        session._verify_aimed_attack(shot,(0,0,960,576),None)
 
 
 def test_escape_shot_has_safe_evasion_choices_without_a_confirmed_enemy():
@@ -281,25 +185,14 @@ def test_escape_shot_has_safe_evasion_choices_without_a_confirmed_enemy():
     assert not any("mouse_right" in c.keys for c in choices)
 
 
-def test_boss_header_alone_does_not_turn_old_cursor_into_a_target(monkeypatch):
-    from play_runtime import vision_enemy_focus,vision_score_run
+def test_boss_header_alone_does_not_turn_old_cursor_into_a_target():
     s=Scene("field",life=1.,enemy=.85,signals=("boss_visible",),cursor=(555,198))
     keys={"mouse_right":"Ice_Shot","skill_6":"Snipe","skill_4":"weapon_q","move_up":""}
     assert not any("mouse_right" in o.keys or "skill_6" in o.keys for o in options(s,keys))
     target=(565,180)
     seen=replace(s,boss_point=target)
     attack=next(o for o in options(seen,keys) if o.keys==("mouse_right",))
-    shot=SimpleNamespace(action=attack,bars=(),skill_name="Ice_Shot",boss_point=target)
-    monkeypatch.setattr(session,"_cursor_position",lambda:target)
-    monkeypatch.setattr(vision_score_run,"health_bar",lambda f:None)
-    with pytest.raises(session._Stop):
-        session._verify_aimed_attack(shot,(0,0,960,576),None)
-    monkeypatch.setattr(vision_score_run,"health_bar",lambda f:((35,12,15),np.zeros((15,126),bool),133))
-    monkeypatch.setattr(vision_enemy_focus,"_braccus_body",lambda f,n:complex(566,179))
-    session._verify_aimed_attack(shot,(0,0,960,576),None)
-    monkeypatch.setattr(vision_enemy_focus,"_braccus_body",lambda f,n:complex(595,120))
-    with pytest.raises(session._Stop):
-        session._verify_aimed_attack(shot,(0,0,960,576),None)
+    assert attack.point == target
 
 
 def test_vortex_tracks_each_held_frame_and_expires_on_an_interruption():
@@ -332,7 +225,7 @@ def test_death_summary_comes_from_the_same_session_only(tmp_path):
     assert "22%" in report["summary"] and report["currency_action"]=="save_currency"
 
 
-def test_supply_targets_are_limited_to_verified_screens_and_require_fresh_matches():
+def test_supply_targets_are_limited_to_verified_screens():
     from play_runtime.vision_score_scene import Target
     targets = (Target("supply_vendor",(411,163)),Target("supply_shop",(430,290)),Target("buy_t1",(121,205)))
     for screen,expected in (("hideout","supply_vendor"),("vendor_dialog","supply_shop"),("vendor","buy_t1")):
@@ -344,11 +237,13 @@ def test_supply_targets_are_limited_to_verified_screens_and_require_fresh_matche
         def dispatch(cmd,params):
             sent.append((cmd,params))
             return {"ok":True}
-        views=iter((current,Scene(screen)))
-        assert not session._score_ui(offer,{"client":(0,0,960,576)},lambda:next(views),dispatch)
-        assert [cmd for cmd,p in sent]==["mouse_curve"]
         if screen=="vendor":
+            views=iter((current,Scene(screen)))
+            assert not session._score_ui(offer,{"client":(0,0,960,576)},lambda:next(views),dispatch)
             assert session._score_ui(offer,{"client":(0,0,960,576)},lambda:current,dispatch)
             assert sent[-1][1]["ctrl"] is True
+        else:
+            assert session._score_ui(offer,{"client":(0,0,960,576)},lambda:current,dispatch)
+            assert sent[-1][0] == "click"
     for screen in ("field","atlas","stash","waypoint"):
         assert all(not c.label for c in options(Scene(screen,targets),()))

@@ -11,7 +11,13 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .vision_meta_rl import META_AXES
+META_AXES: Tuple[str, ...] = (
+    "route_rl",
+    "combat_rl",
+    "atlas_loop_rl",
+    "trade_craft_rl",
+    "build_research_rl",
+)
 
 SCHEMA_VERSION = 1
 PERF_DIR_NAME = "vision_performance"
@@ -209,12 +215,7 @@ def normalize_outcome_and_evidence(axis: str, outcome: str, evidence: Any) -> Tu
 
 
 def _load_default_evaluator() -> Optional[Callable[[Path], Any]]:
-    try:
-        mod = importlib.import_module(".vision_performance_exam", __package__)
-    except Exception:
-        return None
-    fn = getattr(mod, "evaluate", None)
-    return fn if callable(fn) else None
+    return None
 
 
 def _is_finite_ts(value: Any) -> bool:

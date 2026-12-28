@@ -70,8 +70,6 @@ class LearningFailureProgressTests(unittest.TestCase):
             "pending": 0,
         }
         self.api.session.run.return_value = "종료"
-        self.api.companions.run_companions.return_value = {}
-        self.api.companions.format_companion_lines.return_value = []
 
         modules = patch.dict(
             sys.modules,
@@ -80,15 +78,10 @@ class LearningFailureProgressTests(unittest.TestCase):
                 "play_runtime.vision_teacher": self.api.teacher,
                 "play_runtime.vision_judge": self.api.judge,
                 "play_runtime.vision_session": self.api.session,
-                "play_runtime.vision_companions": self.api.companions,
             },
         )
         modules.start()
         self.addCleanup(modules.stop)
-
-        comp_patch = patch.object(learning_page_mod, "vision_companions", self.api.companions)
-        comp_patch.start()
-        self.addCleanup(comp_patch.stop)
 
         self.page = LearningPage(lambda: False, self.root)
         self.page.resize(860, 640)
@@ -178,19 +171,6 @@ class LearningFailureProgressTests(unittest.TestCase):
     def test_returned_korean_failure_preserves_primary_failure_over_companion_and_auto_log(self):
         page = self.page
 
-        def companion_secondary_noise(root, cancel, emit=None, *, log=None, **kwargs):
-            if callable(emit):
-                emit("UI 보조 시험 시작")
-                emit("보조 시험 실행 중 (UI)")
-                emit("UI 보조 시험 완료")
-                emit("학습 진행 100% 보조 시험 완료")
-                emit("이동 보조 시험 오류")
-            if callable(log):
-                log("보조 시험 실패 (이동: [WinError 10054] 원격 호스트에 의해 강제로 끊겼습니다)")
-            raise ConnectionResetError("[WinError 10054] 원격 호스트에 의해 강제로 끊겼습니다")
-
-        self.api.companions.run_companions.side_effect = companion_secondary_noise
-
         cases = (
             ("comma_mid_progress", "화면 학습 실패, 모델 학습 (WinError 5)", False),
             ("middle_dot_mid_progress", "화면 학습 실패 · 모델 학습 (WinError 5)", False),
@@ -198,8 +178,6 @@ class LearningFailureProgressTests(unittest.TestCase):
         )
         for label, failure_result, emit_100 in cases:
             with self.subTest(case=label):
-                self.api.companions.run_companions.reset_mock()
-
                 def fake_train(root, cancel, emit, _res=failure_result, _e100=emit_100, **kwargs):
                     emit("학습 진행 0% 학습 준비")
                     emit("학습 진행 55% 모델 학습 중")
@@ -211,12 +189,10 @@ class LearningFailureProgressTests(unittest.TestCase):
                 page.vision_train.click()
                 self._finish_job()
 
-                self.api.companions.run_companions.assert_not_called()
                 status = self._assert_primary_failure_visible_and_status(("화면 학습 실패", "WinError 5"))
                 self.assertIsNone(status["progress"]["percent"])
                 self.assertFalse(status["progress"]["indeterminate"])
 
-        self.api.companions.run_companions.reset_mock()
         self._seed_recording("rec_auto_fail", '{"t": 0.2}\n')
         self.api.bridge.train_vision.side_effect = (
             lambda root, cancel, emit, **kwargs: (
@@ -238,9 +214,6 @@ class LearningFailureProgressTests(unittest.TestCase):
 
     def test_primary_raise_before_companions_skips_companions_and_reports_error(self):
         page = self.page
-        self.api.companions.run_companions.side_effect = ConnectionResetError(
-            "[WinError 10054] 원격 호스트에 의해 강제로 끊겼습니다"
-        )
 
         def raising_train(root, cancel, emit, **kwargs):
             emit("학습 진행 0% 학습 준비")
@@ -251,7 +224,6 @@ class LearningFailureProgressTests(unittest.TestCase):
         page.vision_train.click()
         self._finish_job()
 
-        self.api.companions.run_companions.assert_not_called()
         status = self._assert_primary_failure_visible_and_status(("WinError 5",))
         self.assertIn("실패", page.vision_status.text())
         self.assertIsNone(status["progress"]["percent"])
@@ -261,7 +233,6 @@ class LearningFailureProgressTests(unittest.TestCase):
             page._auto_tick()
             self._finish_job()
 
-        self.api.companions.run_companions.assert_not_called()
         self._assert_primary_failure_visible_and_status(("WinError 5",))
         log_text = (self.root / "vision_auto.log").read_text(encoding="utf-8")
         self.assertIn("WinError 5", log_text)
@@ -335,7 +306,6 @@ class LearningFailureProgressTests(unittest.TestCase):
         page.progress.emit("UI 보조 시험 완료")
         self._pump_events()
 
-        self.api.companions.run_companions.assert_not_called()
         self.assertEqual(page.vision_status.text(), "시각 AI 정지")
         self.assertFalse(page.operation.isVisibleTo(page))
         self.assertFalse(page._vision_progress_box.isVisibleTo(page))
@@ -346,71 +316,9 @@ class LearningFailureProgressTests(unittest.TestCase):
         self.assertEqual(cancel_status["error"], "")
         self.assertIsNone(cancel_status["progress"]["percent"])
 
-        entered_companions = Event()
-
-        def ok_train(root, cancel, emit, **kwargs):
-            emit("학습 진행 100% 모델 채택 완료")
-            return "화면 학습 완료 · 별도 세션 검증 통과"
-
-        def cancellable_companions(root, cancel, emit=None, *, log=None, **kwargs):
-            if callable(emit):
-                emit("UI 보조 시험 시작")
-            entered_companions.set()
-            cancel.wait(_STEP_TIMEOUT)
-            return {"ui": {"status": "cancelled"}}
-
-        self.api.bridge.train_vision.side_effect = ok_train
-        self.api.companions.run_companions.side_effect = cancellable_companions
-
-        page.vision_train.click()
-        self._wait_until(entered_companions.is_set, label="entered_companions")
-        page.vision_train.click()
-        self.assertTrue(page._cancel.is_set())
-        self._finish_job()
-
-        self.assertEqual(page.vision_status.text(), "시각 AI 정지")
-        self.assertFalse(page._vision_progress_box.isVisibleTo(page))
-        self.assertNotEqual(page.vision_progress.value(), 100)
-        comp_cancel_status = page.learning_status()
-        self.assertFalse(comp_cancel_status["running"])
-        self.assertEqual(comp_cancel_status["stage"], "idle")
-        self.assertEqual(comp_cancel_status["error"], "")
-        self.assertIsNone(comp_cancel_status["progress"]["percent"])
-
     def test_legacy_success_companion_error_logging_and_keep_model_preserved(self):
         page = self.page
 
-        def ok_train(root, cancel, emit, **kwargs):
-            emit("학습 진행 0% 학습 준비")
-            emit("학습 진행 100% 모델 채택 완료")
-            return "화면 학습 완료 · 별도 세션 검증 통과"
-
-        def failing_companions(root, cancel, emit=None, *, log=None, **kwargs):
-            if callable(emit):
-                emit("UI 보조 시험 시작")
-                emit("보조 시험 실행 중 (UI)")
-            raise ConnectionResetError("[WinError 10054] 원격 호스트에 의해 강제로 끊겼습니다")
-
-        self.api.bridge.train_vision.side_effect = ok_train
-        self.api.companions.run_companions.side_effect = failing_companions
-
-        with self.assertLogs("play_runtime.learning_page", level="WARNING") as captured:
-            page.vision_train.click()
-            self._finish_job()
-
-        self.assertIn("화면 학습 완료", page.vision_status.text())
-        self.assertTrue(page._attempt.is_file())
-        ok_status = page.learning_status()
-        self.assertFalse(ok_status["running"])
-        self.assertEqual(ok_status["stage"], "idle")
-        self.assertEqual(ok_status["error"], "")
-        log_text = (self.root / "vision_auto.log").read_text(encoding="utf-8")
-        self.assertIn("보조 시험", log_text)
-        self.assertIn("WinError 10054", log_text)
-        self.assertTrue(any("WinError 10054" in row for row in captured.output))
-
-        self.api.companions.run_companions.side_effect = None
-        self.api.companions.run_companions.return_value = {}
         for legacy_msg in (
             "검증 성능 하락으로 기존 모델과 지표를 유지했습니다.",
             "새 학습 자료가 없어 기존 모델을 유지했습니다.",

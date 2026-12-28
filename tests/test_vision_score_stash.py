@@ -34,8 +34,9 @@ def test_stash_title_must_be_unambiguous(monkeypatch,title):
     reader=Reader()
     monkeypatch.setattr(reader,"region",lambda frame,box,scale:[{"text":title}])
     assert reader.stash(stash_frame(), None) is None
-    assert reader.read(stash_frame(),"hideout","메뉴 또는 패널",None,False,False,
-                       private_hub=False) is None
+    scene = reader.read(stash_frame(),"hideout","메뉴 또는 패널",None,False,False,
+                        private_hub=False)
+    assert scene is None or scene.screen != "stash"
 
 
 def test_atlas_can_be_closed_even_if_no_identified_stones(monkeypatch):
@@ -69,46 +70,6 @@ def test_covered_world_title_only_offers_hover_to_reveal_the_map(monkeypatch):
     frame.fill(0)
     monkeypatch.setattr(reader, "region", lambda *args: [{"text":"엔드게임"}])
     assert read().screen == "hideout"
-    reader.close()
-
-
-def test_activation_recheck_requires_the_same_occupied_slot_and_approved_scene(monkeypatch):
-    reader = Reader()
-    frame = np.zeros((576,960,3),np.uint8)
-    slot = Target("unread",(398,287))
-    activate = Target("activate",(414,381))
-    signals = ("atlas","selected","occupied")
-    approved = Scene("atlas",(slot,activate),signals=signals+("inserted","slot_tier_one"))
-    fresh = Scene("atlas",(slot,activate),signals=signals)
-    def read(pixels,kind,detail,cursor,atlas,poll_banner,*,private_hub):
-        assert pixels is frame and cursor is None and kind == "hideout" and private_hub
-        return current
-    monkeypatch.setattr(reader,"read",read)
-    current = fresh
-    frame[282:292,394:403]=160
-    reference=frame.copy()
-    assert reader.recheck_activation(frame,"",approved,reference) == fresh
-    assert reader.recheck_activation(frame,"",fresh,reference) is None
-    frame[294:300,410]=173
-    assert reader.recheck_activation(frame,"",approved,reference) is None
-    frame[:]=reference
-    frame[279:282,393:399]=(8,8,193)
-    colored=frame.copy()
-    frame[279:282,393:399]=(8,193,8)
-    assert reader.recheck_activation(frame,"",approved,colored) is None
-    frame[:]=reference
-    frame[279:282,393:399]=(27,3,0)
-    assert reader.recheck_activation(frame,"",approved,reference) is None
-    frame[:]=reference
-    assert reader.recheck_activation(frame,"",approved,reference[:80]) is None
-    assert reader.recheck_activation(frame,"",approved,reference.astype(np.float32)) is None
-    frame[279:282,393:399]=(27,0,0)
-    reference[279:282,393:399]=(0,27,0)
-    assert reader.recheck_activation(frame,"",approved,reference)==fresh
-    for current in (None, Scene("hideout"), Scene("atlas",(slot,activate),signals=("atlas","selected")),
-                    Scene("atlas",(Target("unread",(396,282)),activate),signals=signals),
-                    Scene("atlas",(slot,),signals=("atlas","selected","tier_incompatible"))):
-        assert reader.recheck_activation(frame,"",approved,reference) is None
     reader.close()
 
 

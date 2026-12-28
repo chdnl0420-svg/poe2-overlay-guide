@@ -63,14 +63,15 @@ def test_fully_visible_side_bar_can_be_aimed_without_touching_quest_sidebar():
 
 
 def test_clipped_aim_preserves_line_of_fire_evidence_without_marking_a_direct_hit():
-    from play_runtime.vision_score_scene import aim_relation
+    from play_runtime.vision_score_scene import EXTRA_TARGETS_END, PRE_BAR_ACTION_DIM, aim_relation
     scene=Scene("field",bars=((414,373,26),(354,456,19)))
     pool=options(scene,("mouse_right",))
     arrow=next(p for p in pool if p.point==(440,337))
     assert aim_relation(arrow,scene.bars)=="projected"
     assert not any(p.point==(414,397) for p in pool)
     _,a=features(np.zeros((576,960,3),np.uint8),scene,pool,[0.]*96,None)
-    assert a[pool.index(arrow),-1]==1.
+    assert a[pool.index(arrow),PRE_BAR_ACTION_DIM]==1.
+    assert a[pool.index(arrow),EXTRA_TARGETS_END]==0.
     assert not aim_relation(arrow,((490,180,70),))
     assert aim_relation(arrow,((440,313,23),))=="direct"
 
@@ -210,6 +211,9 @@ def test_parallel_reader_reports_current_gate_and_bars_from_one_image(monkeypatc
         assert result.offset==(175,60) and result.bars==((450,220,49),)
         r.bind(f,raw.copy())
         result=r.read(f,"combat","",None,True,False,map_pool=pool)
+        assert result.offset==(175,60) and result.bars
+        r.bind(f,raw.copy())
+        result=r.read(f,"combat","",None,True,False,map_pool=pool)
         assert result.offset is None and result.bars
 
 
@@ -261,6 +265,8 @@ def test_bars_require_structured_background_and_have_no_power_to_choose_actions(
     assert any(p.kind=="wait" for p in pool)
     assert any(p.keys==("move_right",) for p in pool)
     assert any(p.keys==("mouse_right",) and p.point[0]==396 for p in pool)
+    from play_runtime.vision_score_scene import EXTRA_TARGETS_END, PRE_BAR_ACTION_DIM
     _,vectors=features(np.zeros((576,960,3),np.uint8),scene,pool,[.0]*96,None)
-    assert any(v[-1]>0 for v in vectors)
-    assert all(not v[-1] for p,v in zip(pool,vectors) if not p.point)
+    assert any(v[PRE_BAR_ACTION_DIM]>0 for v in vectors)
+    assert any(v[EXTRA_TARGETS_END]>0 for v in vectors)
+    assert all(not v[PRE_BAR_ACTION_DIM] and not v[EXTRA_TARGETS_END] for p,v in zip(pool,vectors) if not p.point)

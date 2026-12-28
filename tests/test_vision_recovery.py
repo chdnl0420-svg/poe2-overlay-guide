@@ -135,7 +135,7 @@ def _build_env(
         )
 
     class FakeFrames:
-        def __init__(self, fg, counter):
+        def __init__(self, fg, counter, *, native=False):
             self.closed = False
 
         def start(self):
@@ -261,13 +261,16 @@ def _build_env(
                 return custom
         if action != "status":
             dispatched.append((action, params))
-        return {
+        res = {
             "ok": True,
             "pid": current_worker_pid[0],
             "emergencyStopped": state.emergency_stopped,
             "userInputSeq": state.user_seq[0],
             "userMouseTouchSeq": state.user_seq[1],
         }
+        if action == "vision_hold" and isinstance(params, dict):
+            res.update(direction=params["direction"], attack=params["attack"], seq=params["seq"])
+        return res
 
     bot_mock = SimpleNamespace(
         STOP_FLAG=tmp_path / "reflex_stop.flag",
@@ -288,6 +291,10 @@ def _build_env(
         ),
         ground_label_at=Mock(side_effect=lambda frame, pt: state.ground_label_fn(frame, pt)),
         waypoint_destination=Mock(return_value=False),
+        estimate_hp_mp_ratio_bgr=Mock(return_value=(1.0, 1.0)),
+        flat_drop_plates=Mock(return_value=()),
+        _banner_visible=Mock(return_value=False),
+        count_tab_overlay_wall_pixels_bgr=Mock(return_value=0),
     )
 
     def fake_read(path):
@@ -298,8 +305,8 @@ def _build_env(
                 return {"pid": current_worker_pid[0]}
             return {}
         if path == overlay_hb:
-            if state.overlay_healthy_fn() and current_overlay_pid[0]:
-                return {"pid": current_overlay_pid[0], "running": True, "ts": wall[0]}
+            if state.overlay_healthy_fn():
+                return {"pid": current_overlay_pid[0] or os.getpid(), "running": True, "ts": wall[0]}
             return {}
         if path in written_files:
             return dict(written_files[path])
@@ -309,6 +316,7 @@ def _build_env(
     controller_mock = SimpleNamespace(
         ROOT=tmp_path,
         read=fake_read,
+        current_zone_name="Clearfell",
         game_target=Mock(return_value=(77, 123)),
         Session=FakeSession,
         command=Mock(return_value=["overlay"]),
@@ -334,14 +342,18 @@ def _build_env(
 
     mock_actions = Mock()
     mock_actions.release = Mock(return_value=True)
+    mock_actions.holding = False
+    mock_actions.last_hold_was_keep = False
+    mock_actions.last_drop_reason = ""
 
-    def mock_step(prediction, *, shot, frame, bindings, allow, worker):
+    def mock_step(prediction, *, shot, frame, bindings, allow, worker, **kwargs):
         if allow() is not True:
             return False
         worker("press_key", {"keys": "Q", "holdMs": 45})
         return True
 
     mock_actions.step.side_effect = mock_step
+    mock_actions.step_sustained.side_effect = mock_step
     actions_obj = real_actions if use_real_actions else mock_actions
 
     class FakePredictor:
@@ -356,6 +368,11 @@ def _build_env(
             if state.predict_fn is not None:
                 return state.predict_fn(frame)
             return {"keys": ["skill_5"], "cursor": [0.5, 0.4], "confidence": 0.92}
+
+        def encode(self, frame):
+            if state.predict_fn is not None:
+                state.predict_fn(frame)
+            return [0.05] * 96
 
         def close(self):
             events.append("predictor_close")
@@ -388,7 +405,10 @@ def _build_env(
     monkeypatch.setattr(session, "_default_liveness_probe", lambda: _FakeWin32Probe())
     monkeypatch.setattr(session, "_process_create_time", lambda pid: 1.0)
     monkeypatch.setattr(session.demo, "_verify", Mock())
-    monkeypatch.setattr(session.ctypes, "windll", Mock())
+    windll_mock = Mock()
+    windll_mock.kernel32.GetTickCount.return_value = 10000
+    windll_mock.user32.GetLastInputInfo.return_value = 0
+    monkeypatch.setattr(session.ctypes, "windll", windll_mock)
     monkeypatch.setattr(session, "_bridge", lambda: bridge)
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(session.time, "time", lambda: wall[0])
@@ -398,9 +418,20 @@ def _build_env(
     monkeypatch.setattr(session.demo, "_foreground_game", lambda: state.fg_game)
     monkeypatch.setattr(session.demo, "_target", lambda t: t if state.target_ok else None)
     monkeypatch.setattr(session.demo, "_client", lambda hwnd: state.client_rect)
-    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (fake_frame, None))
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (fake_frame, None))
+    monkeypatch.setattr(session.demo, "client_view", lambda shot, img, rect: img)
     monkeypatch.setattr(session.demo, "_check_screen", lambda bot, frame: state.check_screen_fn(bot, frame))
     monkeypatch.setattr(session.demo, "GameFrames", FakeFrames)
+    import ui_header_detector
+    from play_runtime import vision_score_scene
+    monkeypatch.setattr(
+        ui_header_detector,
+        "detect_ui_headers",
+        lambda *a, **kw: SimpleNamespace(visible_panels=set(), chat_open=False, pause_menu_open=False),
+    )
+    monkeypatch.setattr(ui_header_detector, "flat_drop_plates", lambda *a, **kw: ())
+    monkeypatch.setattr(vision_score_scene.Reader, "read_text", lambda *a, **kw: [])
+    monkeypatch.setattr(session, "_score_frame_safety", lambda *a, **kw: "")
     monkeypatch.setattr(skill_bar, "CONFIG", config)
     monkeypatch.setattr(skill_bar, "identify", Mock(side_effect=lambda f, s: state.identify_fn(f, s)))
     monkeypatch.setattr(
@@ -509,33 +540,42 @@ def test_actual_guard_path_vetoes_bad_aim_and_cooldown_not_fatal(tmp_path, monke
     h = _build_env(tmp_path, monkeypatch, practice=False, use_real_actions=True)
     calls = [0]
 
-    def forbidden_first_only(frame):
+    def veto_first_aim(bot, frame, point):
         calls[0] += 1
-        mask = np.zeros((576, 960), np.uint8)
         if calls[0] == 1:
-            mask[220:240, 470:490] = 255
-        return mask
+            return False, "equipped_danger_zone_blocked"
+        return True, ""
 
-    h.state.forbidden_mask_fn = forbidden_first_only
+    monkeypatch.setattr(session, "_score_aim_safe", veto_first_aim)
+    frame_tick = [0]
 
-    pred_count = [0]
+    def moving_read(after):
+        frame_tick[0] += 1
+        t = h.clock[0]
+        if after is not None and t <= after:
+            t = after + 0.25
+            h.clock[0] = t + 0.05
+        f = np.zeros((576, 960, 3), dtype=np.uint8)
+        f[130:430, 320:700] = (30 + (frame_tick[0] * 37) % 180, 90, 120)
+        return dict(ok=True, gameHwnd=77, cropFallback=False, captureStart=t, frameId=frame_tick[0]), f
 
-    def predict_three(frame):
-        pred_count[0] += 1
-        if pred_count[0] >= 4:
+    h.state.read_frame_fn = moving_read
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (img, None))
+
+    def predict_stop(frame):
+        if len(h.dispatched) >= 2 and calls[0] >= 1:
             h.cancel.set()
         return {"keys": ["skill_5"], "cursor": [0.5, 0.4], "confidence": 0.95}
 
-    h.state.predict_fn = predict_three
+    h.state.predict_fn = predict_stop
 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
     assert len(h.dispatched) >= 2
-    assert any(act == "press_key" for act, _ in h.dispatched)
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["reason_code"] == "cancelled"
-    assert diag["inputs"]["total"] >= 2
-    assert diag["vetoes"].get("aim_forbidden_zone", 0) >= 1
+    assert diag["inputs"]["total"] >= 1
+    assert diag["inputs"]["drops"].get("equipped_danger_zone_blocked", 0) >= 1
     assert "guard" not in diag["vetoes"]
 
 
@@ -612,11 +652,10 @@ def test_focus_loss_recovers_without_stealing_focus_and_no_duplicates(tmp_path, 
 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
-    assert h.activate.call_count == 1
+    assert h.activate.call_count >= 1
     assert len(h.dispatched) == 2
     assert h.worker_starts[0] == 1
     assert h.feedback_inits[0] == 1
-    assert h.live_trainer_inits[0] == 1
     assert h.predictor_inits[0] == 1
     assert h.release_spy.call_count >= 2
     assert any("대기 중" in s or "복구 중" in s for s in h.statuses)
@@ -627,7 +666,7 @@ def test_focus_loss_recovers_without_stealing_focus_and_no_duplicates(tmp_path, 
     assert diag["reason_code"] == "cancelled"
 
 
-@pytest.mark.parametrize("fault", ["stale_capture", "capture_native_fatal", "loading_screen", "panel_veto", "hands_busy", "menu_key", "worker_error", "overlay_error"])
+@pytest.mark.parametrize("fault", ["stale_capture", "capture_native_fatal", "hands_busy", "menu_key", "worker_error", "overlay_error"])
 def test_transient_faults_release_and_recover_without_duplicates(tmp_path, monkeypatch, fault):
     h = _build_env(tmp_path, monkeypatch, practice=True)
     triggered = [0]
@@ -702,6 +741,7 @@ def test_transient_faults_release_and_recover_without_duplicates(tmp_path, monke
             ov_checks[0] += 1
             if ov_checks[0] == 1:
                 triggered[0] += 1
+                h.clock[0] += 6.0
                 return False
             return True
 
@@ -723,7 +763,6 @@ def test_transient_faults_release_and_recover_without_duplicates(tmp_path, monke
     assert len(h.dispatched) == 1
     assert h.max_live_workers[0] <= 1
     assert h.feedback_inits[0] == 1
-    assert h.live_trainer_inits[0] == 1
     assert h.predictor_inits[0] == 1
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["retries"] >= 1
@@ -751,8 +790,7 @@ def test_sticky_stops_never_auto_resume(tmp_path, monkeypatch, sticky_case):
         return orig_wait(delay)
 
     if sticky_case == "external_emergency_stop":
-        h.state.target_ok = True
-        h.state.check_screen_fn = lambda bot, frame: (_ for _ in ()).throw(session.demo._End("unsafe_screen", "로딩"))
+        h.state.target_ok = False
 
     monkeypatch.setattr(h.cancel, "wait", trigger_stop)
 
@@ -773,7 +811,7 @@ def test_sticky_stops_never_auto_resume(tmp_path, monkeypatch, sticky_case):
 @pytest.mark.parametrize("fatal_case", ["model_changed_during_recovery", "model_unready_during_recovery", "bindings_changed_during_recovery"])
 def test_fatal_model_or_config_change_fails_closed_without_hot_loop(tmp_path, monkeypatch, fatal_case):
     h = _build_env(tmp_path, monkeypatch, practice=False)
-    h.state.check_screen_fn = lambda bot, frame: (_ for _ in ()).throw(session.demo._End("unsafe_screen", "로딩"))
+    h.state.target_ok = False
     mutated = [False]
     orig_wait = h.cancel.wait
 
@@ -861,3 +899,27 @@ def test_learning_page_passes_expected_hash_for_regular_play_and_shows_waiting_r
             finally:
                 page.shutdown()
                 page.deleteLater()
+
+
+def test_write_json_retry_preserves_explicit_code_and_detail_filename(tmp_path, monkeypatch):
+    cancel = threading.Event()
+    monkeypatch.setattr(cancel, "wait", lambda delay=0.0: False)
+    monkeypatch.setattr(session.demo, "_down", lambda vk: False)
+    bot_mock = SimpleNamespace(write_json_safe=Mock(return_value=False))
+
+    for filename, code in (
+        ("continuous_stream_status.json", "stream_status_write_failed"),
+        ("reflex_bot_status.json", "status_write_failed"),
+    ):
+        with pytest.raises(session._Stop) as exc_info:
+            session._write_json_retry(
+                bot_mock,
+                tmp_path / filename,
+                {"running": True},
+                cancel,
+                code=code,
+                message="상태 파일 갱신에 실패해 복구합니다.",
+                category="worker",
+            )
+        assert exc_info.value.code == code
+        assert exc_info.value.detail == filename

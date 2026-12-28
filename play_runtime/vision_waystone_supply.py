@@ -703,17 +703,16 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         supply.observe(screen,zone,captured,slot_empty=empty)
         return scene
     if screen == "stash" and "personal" in scene.signals:
-        alternatives = tuple(t for t in scene.targets if t.name in ("close","tab","unread")) if not chat else ()
-        kept = alternatives if not chat else tuple(t for t in scene.targets if t.name == "close")
+        base_targets = tuple(t for t in scene.targets if not (chat and t.name != "close"))
         def with_options(extra=()):
-            return tuple(dict.fromkeys((*extra,*kept)))
+            return tuple(dict.fromkeys((*extra,*base_targets)))
         slot = stash_tier_slot(reader.original,supply.tier,reader,cursor)
         count = slot[1] if slot else stash_t1_count(reader.original) if supply.tier == 1 else None
         if count is not None and count > 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=count,map_tab_active=True)
             if bag:
-                return replace(scene,targets=kept)
+                return replace(scene,targets=base_targets)
             point = slot[0]
             acknowledged = supply.stash_tab_ack
             if slot[2] or (acknowledged and acknowledged[:2] == (zone,supply.tier) and 0 <= captured-acknowledged[2] <= 20.):
@@ -735,10 +734,10 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             if bag is None and bag_points:
                 return replace(scene,targets=with_options(Target("unread",p) for p in bag_points))
             if supply.stash_at == captured:
-                return replace(scene,targets=kept,
+                return replace(scene,targets=base_targets,
                                signals=scene.signals+(("supply_empty_t1",) if supply.tier==1 else ())+("supply_empty_tier",))
             if bag is None or bag==0:
-                return replace(scene,targets=alternatives)
+                return replace(scene,targets=base_targets)
         else:
             supply.observe(screen,zone,captured)
         return scene

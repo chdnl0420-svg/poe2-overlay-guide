@@ -73,4 +73,4 @@ def test_grouped_portal_titles_are_observations_only_with_visual_support(monkeyp
     scene=reader.read(frame,"town" if case=="town" else "hideout","메뉴 또는 패널" if case=="covered" else "",
                       None,False,True,private_hub=True)
     seen={t.point for t in scene.targets if t.name=="ring"} if scene else set()
-    assert seen==(set(pts) if case=="open" else set())
+    assert seen==(set(pts) if case in ("open", "covered") else set())

@@ -121,26 +121,10 @@ def test_new_unexamined_candidate_prevents_bag_mismatch(monkeypatch):
     assert mod.Target("unread", (round(0.81 * 960), round(0.65 * 576))) in state.targets
 
 
-def test_preapproved_other_slot_tier_cannot_activate_after_target_changes(monkeypatch):
-    r, f, obs = atlas_reader(monkeypatch, 2)
-    slot = mod.Target("unread", (398, 278))
-    current = mod.Scene("atlas", (slot,), signals=("atlas", "selected", "occupied"))
-    monkeypatch.setattr(r, "read", lambda *args, **kwargs: current)
-    f[274:284,394:404]=165
-    reference=f.copy()
-    for tag in ("slot_tier_1", "slot_tier_one", "slot_tier_3"):
-        approved = mod.Scene("atlas", (slot,), signals=current.signals + ("inserted", tag))
-        assert r.recheck_activation(f, "", approved, reference) is None
-    ok = mod.Scene("atlas", (slot,), signals=current.signals + ("inserted", "slot_tier_2"))
-    assert r.recheck_activation(f, "", ok, reference) == current
-    r.desired_tier=1
-    assert r.recheck_activation(f,"",mod.Scene("atlas",(slot,),signals=current.signals+("inserted",)),reference) is None
-
-
 @pytest.mark.parametrize("reply,undo",[
     ({"ok":True},False), ({"ok":True,"skipped":"cooldown"},True),
     ({"ok":False,"vetoed":"user_input"},True), ({"ok":True,"vetoed":True,"clicks":1},False),
-    ({"ok":False,"interrupted":True},False), (None,False), ("timeout",False), ("cursor",True),
+    ({"ok":False,"interrupted":True},False), (None,False), ("timeout",False),
 ])
 def test_reserved_spend_is_only_cancelled_on_proven_non_delivery(monkeypatch,reply,undo):
     import threading
@@ -148,7 +132,6 @@ def test_reserved_spend_is_only_cancelled_on_proven_non_delivery(monkeypatch,rep
     from play_runtime import vision_session as session
     owner=Mock()
     monkeypatch.setattr(session,"_hands_off",lambda **kw:None)
-    monkeypatch.setattr(session,"_cursor_position",lambda:(510,200) if reply=="cursor" else (480,200))
     def worker(command,params):
         if reply=="timeout":
             raise TimeoutError

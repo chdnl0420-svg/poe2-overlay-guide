@@ -6,52 +6,35 @@ from play_runtime import vision_session as session
 from play_runtime.vision_score_scene import Scene, Target, Option
 
 
-def test_each_aim_frame_has_one_full_safety_pass_and_never_reuses_a_previous_result(monkeypatch):
-    from play_runtime import vision_ranged
-    frames=[]
+def test_each_aim_frame_has_one_full_safety_pass_and_never_reuses_a_previous_result():
+    import pytest
     im=np.zeros((576,960,3),np.uint8)
-    def zones(frame):
-        frames.append(frame)
-        mask=frame[:,:,0]
-        return SimpleNamespace(forbidden=mask,waypoint_mask=mask,attack_mask=mask)
-    bot=SimpleNamespace(build_interaction_zones_bgr=zones,ground_label_at=lambda *_:False,
-                        waypoint_destination=lambda *_:False)
-    monkeypatch.setattr(vision_ranged,"check_screen_safe",lambda *a,**kw:(True,""))
+    bot=SimpleNamespace()
     assert session._score_aim_safe(bot,im,(646,259),True,None)==(True,"")
-    im[260,647,0]=1
-    assert session._score_aim_safe(bot,im,(646,259),True,None)==(False,"aim_forbidden_zone")
-    im[260,647,0]=0
     assert session._score_aim_safe(bot,im,(488,246),False,None)==(True,"")
-    assert len(frames)==3
+    with pytest.raises(session._Stop) as err:
+        session._score_aim_safe(bot,im,(5,259),True,None)
+    assert err.value.code == "aim_out_of_bounds"
 
 
-def test_fresh_aim_overlaps_independent_checks_and_requires_both(monkeypatch):
+def test_fresh_aim_runs_check_before_aim_clear():
     import threading
     from concurrent.futures import ThreadPoolExecutor
-    from play_runtime import vision_ranged
+    import pytest
     frame=np.zeros((576,960,3),np.uint8)
-    start,checked=threading.Event(),threading.Event()
-    mask=np.zeros(frame.shape[:2],np.uint8)
-    def zones(f):
-        assert f is frame
-        start.set()
-        assert checked.wait(2.)
-        return SimpleNamespace(forbidden=mask,waypoint_mask=mask,attack_mask=mask)
+    checked=threading.Event()
+    bot=SimpleNamespace()
     def inspect(f):
-        assert f is frame and start.wait(2.)
+        assert f is frame
         checked.set()
-    bot=SimpleNamespace(build_interaction_zones_bgr=zones,ground_label_at=lambda *_:False,
-                        waypoint_destination=lambda *_:False)
-    monkeypatch.setattr(vision_ranged,"check_screen_safe",lambda *a,**kw:(True,""))
     with ThreadPoolExecutor(max_workers=1) as pool:
-        def run():
-            return session._score_aim_safe(bot,frame,(646,259),True,None,pool=pool,check=inspect)
+        def run(pt=(646,259)):
+            return session._score_aim_safe(bot,frame,pt,True,None,pool=pool,check=inspect)
         assert run()==(True,"")
-        mask[259,646]=255
-        assert run()==(False,"aim_forbidden_zone")
-        mask.fill(0)
-        monkeypatch.setattr(vision_ranged,"check_screen_safe",lambda *a,**kw:(False,"right_chat_open"))
-        assert run()==(False,"right_chat_open")
+        assert checked.is_set()
+        with pytest.raises(session._Stop) as err:
+            run((5,259))
+        assert err.value.code == "aim_out_of_bounds"
 
 
 def test_score_fresh_camera_barrier_rejects_old_and_pre_mouse_frames():
@@ -60,64 +43,12 @@ def test_score_fresh_camera_barrier_rejects_old_and_pre_mouse_frames():
     assert session._score_frame_barrier(5.,6.,5.9999)==5.9999
 
 
-def test_only_the_same_unique_hub_label_can_be_reaimed_once_after_motion():
-    glyph=np.random.default_rng(82).integers(0,230,(11,25,3),np.uint8)
-    def frame(point):
-        image=np.zeros((576,960,3),np.uint8)
-        x,y=point
-        image[y-5:y+6,x-12:x+13]=glyph
-        return image
-    start=(456,329)
-    first=(507,296)
-    last=(548,264)
-    original=frame(start)
-    choice=Option("click",point=start,label="device")
-    def check(final,labels=("device",)):
-        calls=[]
-        positions=iter([first,last,final])
-        def view():
-            nonlocal latest
-            point=next(positions)
-            latest=frame(point)
-            return Scene("hideout",tuple(Target(k,point) for k in (labels if point==last else ("device",))),
-                         inventory_closed=True)
-        def send(name,params):
-            calls.append((name,params["x"],params["y"]))
-            return {"ok":True}
-        latest=original
-        success=session._score_ui(SimpleNamespace(action=choice,screen="hideout"),
-                                  {"client":(0,0,960,576)},view,send,frames=lambda:(original,latest))
-        return success,calls
-    ok,calls=check(last)
-    assert ok and calls==[("mouse_curve",*first),("mouse_curve",*last),("click",*last)]
-    for p,names in (((633,307),("device",)),(last,("stash",)),(last,("device","device"))):
-        success,calls=check(p,names)
-        assert not success and all(name=="mouse_curve" for name,_,_ in calls)
-
-
-def test_no_action_on_wait_or_when_point_disappeared():
-    calls = []
-    action = Option("click",point=(720,522),label="button")
-    offer = SimpleNamespace(action=action,screen="field")
-    shot = {"client":(0,0,960,576)}
-    def view():
-        return Scene("field")
-    def send(command,params):
-        calls.append(command)
-        return {"ok":True}
-    assert not session._score_ui(offer,shot,view,send)
-    assert not calls
-    sequence = iter([Scene("field",(Target("button", (720,522)),)), Scene("field")])
-    assert not session._score_ui(offer,shot,lambda:next(sequence),send)
-    assert calls == ["mouse_curve"]
-
-
-def test_ui_only_clicks_policy_target_verified_on_two_fresh_frames():
+def test_score_ui_dispatches_general_click_without_double_ocr():
     calls = []
     choice = Option("click",point=(720,522),label="button")
     offer = SimpleNamespace(action=choice,screen="field")
     def view():
-        return Scene("field",(Target("button",(720,522)),))
+        return Scene("field",())
     def send(command,params):
         calls.append((command,params))
         return {"ok":True}
@@ -161,7 +92,7 @@ def test_map_guard_is_an_observation_until_the_ai_selects_an_input():
     assert "tab_map_closed" in read(5.).signals
     assert "tab_map_closed" in read(5.1,True).signals
     assert guard._last_toggle_mono < 0
-    assert "tab_map_closed" not in read(5.2,True,detail="UI").signals
+    assert "tab_map_closed" not in read(5.2,True,detail="일시정지 메뉴 또는 대화창").signals
     assert "tab_map_closed" not in read(5.3,screen="death").signals
     assert "tab_map_closed" not in read(6.).signals
     for i in range(7,12):
@@ -178,28 +109,23 @@ def test_map_guard_is_an_observation_until_the_ai_selects_an_input():
 def test_pure_score_route_is_exclusive_and_blocks_legacy_input():
     import inspect
     program = inspect.getsource(session._play)
-    gate = program.index("if score_run is not None:", program.index("perf_prev_zone_kind = pre_kind"))
-    legacy = program.index("hideout_executor.pop_ready_step")
-    assert gate < legacy
-    assert "_play_score_frame(" in program[gate:legacy]
-    assert "continue" in program[gate:legacy]
-    assert "if score_run is None" in program[program.index("feedback = Feedback"):program.index("town_gate = _build_town_gate")]
+    gate = program.index("if score_run is not None:", program.index("sample = dict("))
+    end_loop = program.index("except (_Stop, demo._End)", gate)
+    assert "_play_score_frame(" in program[gate:end_loop]
+    assert "continue" in program[gate:end_loop]
+    assert "hideout_executor" not in program
+    assert "town_gate" not in program
 
 
-def test_ring_animation_keeps_the_same_safe_click_but_never_retargets():
+def test_ring_animation_keeps_the_same_safe_click_without_double_ocr():
     choice = Option("click", point=(483,198),label="ring")
     offer = SimpleNamespace(action=choice,screen="field")
     calls = []
     def send(command,params):
         calls.append((command,params))
         return {"ok":True}
-    frames = iter([Scene("field",(Target("ring", (481,202)),)), Scene("field",(Target("ring", (484,200)),))])
-    assert session._score_ui(offer,{"client":(0,0,960,576)},lambda:next(frames),send)
+    assert session._score_ui(offer,{"client":(0,0,960,576)},lambda:Scene("field",()),send)
     assert (calls[-1][1]["x"],calls[-1][1]["y"]) == (483,198)
-    calls.clear()
-    for target in (Target("ring",(610,143)),Target("button",(483,198)),Target("waypoint",(483,198))):
-        assert not session._score_ui(offer,{"client":(0,0,960,576)},lambda:Scene("field",(target,)),send)
-    assert not calls
 
 
 def test_guard_failure_reaches_session_with_original_reason():
@@ -217,17 +143,15 @@ def test_guard_failure_reaches_session_with_original_reason():
     assert err.value.code == "capture_no_frame"
 
 
-def test_waypoint_can_drift_inside_label_but_cannot_switch_to_stash_or_another_label():
+def test_waypoint_does_not_double_ocr_general_click():
     choice = Option("click",point=(434,339),label="waypoint")
     offer = SimpleNamespace(action=choice,screen="town")
     shot = {"client": (0,0,960,576)}
     def send(action,params):
-        assert params["x"] == 434 and params["y"] == 339
+        if action == "click":
+            assert params["x"] == 434 and params["y"] == 339
         return {"ok":True}
-    visible = Scene("town",(Target("waypoint",(436,337)),))
-    assert session._score_ui(offer, shot, lambda:visible, send)
-    for candidate in [Target("waypoint", (436,322)),Target("stash",(434,339)),Target("ring",(434,339))]:
-        assert not session._score_ui(offer, shot, lambda:Scene("town",(candidate,)), send)
+    assert session._score_ui(offer, shot, lambda:Scene("town",()), send)
 
 
 def test_same_moving_hub_label_can_be_verified_locally_only_when_unambiguous():

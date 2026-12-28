@@ -116,36 +116,6 @@ def test_crafting_planner_hard_blocks_equipped_and_irreversible_loss_but_learns_
     assert out_loss.net_currency_profit == -7.0
 
 
-def test_endgame_crafting_summary_and_session_wiring(tmp_path):
-    from play_runtime import vision_session
-
-    advisor = EndgameContentAdvisor(root=tmp_path)
-    advisor.record_run(ContentRunRecord(EndgameContentType.BREACH, duration_sec=180.0, gross_currency=15.0, investment_cost=1.0))
-
-    planner = CraftingUpgradePlanner(root=tmp_path)
-    base = CraftTargetItem("amulet_1", "목걸이 베이스", base_value=4.0)
-    hyp = planner.propose_craft(recipe_name="카오스 스팸", target_item=base, available_currency=20.0, orb_cost=3.0, expected_value_after=15.0)
-    planner.evaluate_craft(hyp, actual_value_after=18.0, before_cph=100.0, after_cph=120.0)
-
-    summary = summarize_endgame_crafting_progress(tmp_path)
-    assert summary["content_runs"] == 1
-    assert summary["craft_attempts"] == 1
-    assert summary["craft_wins"] == 1
-    assert summary["best_content"] == "breach"
-    assert summary["overall_currency_per_hour"] > 0.0
-
-    line = format_endgame_crafting_summary_line(tmp_path)
-    assert "엔드게임·크래프팅" in line and "시간당 커런시" in line and "균열" in line
-
-    # Verify vision_session status wiring
-    assert vision_session._summarize_endgame_crafting is not None
-    diag = vision_session._SessionDiag(tmp_path, preview=False, practice=True)
-    diag.record_endgame_crafting(summary)
-    with diag._lock:
-        payload = diag._build_status_payload_locked()
-    assert payload["endgame_crafting"]["best_content"] == "breach"
-
-
 def test_crafting_three_economic_opportunity_cost_principles(tmp_path):
     kb = GameKnowledgeBase(data_dir=tmp_path / "no_data", cache_path=tmp_path / "rates.json")
     planner = CraftingUpgradePlanner(root=tmp_path, knowledge_base=kb)

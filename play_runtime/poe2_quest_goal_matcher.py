@@ -1489,7 +1489,10 @@ class QuestGoalTracker:
         h, w = img_bgr.shape[:2]
         if h < 120 or w < 160:
             return
-        from .portal_detail import read_portal_detail
+        try:
+            from .portal_detail import read_portal_detail
+        except ImportError:
+            read_portal_detail = None
         with self._lock:
             scope = (self.current_zone, self.instance_key, self.stage_id)
             name = normalize_ko_text(self.goal_profile.get("goalSummary"))
@@ -1504,7 +1507,7 @@ class QuestGoalTracker:
             self._world_signs, self._sign_scope, self._sign_time = signs, scope, started
         detail = []
         worker = self.portal_worker
-        if worker is not None and self._ocr_engine:
+        if worker is not None and self._ocr_engine and read_portal_detail is not None:
             detail = read_portal_detail(img_bgr, self._ocr_engine, worker, index=obs_seq or 0)
         local_zone, labels = _match_local_labels(img_bgr) if self._ocr_engine else ("", [])
         q_crop = img_bgr[int(h*0.03):int(h*0.36), int(w*0.72):]
@@ -1649,8 +1652,11 @@ class QuestGoalTracker:
             inst_changed, self._instance_changed = self._instance_changed, False
             goals = [p for p in self.goal_points if self._same_label(img_bgr, p[0], p[1])]
             avoid = [dict(b) for b in self.avoid_boxes if self._same_label(img_bgr, b["cx"], b["cy"])]
-            from .portal_detail import verified_portal_points
-            portal_points = verified_portal_points(img_bgr, self.portal_observations)
+            try:
+                from .portal_detail import verified_portal_points
+                portal_points = verified_portal_points(img_bgr, self.portal_observations)
+            except ImportError:
+                portal_points = []
             signs = (verified_world_signs(img_bgr, self._world_signs)
                      if self._sign_scope == (self.current_zone, self.instance_key, self.stage_id)
                      and time.monotonic()-self._sign_time < 2.0 else [])

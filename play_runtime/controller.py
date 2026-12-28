@@ -20,17 +20,34 @@ from .state import ROOT, ASSETS, read, initialize, log_event
 class _NullComputer:
     manual = False
     level = None
+    verified_gold = None
+    inventory_opened = False
+
+    def busy(self):
+        return False
 
 
 class _NullLive:
     def __init__(self, *_args, **_kwargs):
         self.computer = _NullComputer()
         self.connection_issue = None
+        self.gold_target = None
+        self.connected = False
+        self.review_requested = False
+        self.sessions = 0
+        self.frames = 0
+        self.decisions = type("_NullDecisions", (), {"pending": None})()
+
+    def focus_allowed(self):
+        return True
 
     def is_alive(self):
         return False
 
     def join(self, *_args, **_kwargs):
+        return None
+
+    def set_gold(self, *_args, **_kwargs):
         return None
 
 
@@ -262,7 +279,10 @@ class FallbackFarmTracker:
         self._empty_since = None
 
     def sync_travel(self, app, zone, now):
-        from .farm_travel import sync_portal
+        try:
+            from .farm_travel import sync_portal
+        except ImportError:
+            return
         cancelled = sync_portal(app, zone, now)
         if zone and zone != self.cancelled_zone:
             self.cancelled_zone = ""
@@ -998,14 +1018,6 @@ class Session(threading.Thread):
             if recovering:
                 self.tools(True, False)
                 continue
-            if in_field and not self.live.computer.inventory_opened and not data.get("deathFrame") and data.get("mode")!="UI_OPEN_SAFE_PAUSE":
-                tuning = bot.load_tuning()
-                for key, stat, threshold, cooldown in (("1", "lastHpRatio", "hp_flask_threshold", 1.6),
-                                                       ("2", "lastMpRatio", "mp_flask_threshold", 2.5)):
-                    if .01 < data.get(stat, 1) < tuning[threshold] and now-last[key] > cooldown and not self.stop_event.is_set():
-                        result = bot.call_worker("press_key", {"keys": key})
-                        log_event("session", "flask", key=key, value=data[stat], accepted=bool(result.get("ok")))
-                        last[key] = now
             if rest_hold:
                 self.tools(True, False)
                 continue

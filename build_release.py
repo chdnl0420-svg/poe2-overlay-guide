@@ -62,16 +62,9 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "poe2_full_tree",
     "currency_stash_scanner",
     "play_runtime.vision_reward_guard",
-    "play_runtime.vision_performance_exam",
     "play_runtime.vision_performance_events",
     "play_runtime.learning_page",
-    "play_runtime.vision_ppo_session",
-    "play_runtime.vision_ppo_evidence",
-    "play_runtime.vision_town_recording",
     "play_runtime.vision_activity_recorder",
-    "play_runtime.vision_town_goal",
-    "play_runtime.vision_town_control",
-    "play_runtime.vision_town_exam",
 ]
 
 OPTIONAL_DUBBING_MODULES: Tuple[str, ...] = (
@@ -212,7 +205,6 @@ MCP_EXCLUDED_MODULES: Tuple[str, ...] = (
     "torch",
     "torchvision",
     "play_runtime.vision_exam",
-    "play_runtime.vision_exam_v2",
     "play_runtime.vision_policy",
     "play_runtime.vision_bridge",
     "play_runtime.vision_session",
@@ -271,10 +263,6 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
         "--exclude-module", "torch",
         "--exclude-module", "torchvision",
         "--exclude-module", "play_runtime.vision_policy",
-        "--exclude-module", "play_runtime.vision_ui_exam",
-        "--exclude-module", "play_runtime.vision_nav_exam",
-        "--exclude-module", "play_runtime.vision_quest_exam",
-        "--exclude-module", "play_runtime.vision_activity_exam",
         "--name",
         "Poe2GuideOverlay",
         "--add-data",
@@ -292,19 +280,12 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
     ])
     for name in ("__init__.py", "game_worker.ps1", "poe2_label_features.npz", "skill_features.npz",
                  "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
-                 "panels.py", "poe2_quest_goal_matcher.py", "vision_io_core.py", "vision_policy.py", "vision_exam.py",
-                 "vision_exam_v2.py", "vision_bridge.py", "vision_companions.py", "vision_ppo_worker.py",
-                 "recording_sources.py", "full_retrain.py", "play_goal.py",
-                 "vision_route_map.py", "vision_route_reward.py",
-                 "vision_route_policy.py", "vision_route_runtime.py",
-                 "vision_combat_rl.py", "vision_meta_rl.py", "vision_atlas_rl.py",
-                 "vision_trade_rl.py", "vision_build_rl.py", "vision_move_rl.py", "vision_loot_rl.py", "vision_portal_rl.py", "vision_hideout_rl.py", "vision_exit_rl.py",
-                 "vision_hideout_executor.py", "vision_currency_counter.py", "vision_market_price_learner.py",
+                 "panels.py", "poe2_quest_goal_matcher.py", "vision_io_core.py", "vision_policy.py",
+                 "vision_bridge.py", "recording_sources.py", "full_retrain.py", "play_goal.py",
+                 "vision_currency_counter.py", "vision_market_price_learner.py",
                  "poe2_build_calculator.py",
                  "vision_atlas_mapping.py", "vision_trade_upgrade.py", "vision_passive_tree.py", "vision_game_knowledge.py", "vision_endgame_crafting.py",
-                 "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py",
-                 "vision_performance_exam.py", "vision_performance_events.py",
-                 "vision_reward_guard.py", "vision_activity_exam.py", "vision_town_exam.py"):
+                 "vision_performance_events.py", "vision_reward_guard.py"):
         target = ROOT / "play_runtime" / name
         if target.is_symlink() or not target.resolve(strict=False).is_relative_to(ROOT.resolve()):
             raise ValueError(f"Unsafe bundle path: {target}")

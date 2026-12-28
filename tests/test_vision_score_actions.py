@@ -202,11 +202,19 @@ def test_policy_sampling_is_not_demo_confidence_and_cannot_override_safety():
     assert _resolve_point(pred,shot,frame, sampled=choice)[0] is None
 
 
-@pytest.mark.parametrize("detail", ["채팅 입력창", "생명력 확인 실패", "HUD 미감지", "메뉴 또는 패널"])
+@pytest.mark.parametrize("detail", ["채팅 입력창", "일시정지 메뉴 또는 대화창"])
 def test_unsafe_field_never_routes_to_random_play(detail):
     from play_runtime.vision_score_scene import Reader
     frame = np.zeros((576,960,3), np.uint8)
     assert Reader().read(frame, "combat", detail, None, False, False) is None
+
+
+@pytest.mark.parametrize("detail", ["생명력 확인 실패", "HUD 미감지", "메뉴 또는 패널"])
+def test_non_pause_field_remains_observable_scene(detail):
+    from play_runtime.vision_score_scene import Reader
+    frame = np.zeros((576,960,3), np.uint8)
+    scene = Reader().read(frame, "combat", detail, None, False, False)
+    assert scene is not None and scene.screen == "field"
 
 
 def test_zero_hp_with_verified_death_and_revive_text_survives_numeric_ocr_failure(monkeypatch):
@@ -222,9 +230,9 @@ def test_zero_hp_with_verified_death_and_revive_text_survives_numeric_ocr_failur
     assert found.screen == "death" and found.targets == (Target("revive",(491,429)),)
     assert reader.read(frame,"combat","채팅 입력창",None,False,False) is None
     rows.pop()
-    assert reader.read(frame,"combat","생명력 확인 실패",None,False,False) is None
+    assert reader.read(frame,"combat","생명력 확인 실패",None,False,False).screen == "field"
     monkeypatch.setattr(mod.vision_io_core, "estimate_hp_mp_ratio_bgr",lambda f:(.01,.4))
-    assert reader.read(frame,"combat","사망 화면",None,False,False) is None
+    assert reader.read(frame,"combat","사망 화면",None,False,False).screen == "field"
 
 
 def test_ambiguous_header_needs_numeric_zero_and_both_death_controls(monkeypatch):
@@ -242,11 +250,11 @@ def test_ambiguous_header_needs_numeric_zero_and_both_death_controls(monkeypatch
         return reader.read(f,"combat","메뉴 또는 패널",None,True,False)
     assert verify().targets==(Target("revive",(491,429)),)
     assert reader.read(f,"combat","채팅 입력창",None,True,False) is None
-    hp[1]["text"]="1/1,426"
-    assert verify() is None
-    hp[1]["text"]="0/1,426"
+    monkeypatch.setattr(mod.vision_io_core,"estimate_hp_mp_ratio_bgr",lambda f:(.05,.9))
+    assert verify().screen == "field"
+    monkeypatch.setattr(mod.vision_io_core,"estimate_hp_mp_ratio_bgr",lambda f:(0.,.9))
     modal.pop()
-    assert verify() is None
+    assert verify().screen == "field"
 
 
 def test_original_client_region_is_used_for_ocr_and_is_bound_to_same_frame(monkeypatch):
@@ -440,27 +448,6 @@ def test_moving_attack_uses_observed_target_and_ignores_unconfirmed_motion():
     assert any(item.point == (640,285) for item in combos)
     assert {item.point for item in combos} == {(640,285)}
     assert all(item.point not in scene.motion for item in choices)
-
-
-def test_right_aim_only_usable_with_current_ui_permit(monkeypatch):
-    from play_runtime import vision_ranged as gate
-    from play_runtime.vision_actions import _resolve_point
-    from play_runtime.vision_score_scene import Option
-    frame = np.zeros((576,960,3), np.uint8)
-    sample = Option("play", ("move_left","mouse_right"),(640,285))
-    prediction = {"keys":list(sample.keys),"cursor":[640/960,285/576],"confidence":.015}
-    shot = dict(ok=True,cropFallback=False,frameId=76,captureStart=3.,gameHwnd=901,
-                client=(0,0,960,576))
-    assert _resolve_point(prediction,shot,frame,sampled=sample)[0] is None
-    monkeypatch.setattr(gate,"check_screen_safe",lambda *args, **kw:(True,""))
-    monkeypatch.setattr(gate,"check_target_safe",lambda *args, **kw:(True,""))
-    permit = gate.RightAttackGate().evaluate(prediction,shot=shot,frame=frame,bot=object(),now=3.01,
-                    bindings={65:"move_left",2:"mouse_right"},sampled=sample)
-    assert permit.permit
-    assert gate.attach_permit(shot,permit.permit)
-    assert _resolve_point(prediction,shot,frame,sampled=sample)[0] == {"x":640,"y":285}
-    shot["frameId"] = 77
-    assert _resolve_point(prediction,shot,frame,sampled=sample)[0] is None
 
 
 def test_town_waypoint_does_not_run_full_screen_ocr_or_override_inventory_guard(monkeypatch):

@@ -94,12 +94,16 @@ class Exploration:
         self.motion = tuple((int(96 + x * 2), int(64 + y * 2)) for x, y in residual)
         self.shift = -complex(*np.median(shifts[inliers], axis=0)) * 2
         self.verified += 1
+        self.since_frontier += dt
         if abs(self.shift) < 2:
             self.stalled += dt
+            if self.since_frontier >= 4.5 and not danger:
+                self.travel = 0.
+                self.since_frontier = 0.
+                return -.14
             return -.04 * dt if self.stalled > 2. and not danger else 0.
         self.position += self.shift
         self.travel += abs(self.shift)
-        self.since_frontier += dt
         self.stalled = 0.
         if self.verified < 2:
             return 0.
@@ -111,8 +115,9 @@ class Exploration:
                 self.anchors.append((self.position, sig))
                 self.travel = self.since_frontier = 0.
                 return .09 if not danger else 0.
-        if self.travel > 400 and self.since_frontier > 3. and not danger:
+        if (self.travel > 400 and self.since_frontier > 3. or self.since_frontier >= 4.5) and not danger:
             self.travel = 0.
+            self.since_frontier = 0.
             return -.14
         return 0.
 
@@ -165,6 +170,7 @@ class Expedition:
         self.explored_maps = set(data.get("explored_maps", ()))
         self.combat_maps = set(data.get("combat_maps", ()))
         self.overtime_return = data.get("overtime_return", "")
+        self.early_exited = data.get("early_exited", "")
         self.cycles = data.get("cycles", 0)
         self.last_clear = data.get("last_clear", "")
         self.private_hub = data.get("private_hub", "")
@@ -190,7 +196,7 @@ class Expedition:
                     private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished,
                     desired_tier=self.desired_tier,slot_tier=self.slot_tier,paid_stages=sorted(self.paid_stages),
                     play_seconds=self.play_seconds,baseline_runs=sorted(self.baseline_runs),
-                    overtime_return=self.overtime_return,explored_maps=sorted(self.explored_maps),
+                    overtime_return=self.overtime_return,early_exited=self.early_exited,explored_maps=sorted(self.explored_maps),
                     combat_maps=sorted(self.combat_maps),
                     active_tier=self.active_tier,run_deaths=self.run_deaths)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
@@ -266,8 +272,8 @@ class Expedition:
             self.streak = self.streak + 1 if "complete" in signals else 0
         if atlas:
             if (changed and zone in self.seen and self.kind=="hideout" and self.zone==self.private_hub
-                    and zone==self.unfinished==self.overtime_return and not deaths
-                    and "portal_entry" in signals and "repeat_map" not in self.paid_stages):
+                    and zone==self.unfinished and zone in (self.overtime_return, self.early_exited)
+                    and not deaths and "portal_entry" in signals and "repeat_map" not in self.paid_stages):
                 reward["repeat_map"]=-.3
                 self.paid_stages.add("repeat_map")
             if changed and zone not in self.seen:
@@ -296,6 +302,7 @@ class Expedition:
                 elif valid_entry and replacement:
                     reward["entered"] = 2.
                 self.overtime_return = ""
+                self.early_exited = ""
                 self.seen.add(zone)
                 self.stages.clear()
                 self.paid_stages.clear()
@@ -312,6 +319,7 @@ class Expedition:
                 self.stages.clear()
                 self.paid_stages.clear()
                 self.overtime_return = ""
+                self.early_exited = ""
                 self.last_clear = zone
                 reward["clear"] = 5.
         elif kind == "hideout" and "unverified_hub" not in signals:
@@ -348,6 +356,7 @@ class Expedition:
                             reward["overtime_return"] = .3
                     else:
                         reward["early_exit"] = -2.25
+                        self.early_exited = self.zone
             replacement=self._replacement()
             verified_slot=(not replacement or ("occupied" in signals and not deaths))
             if hub and verified_slot and not invalid_slot and "inserted" in signals and (

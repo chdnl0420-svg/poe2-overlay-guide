@@ -222,6 +222,7 @@ class VisionPracticeMcpTests(unittest.TestCase):
                 "stage",
                 "counters",
                 "reason",
+                "performance_exam",
             },
         )
         self.assertFalse(data["active"])

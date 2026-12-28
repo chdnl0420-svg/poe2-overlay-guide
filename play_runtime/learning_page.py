@@ -9,14 +9,13 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from threading import Event, Lock, Thread
 import time
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from . import learning_history
-from . import vision_companions
-from .vision_route_policy import format_route_summary_lines
 try:
     from .vision_passive_tree import format_passive_research_summary_line
 except ImportError:
@@ -1015,11 +1014,7 @@ class LearningPage(QtWidgets.QWidget):
         self._performance_timer.start(10000)
 
     def _refresh_performance(self):
-        try:
-            reader = importlib.import_module(".vision_performance_exam", __package__)
-            summary = _performance_summary(reader.read_summary(self.root))
-        except Exception:
-            summary = {}
+        summary = {}
         self._performance_exam = summary
         stamp = summary.get("evaluated_at")
         when = "데이터 대기"
@@ -2418,8 +2413,6 @@ class LearningPage(QtWidgets.QWidget):
                     else:
                         parts.append(f"새 시험 회피 {expected}/{required}회 ({remaining}회 더 필요)")
 
-        parts.extend(vision_companions.format_companion_lines(self.root))
-        parts.extend(format_route_summary_lines(self.root))
         passive_line = format_passive_research_summary_line(self.root)
         if passive_line:
             parts.append(passive_line)
@@ -2760,26 +2753,7 @@ class LearningPage(QtWidgets.QWidget):
         return current
 
     def _run_companions(self, *, emit=None, cancel=None):
-        cancel_ev = self._cancel if cancel is None else cancel
-        progress_emit = self.progress.emit if emit is None else emit
-        if cancel_ev.is_set():
-            return
-        progress_emit("보조 시험 준비 중")
-        try:
-            vision_companions.run_companions(
-                self.root,
-                cancel_ev,
-                progress_emit,
-                log=self._append_log,
-            )
-        except Exception as exc:
-            if cancel_ev.is_set():
-                return
-            reason = str(exc).strip() or type(exc).__name__
-            detail = f"보조 시험 실행 오류 ({_clean_visible(reason)}), 건너뛰고 계속 진행"
-            _logger.warning("%s", detail)
-            self._append_log(detail)
-            progress_emit(detail)
+        return
 
     @staticmethod
     def _is_failed_train_result(result):

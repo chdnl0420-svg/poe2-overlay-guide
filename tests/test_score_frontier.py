@@ -137,9 +137,9 @@ def test_sustained_frontier_is_an_observation_and_not_a_force_command():
     reader=Reader()
     assert reader.track_frontier(((30,70),(-120,30))) == (30,70)
     assert reader.track_frontier(((-32,-11),(40,63))) == (40,63)
-    assert reader.track_frontier(()) is None
+    assert reader.track_frontier(()) == (40,63)
     assert reader.track_frontier(((-32,-11),(30,48))) == (30,48)
-    assert reader.track_frontier(((-168,-80),)) is None
+    assert reader.track_frontier(((-168,-80),)) == (30,48)
     assert reader.track_frontier(((-170,-81),)) == (-170,-81)
 
 

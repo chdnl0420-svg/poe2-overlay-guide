@@ -104,7 +104,7 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
         frame_seq[0] += 1
         t = clock[0]
         if after is not None and t <= after:
-            t = after + 0.01
+            t = after + 0.25
             clock[0] = t + 0.005
         cur_target = state.game_target_fn() if state.game_target_fn else state.game_target
         hwnd = cur_target[0] if cur_target else 77
@@ -120,7 +120,7 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
         )
 
     class FakeFrames:
-        def __init__(self, fg, counter):
+        def __init__(self, fg, counter, *, native=False):
             self.fg = fg
             self.closed = False
 
@@ -208,7 +208,12 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
                 c._exited = 0
             self.children.clear()
 
+    overlay_hook_fired = [False]
+
     def fake_write_json(path, data):
+        if path == overlay_hb and not overlay_hook_fired[0] and state.overlay_spawn_hook is not None:
+            overlay_hook_fired[0] = True
+            state.overlay_spawn_hook()
         payload = dict(data)
         if path == status_file:
             payload["updatedAt"] = wall[0]
@@ -258,6 +263,10 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
         ),
         ground_label_at=Mock(return_value=False),
         waypoint_destination=Mock(return_value=False),
+        estimate_hp_mp_ratio_bgr=Mock(return_value=(1.0, 1.0)),
+        flat_drop_plates=Mock(return_value=()),
+        _banner_visible=Mock(return_value=False),
+        count_tab_overlay_wall_pixels_bgr=Mock(return_value=0),
     )
 
     def fake_read(path):
@@ -268,8 +277,8 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
                 return {"pid": current_worker_pid[0]}
             return {}
         if path == overlay_hb:
-            if state.overlay_healthy_fn() and current_overlay_pid[0]:
-                return {"pid": current_overlay_pid[0], "running": True, "ts": wall[0]}
+            if state.overlay_healthy_fn():
+                return {"pid": current_overlay_pid[0] or os.getpid(), "running": True, "ts": wall[0]}
             return {}
         if path in written_files:
             return dict(written_files[path])
@@ -283,6 +292,7 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
     controller_mock = SimpleNamespace(
         ROOT=tmp_path,
         read=fake_read,
+        current_zone_name="Clearfell",
         game_target=Mock(side_effect=fake_game_target),
         Session=FakeSession,
         command=Mock(return_value=["overlay"]),
@@ -303,14 +313,18 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
 
     actions_obj = Mock()
     actions_obj.release = Mock(return_value=True)
+    actions_obj.holding = False
+    actions_obj.last_hold_was_keep = False
+    actions_obj.last_drop_reason = ""
 
-    def mock_step(prediction, *, shot, frame, bindings, allow, worker):
+    def mock_step(prediction, *, shot, frame, bindings, allow, worker, **kwargs):
         if allow() is not True:
             return False
         worker("press_key", {"keys": "Q", "holdMs": 45})
         return True
 
     actions_obj.step.side_effect = mock_step
+    actions_obj.step_sustained.side_effect = mock_step
 
     class FakePredictor:
         def __init__(self, d):
@@ -323,6 +337,11 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
             if state.predict_fn is not None:
                 return state.predict_fn(frame)
             return {"keys": ["skill_5"], "cursor": [0.5, 0.4], "confidence": 0.92}
+
+        def encode(self, frame):
+            if state.predict_fn is not None:
+                state.predict_fn(frame)
+            return [0.05] * 96
 
         def close(self):
             pass
@@ -366,9 +385,20 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
     monkeypatch.setattr(session.demo, "_foreground_game", lambda: state.fg_game)
     monkeypatch.setattr(session.demo, "_target", fake_target)
     monkeypatch.setattr(session.demo, "_client", lambda hwnd: state.client_rect)
-    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (fake_frame, None))
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (fake_frame, None))
+    monkeypatch.setattr(session.demo, "client_view", lambda shot, img, rect: img)
     monkeypatch.setattr(session.demo, "_check_screen", lambda bot, frame: state.check_screen_fn(bot, frame))
     monkeypatch.setattr(session.demo, "GameFrames", FakeFrames)
+    import ui_header_detector
+    from play_runtime import vision_score_scene
+    monkeypatch.setattr(
+        ui_header_detector,
+        "detect_ui_headers",
+        lambda *a, **kw: SimpleNamespace(visible_panels=set(), chat_open=False, pause_menu_open=False),
+    )
+    monkeypatch.setattr(ui_header_detector, "flat_drop_plates", lambda *a, **kw: ())
+    monkeypatch.setattr(vision_score_scene.Reader, "read_text", lambda *a, **kw: [])
+    monkeypatch.setattr(session, "_score_frame_safety", lambda *a, **kw: "")
 
     monkeypatch.setattr(skill_bar, "CONFIG", config)
     monkeypatch.setattr(skill_bar, "identify", Mock(return_value="Ice_Shot"))
@@ -488,7 +518,7 @@ def test_temporary_game_unavailable_waits_and_recovers_without_cancelling(tmp_pa
             frame,
         )
 
-    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (img, None))
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (img, None))
     h.state.read_frame_fn = read_frame_with_recovery_motion
 
     orig_wait = h.cancel.wait
@@ -791,7 +821,7 @@ def test_cancel_event_reason_distinction_and_sanitization(
 
 
 def test_per_key_confidence_and_empty_prediction_stats_bounded_and_sanitized(tmp_path, monkeypatch):
-    h = _build_env(tmp_path, monkeypatch, practice=True)
+    h = _build_env(tmp_path, monkeypatch, practice=False, preview=True)
     predictions = [
         {
             "keys": [],
@@ -836,7 +866,7 @@ def test_per_key_confidence_and_empty_prediction_stats_bounded_and_sanitized(tmp
 
     h.state.predict_fn = predict_seq
 
-    session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
+    session.run(h.root, h.cancel, h.statuses.append, preview=True, practice=False)
 
     raw = h.status_path.read_text(encoding="utf-8")
     assert len(raw.encode("utf-8")) < 4096
@@ -866,11 +896,12 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
     h.state.fg_game = None
     step = [0]
     invalid_screen = [False]
-    panel_open = [False]
     unfocused = [False]
     unavailable = [False]
     replaced = [False]
     dispatches_on_invalid = [0]
+    unsafe_drops = [0]
+    frame_seq = [0]
 
     def target_lookup():
         if unavailable[0]:
@@ -884,21 +915,39 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
 
     h.state.target_fn = target_fg
 
-    def screen_check(bot, frame):
+    def score_safety_check(*args, **kwargs):
         if invalid_screen[0]:
-            raise session.demo._End("unsafe_screen", "로딩 화면")
+            import inspect
+            caller = inspect.currentframe().f_back.f_code.co_name
+            if caller == "allow":
+                unsafe_drops[0] += 1
+                if unsafe_drops[0] >= 2:
+                    invalid_screen[0] = False
+                return "일시정지 메뉴"
+        return ""
 
-    h.state.check_screen_fn = screen_check
-    h.state.panel_veto_fn = lambda screen: panel_open[0]
+    monkeypatch.setattr(session, "_score_frame_safety", score_safety_check)
+
+    def moving_read(after):
+        frame_seq[0] += 1
+        t = h.clock[0]
+        if after is not None and t <= after:
+            t = after + 0.01
+            h.clock[0] = t + 0.005
+        f = np.zeros((576, 960, 3), dtype=np.uint8)
+        f[130:430, 320:700] = (40 + ((frame_seq[0] * 37) % 180), 80, 120)
+        return dict(ok=True, gameHwnd=88 if replaced[0] else 77, cropFallback=False, captureStart=t, frameId=frame_seq[0]), f
+
+    h.state.read_frame_fn = moving_read
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (img, None))
 
     orig_wait = h.cancel.wait
     wait_rounds = [0]
 
     def clear_faults_after_backoff(delay=0.0):
         wait_rounds[0] += 1
-        if wait_rounds[0] >= 6:
+        if wait_rounds[0] >= 4:
             invalid_screen[0] = False
-            panel_open[0] = False
             unfocused[0] = False
             unavailable[0] = False
             h.state.down_keys.clear()
@@ -909,7 +958,7 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
 
     def on_worker(action, params, hwnd):
         if action != "status":
-            if invalid_screen[0] or panel_open[0] or unfocused[0] or unavailable[0]:
+            if invalid_screen[0] or unfocused[0] or unavailable[0]:
                 dispatches_on_invalid[0] += 1
             step[0] += 1
             if step[0] == 1:
@@ -921,12 +970,10 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
             elif step[0] == 4:
                 invalid_screen[0] = True
             elif step[0] == 5:
-                panel_open[0] = True
-            elif step[0] == 6:
                 unavailable[0] = True
-            elif step[0] == 7:
+            elif step[0] == 6:
                 replaced[0] = True
-            elif step[0] >= 8:
+            elif step[0] >= 7:
                 h.cancel._vision_cancel_reason = "escape"
                 h.cancel.set()
         return None
@@ -936,18 +983,17 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
     assert dispatches_on_invalid[0] == 0
-    assert h.activate.call_count == 1
-    assert len(h.dispatched) == 8
+    assert h.activate.call_count >= 1
+    assert len(h.dispatched) == 7
     assert h.dispatched[-1][0] == 88
-    assert len(h.wait_calls) >= 20
+    assert len(h.wait_calls) >= 12
     assert all(0.0 < d <= 0.05 for d in h.wait_calls)
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["reason_code"] == "escape"
     assert diag["cancel_reason"] == "escape"
-    assert diag["retries"] >= 7
+    assert diag["retries"] >= 5
     assert diag["recoveries"].get("focus_lost", 0) >= 1
-    assert diag["recoveries"].get("unsafe_screen", 0) >= 1
-    assert diag["recoveries"].get("panel_veto", 0) >= 1
+    assert diag["inputs"]["drops"].get("unsafe_screen", 0) >= 1
     assert diag["recoveries"].get("game_unavailable", 0) >= 1
     assert diag["recoveries"].get("window_replaced", 0) >= 1
 

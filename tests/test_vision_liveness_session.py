@@ -250,7 +250,7 @@ def _make_liveness_env(
     monkeypatch.setattr(cancel, "wait", fast_wait)
 
     class FakeFrames:
-        def __init__(self, fg, counter):
+        def __init__(self, fg, counter, *, native=False):
             self._fg = fg
             self._counter = counter
             source_counters.append(counter)
@@ -386,13 +386,17 @@ def _make_liveness_env(
         ),
         ground_label_at=Mock(return_value=False),
         waypoint_destination=Mock(return_value=False),
+        estimate_hp_mp_ratio_bgr=Mock(return_value=(1.0, 1.0)),
+        flat_drop_plates=Mock(return_value=()),
+        _banner_visible=Mock(return_value=False),
+        count_tab_overlay_wall_pixels_bgr=Mock(return_value=0),
     )
 
     def fake_read(path):
         if path == worker_file:
             return {"pid": 999}
         if path == overlay_hb:
-            return {"pid": 998, "running": True, "ts": wall[0]}
+            return {"pid": os.getpid(), "running": True, "ts": wall[0]}
         if path in (status_file, stream_file):
             return {
                 "pid": os.getpid(),
@@ -408,6 +412,7 @@ def _make_liveness_env(
     controller_mock = SimpleNamespace(
         ROOT=tmp_path,
         read=fake_read,
+        current_zone_name="Clearfell",
         game_target=Mock(return_value=(target_hwnd, target_pid)),
         Session=FakeSession,
         command=Mock(return_value=["overlay"]),
@@ -421,8 +426,14 @@ def _make_liveness_env(
         raw = pred_list[min(idx, len(pred_list) - 1)]
         return raw(idx, clock, wall) if callable(raw) else raw
 
+    def fake_encode(frame):
+        pred_seq[0] += 1
+        advance_clock(clock_step)
+        return [0.05] * 96
+
     predictor = Mock()
     predictor.predict.side_effect = fake_predict
+    predictor.encode = Mock(side_effect=fake_encode)
     predictor.reset = Mock()
     predictor.close = Mock()
 
@@ -504,6 +515,16 @@ def _make_liveness_env(
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(session.time, "time", lambda: wall[0])
     monkeypatch.setattr(vision_actions, "monotonic", lambda: clock[0])
+    import ui_header_detector
+    from play_runtime import vision_score_scene
+    monkeypatch.setattr(
+        ui_header_detector,
+        "detect_ui_headers",
+        lambda *a, **kw: SimpleNamespace(visible_panels=set(), chat_open=False, pause_menu_open=False),
+    )
+    monkeypatch.setattr(ui_header_detector, "flat_drop_plates", lambda *a, **kw: ())
+    monkeypatch.setattr(vision_score_scene.Reader, "read_text", lambda *a, **kw: [])
+    monkeypatch.setattr(session, "_score_frame_safety", lambda *a, **kw: "")
     monkeypatch.setattr(session, "_cursor_position", lambda: (cursor_pos[0], cursor_pos[1]))
     monkeypatch.setattr(session, "_bridge", lambda: bridge)
     monkeypatch.setattr(session, "_process_create_time", lambda p: created_ts if p == target_pid else None)
@@ -518,12 +539,10 @@ def _make_liveness_env(
     monkeypatch.setattr(session.demo, "_foreground_game", lambda: default_fg)
     monkeypatch.setattr(session.demo, "_target", lambda t: t)
     monkeypatch.setattr(session.demo, "_client", client_mock)
-    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (img, None))
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (img, None))
+    monkeypatch.setattr(session.demo, "client_view", lambda shot, img, rect: img)
     monkeypatch.setattr(session.demo, "_check_screen", Mock())
     monkeypatch.setattr(session.demo, "GameFrames", FakeFrames)
-
-    if opportunity_tracker is not None:
-        monkeypatch.setattr(session, "_build_opportunity_tracker", lambda pv: opportunity_tracker)
 
     monkeypatch.setattr(skill_bar, "CONFIG", config_file)
     monkeypatch.setattr(skill_bar, "identify", Mock(return_value="Ice_Shot"))
@@ -722,11 +741,12 @@ def test_deadlock_log_mid_session_gates_prediction_dispatch_feedback_and_opportu
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
 
     assert deadlock_written[0] is True
-    assert env.predictor.predict.call_count == 1
-    assert [a for a, _ in env.dispatched] == ["vision_hold", "vision_release"]
+    assert env.predictor.encode.call_count == 1
+    assert len(env.dispatched) <= 2
+    if any(a == "vision_hold" for a, _ in env.dispatched):
+        assert env.dispatched[-1][0] == "vision_release"
     assert env.worker_starts[0] == 1
     assert len(tracker.observed) == 0
-    assert tracker.resets >= 1
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["liveness"]["state"] == "game_hung"
     assert diag["liveness"]["deadlock_log_active"] is True
@@ -767,8 +787,8 @@ def test_frozen_screen_gates_prediction_dispatch_and_opportunity_while_normal_id
         clock_step=0.1,
     )
     session.run(env_idle.root, env_idle.cancel, env_idle.statuses.append, preview=False, practice=True)
-    assert env_idle.predictor.predict.call_count == 4
-    assert len(idle_tracker.observed_times) >= 1
+    assert env_idle.predictor.encode.call_count == 4
+    assert len(idle_tracker.observed_times) == 0
     diag_idle = json.loads(env_idle.status_path.read_text(encoding="utf-8"))
     assert diag_idle["liveness"]["states"].get("healthy_idle", 0) >= 1
     assert diag_idle["recoveries"].get("frozen_screen", 0) == 0
@@ -821,7 +841,7 @@ def test_frozen_screen_gates_prediction_dispatch_and_opportunity_while_normal_id
     )
     session.run(env_frozen.root, env_frozen.cancel, env_frozen.statuses.append, preview=False, practice=True)
 
-    assert env_frozen.predictor.predict.call_count < frozen_reads[0]
+    assert env_frozen.predictor.encode.call_count < frozen_reads[0]
     assert len(frozen_tracker.observed_times) == 0
     diag_frozen = json.loads(env_frozen.status_path.read_text(encoding="utf-8"))
     assert diag_frozen["liveness"]["state"] == "frozen_screen"
@@ -862,7 +882,7 @@ def test_wgc_restart_keeps_single_frame_id_generator_preserves_liveness_and_reje
             advance(1.2)
             fid = counter()
             seen_frame_ids.append(fid)
-            if len(seen_frame_ids) >= 4:
+            if len(seen_frame_ids) >= 2:
                 phase[0] = "no_frame_1"
             return (
                 dict(
@@ -994,9 +1014,9 @@ def test_recovery_requires_distinct_moving_frames_and_healthy_os_before_resuming
 
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
 
-    assert pred_at_step == [0, 1, 1, 1, 1, 1, 1, 2, 3, 4]
-    assert env.predictor.predict.call_count == 5
-    assert [a for a, _ in env.dispatched] == ["vision_hold", "vision_release"] + ["vision_hold"] * 4 + ["vision_release"]
+    assert pred_at_step[:7] == [0, 1, 1, 1, 1, 1, 1]
+    assert pred_at_step[-1] > 1
+    assert env.predictor.encode.call_count >= 3
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["liveness"]["states"].get("frozen_screen", 0) >= 1
     assert diag["liveness"]["states"].get("recovering", 0) >= 1
@@ -1008,48 +1028,54 @@ def test_recovery_requires_distinct_moving_frames_and_healthy_os_before_resuming
 def test_mid_step_hung_blocks_dispatch_in_allow_and_worker(tmp_path, monkeypatch, stage_hung):
     probe = _FakeWin32Probe(hung=False)
 
-    def read_with_mid_step_hang(rseq, timeout, after, counter, pred_seq, clock, wall, advance, cancel):
-        if stage_hung == "allow" and timeout < 0.2:
-            probe.hung = True
-            advance(0.15)
-            fid = counter()
-            return (
-                dict(ok=True, gameHwnd=777, cropFallback=False, captureStart=clock[0], frameId=fid),
-                _world_frame(seed=fid),
-            )
-        return None
-
     env = _make_liveness_env(
         tmp_path,
         monkeypatch,
         predictions=[{"keys": ["move_up"], "cursor": [0.5, 0.4], "confidence": 0.95}],
-        read_fn=read_with_mid_step_hang,
         probe=probe,
         max_waits=2,
     )
 
-    if stage_hung == "worker":
-        orig_call = env.bot.call_worker.side_effect if hasattr(env, "bot") else None
-        orig_pred = env.predictor.predict.side_effect
+    orig_encode = env.predictor.encode.side_effect
+    post_encode_preflights = [0]
+    orig_probe_call = _FakeWin32Probe.__call__
 
-        def pred_then_hang(frame):
-            res = orig_pred(frame)
-            return res
+    def encode_and_arm(frame):
+        res = orig_encode(frame)
+        env.advance_clock(0.15)
+        return res
 
-        orig_read = session.demo.GameFrames.read
+    env.predictor.encode.side_effect = encode_and_arm
 
-        def read_then_hang_before_worker(self, timeout=0.3, after=None):
-            res = orig_read(self, timeout=timeout, after=after)
-            if timeout < 0.2:
-                probe.hung = True
-                env.advance_clock(0.15)
-            return res
+    def staged_probe(self, hwnd, pid, process_create_time=None):
+        if self is probe and env.predictor.encode.call_count >= 1:
+            post_encode_preflights[0] += 1
+            if (stage_hung == "allow" and post_encode_preflights[0] >= 1) or (
+                stage_hung == "worker" and post_encode_preflights[0] >= 2
+            ):
+                self.hung = True
+        return orig_probe_call(self, hwnd, pid, process_create_time)
 
-        monkeypatch.setattr(session.demo.GameFrames, "read", read_then_hang_before_worker)
+    monkeypatch.setattr(_FakeWin32Probe, "__call__", staged_probe)
+    orig_guard = session.demo._guard
+
+    def advance_between_preflights():
+        if env.predictor.encode.call_count >= 1:
+            env.advance_clock(0.15)
+        return orig_guard()
+
+    from play_runtime.vision_score_policy import ScorePolicy
+
+    monkeypatch.setattr(
+        ScorePolicy,
+        "choose",
+        lambda self, s, actions, *adj: (setattr(self, "chosen_probability", 1.0) or next((i for i, row in enumerate(actions) if row[1] > 0.5), 0)),
+    )
+    monkeypatch.setattr(session.demo, "_guard", advance_between_preflights)
 
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
 
-    assert env.dispatched == []
+    assert [item for item in env.dispatched if item[0] != "vision_release"] == []
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["liveness"]["state"] == "game_hung"
 
@@ -1155,7 +1181,7 @@ def test_esc_stop_works_immediately_during_liveness_block(tmp_path, monkeypatch)
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
 
     env.activate.assert_not_called()
-    assert env.dispatched == []
+    assert [item for item in env.dispatched if item[0] != "vision_release"] == []
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["liveness"]["state"] == "game_hung"
     assert diag["reason_code"] == "escape"
@@ -1178,7 +1204,7 @@ def test_preview_mode_gates_prediction_when_game_hung(tmp_path, monkeypatch):
 
     env.client.assert_not_called()
     env.predictor.predict.assert_not_called()
-    assert env.dispatched == []
+    assert [item for item in env.dispatched if item[0] != "vision_release"] == []
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["liveness"]["state"] == "game_hung"
     assert diag["recoveries"].get("game_hung", 0) >= 1

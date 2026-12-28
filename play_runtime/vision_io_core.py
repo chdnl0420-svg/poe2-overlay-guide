@@ -40,7 +40,23 @@ from .poe2_quest_goal_matcher import (
     stash_pair,
 )
 from .state import ROOT as BASE_DIR, log_event
-from .tab_atlas import instance_key
+
+
+def instance_key(path):
+    from log_watcher import PoeLogParser
+    if not path:
+        return None
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 1048576))
+            for line in reversed(f.read().splitlines()):
+                if b"Generating level" in line and b"[DEBUG" in line:
+                    match = PoeLogParser.INSTANCE_SEED_PATTERN.search(line.decode("utf8", "ignore"))
+                    if match:
+                        return "__".join(match.groups())
+    except OSError:
+        pass
+    return None
 
 _legacy_feedback = None
 _LAST_CURSOR_XY: Optional[Tuple[int, int]] = None
@@ -2259,50 +2275,3 @@ class DeathRecap:
             log_event("session","death_stats_closed")
         return False
 
-
-
-
-# --- Optional Screen Panel Veto Loader ---
-def _veto_root() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA", "")) / "Poe2Guide/training/legacy_auto"
-
-
-def _veto_features(frame: np.ndarray) -> np.ndarray:
-    if frame.shape != (576, 960, 3) or frame.dtype != np.uint8:
-        raise ValueError("Expected 960x576 BGR")
-    gray = cv2.cvtColor(frame[26:460, :731], cv2.COLOR_BGR2GRAY)
-    gray[174:, :450] = 0
-    small = cv2.resize(gray, (96, 60), interpolation=cv2.INTER_AREA)
-    edges = cv2.Canny(small, 40, 100)
-    return np.concatenate([cv2.resize(a, (16, 10), interpolation=cv2.INTER_AREA).ravel()
-                           for a in (small, edges)]) / 255.0
-
-
-def _veto_qualified(stats: np.ndarray) -> bool:
-    counts, clips, correct = stats.reshape(3, 2)
-    return bool(np.all(counts >= 50) and np.all(clips >= 3)
-                and np.all(clips <= counts) and np.all(correct <= counts)
-                and np.all(correct / counts >= [0.95, 0.98]))
-
-
-def load_veto(root: Optional[Path] = None):
-    try:
-        with ((root or _veto_root()) / "safety.npz").open("rb") as stream:
-            if os.fstat(stream.fileno()).st_size > 8192:
-                return None
-            with zipfile.ZipFile(stream) as archive:
-                if (sorted(archive.namelist()) != ["ridge_v1.npy", "stats.npy"]
-                        or any(i.compress_type != zipfile.ZIP_STORED or i.file_size > 4096
-                               for i in archive.infolist())):
-                    return None
-            stream.seek(0)
-            with np.load(stream, allow_pickle=False) as data:
-                w, stats = data["ridge_v1"], data["stats"]
-            for a, size in ((w, 321), (stats, 6)):
-                if a.shape != (size,) or a.dtype != np.float64 or not np.isfinite(a).all():
-                    return None
-            if not _veto_qualified(stats) or np.max(np.abs(w)) > 1000:
-                return None
-    except (OSError, KeyError, ValueError, TypeError, EOFError, zipfile.BadZipFile):
-        return None
-    return lambda frame: bool(_veto_features(frame) @ w[:-1] + w[-1] >= 0)

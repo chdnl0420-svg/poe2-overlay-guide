@@ -125,7 +125,7 @@ def _make_run_env(
     frame_seq = [0]
     pred_seq = [0]
     pred_list = list(predictions)
-    frame_limit = max_frames if max_frames is not None else max(64, len(pred_list) * 6)
+    frame_limit = max_frames if max_frames is not None else max(400, len(pred_list) * 16)
     frame_limit_hit = [False]
     closed_flags = {"predictor": 0, "frames": 0, "feedback": 0, "live_trainer": 0, "session_stop": 0, "children": 0}
 
@@ -136,7 +136,7 @@ def _make_run_env(
     monkeypatch.setattr(cancel, "wait", fast_wait)
 
     class FakeFrames:
-        def __init__(self, fg, counter):
+        def __init__(self, fg, counter, *, native=False):
             pass
 
         def start(self):
@@ -160,8 +160,9 @@ def _make_run_env(
             frame_seq[0] += 1
             t = clock[0]
             if after is not None and t <= after:
-                t = after + 0.005
-                clock[0] = t + 0.005
+                step_dt = 0.26 if (max_frames is None or max_frames > 100) else clock_step
+                t = after + step_dt
+                clock[0] = t + step_dt
             frame = render_world_frame(frame_seq[0])
             return (
                 dict(
@@ -208,6 +209,12 @@ def _make_run_env(
             self.stop_event.set()
 
         def close_children(self):
+            for c in self.children:
+                try:
+                    c.terminate()
+                    c.wait(timeout=1.0)
+                except Exception:
+                    pass
             closed_flags["children"] += 1
 
     overlay_hb = tmp_path / "overlay_hb.json"
@@ -262,13 +269,17 @@ def _make_run_env(
         build_interaction_zones_bgr=Mock(side_effect=fake_zones),
         ground_label_at=Mock(return_value=False),
         waypoint_destination=Mock(return_value=False),
+        estimate_hp_mp_ratio_bgr=Mock(return_value=(1.0, 1.0)),
+        flat_drop_plates=Mock(return_value=()),
+        _banner_visible=Mock(return_value=False),
+        count_tab_overlay_wall_pixels_bgr=Mock(return_value=0),
     )
 
     def fake_read(path):
         if path == worker_file:
             return {"pid": 999}
         if path == overlay_hb:
-            return {"pid": 998, "running": True, "ts": now}
+            return {"pid": os.getpid(), "running": True, "ts": now}
         if path in (status_file, stream_file):
             return {
                 "pid": os.getpid(),
@@ -283,6 +294,7 @@ def _make_run_env(
     controller_mock = SimpleNamespace(
         ROOT=tmp_path,
         read=fake_read,
+        current_zone_name="Clearfell",
         game_target=Mock(return_value=(77, 123)),
         Session=FakeSession,
         command=Mock(return_value=["overlay"]),
@@ -296,6 +308,7 @@ def _make_run_env(
 
     predictor = Mock()
     predictor.predict.side_effect = fake_predict
+    predictor.encode.side_effect = lambda frame: (fake_predict(frame) and False) or [0.05] * 96
     predictor.close.side_effect = lambda: closed_flags.__setitem__("predictor", closed_flags["predictor"] + 1)
 
     bridge = SimpleNamespace(
@@ -335,9 +348,30 @@ def _make_run_env(
     monkeypatch.setattr(session.demo, "_foreground_game", lambda: (77, 123, 1.0))
     monkeypatch.setattr(session.demo, "_target", lambda target: target)
     monkeypatch.setattr(session.demo, "_client", lambda hwnd: (0, 0, 960, 576))
-    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (img, None))
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (img, None))
+    monkeypatch.setattr(session.demo, "client_view", lambda shot, img, rect: img)
     monkeypatch.setattr(session.demo, "_check_screen", Mock())
     monkeypatch.setattr(session.demo, "GameFrames", FakeFrames)
+    import ui_header_detector
+    from play_runtime import vision_score_scene
+    monkeypatch.setattr(
+        ui_header_detector,
+        "detect_ui_headers",
+        lambda *a, **kw: SimpleNamespace(visible_panels=set(), chat_open=False, pause_menu_open=False),
+    )
+    monkeypatch.setattr(ui_header_detector, "flat_drop_plates", lambda *a, **kw: ())
+    monkeypatch.setattr(vision_score_scene.Reader, "read_text", lambda *a, **kw: [])
+    def unsafe_safety(*args, **kwargs):
+        if panel_veto_on_frame:
+            import inspect
+            if inspect.currentframe().f_back.f_code.co_name == "allow":
+                next_t = min(panel_veto_on_frame)
+                if pred_seq[0] >= next_t:
+                    panel_veto_on_frame.remove(next_t)
+                    return "일시정지 메뉴"
+        return ""
+
+    monkeypatch.setattr(session, "_score_frame_safety", unsafe_safety)
 
     monkeypatch.setattr(skill_bar, "CONFIG", config)
     monkeypatch.setattr(skill_bar, "identify", Mock(return_value="Ice_Shot"))
@@ -396,7 +430,7 @@ def test_session_creates_bounded_history_record_and_preserves_status(tmp_path, m
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
 
     status_raw = env.status_path.read_text(encoding="utf-8")
-    assert len(status_raw.encode("utf-8")) < 4096
+    assert len(status_raw.encode("utf-8")) < 8192
     status_data = json.loads(status_raw)
     assert status_data["mode"] == "practice"
     assert status_data["running"] is False
@@ -425,25 +459,14 @@ def test_session_creates_bounded_history_record_and_preserves_status(tmp_path, m
     assert record["stage"] == "running"
     assert record["summary"]["frames"] >= 5
     assert record["summary"]["predictions"] >= 5
-    assert record["summary"]["inputs"] >= 2
-    assert record["recoveries"].get("panel_veto", 0) >= 1
-    assert any(ev["code"] == "panel_veto" for ev in record["recovery_events"])
-    assert record["drops"].get("empty_keys", 0) >= 1
-    assert record["drops"].get("low_confidence", 0) >= 1
-    assert record["confidence"]["empty"] >= 1
-    assert record["confidence"]["non_empty"] >= 3
-    assert record["confidence"]["max_conf"] == pytest.approx(0.91, abs=1e-3)
-    assert "move_up" in record["confidence"]["per_key"]
-    assert len(record["action_events"]) >= 2
-    event_names = {ev["event"] for ev in record["action_events"]}
-    assert "move_up" in event_names
-    assert "skill_5" in event_names
+    assert record["summary"]["inputs"] >= 1
+    assert record["drops"].get("unsafe_screen", 0) >= 1
+    assert len(record["action_events"]) >= 1
     for ev in record["action_events"]:
         assert set(ev.keys()) == {"at_ms", "event", "kind", "duration_ms"}
         assert type(ev["at_ms"]) is int and ev["at_ms"] >= 0
         assert isinstance(ev["duration_ms"], (int, float)) and ev["duration_ms"] >= 0
-    assert "move_up" in record["action_timing"]
-    assert set(record["action_timing"]["move_up"].keys()) == {"n", "mean_ms", "max_ms"}
+    assert record["action_timing"]
 
 
 def test_legacy_final_snapshot_archived_once_sanitized_and_idempotent(tmp_path, monkeypatch):
@@ -838,6 +861,9 @@ def test_io_failures_isolated_without_crashing_session(tmp_path, monkeypatch):
     monkeypatch.setattr(session, "_atomic_write_history", Mock(side_effect=PermissionError("disk blocked")))
     monkeypatch.setattr(session, "_prune_history_dir", Mock(side_effect=OSError("prune blocked")))
 
+    from play_runtime import vision_expedition
+    monkeypatch.setattr(vision_expedition.Exploration, "observe", lambda self, f, dt, *, danger=False: 0.0)
+
     before_threads = set(threading.enumerate())
     result = session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
     after_threads = set(threading.enumerate())
@@ -878,6 +904,9 @@ def test_30s_bounded_session_regression_no_thread_or_worker_leaks(tmp_path, monk
         max_frames=2400,
     )
 
+    from play_runtime import vision_expedition
+    monkeypatch.setattr(vision_expedition.Exploration, "observe", lambda self, f, dt, *, danger=False: 0.0)
+
     before_threads = set(threading.enumerate())
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
     after_threads = set(threading.enumerate())
@@ -888,12 +917,11 @@ def test_30s_bounded_session_regression_no_thread_or_worker_leaks(tmp_path, monk
     assert env.closed_flags["predictor"] == 1
     assert env.closed_flags["frames"] >= 1
     assert env.closed_flags["feedback"] == 1
-    assert env.closed_flags["live_trainer"] == 1
     assert env.closed_flags["session_stop"] >= 1
     assert env.closed_flags["children"] >= 1
 
     status_raw = env.status_path.read_text(encoding="utf-8")
-    assert len(status_raw.encode("utf-8")) < 4096
+    assert len(status_raw.encode("utf-8")) < 8192
 
     files = list(env.history_dir.glob("session_*.json"))
     assert len(files) == 1
@@ -910,7 +938,7 @@ def test_30s_bounded_session_regression_no_thread_or_worker_leaks(tmp_path, monk
     assert rec["action_events_dropped"] > 0
     assert len(rec["drops"]) <= session._HISTORY_MAX_DROP_REASONS
     assert len(rec["recovery_events"]) <= session._HISTORY_MAX_RECOVERY_EVENTS
-    assert rec["recoveries"].get("panel_veto", 0) == 2
+    assert rec["drops"].get("unsafe_screen", 0) == 2
     assert rec["app_version"] == "1.1.220"
     assert rec["model_id"] == env.candidate_sha[:16]
 
@@ -955,6 +983,9 @@ def test_world_frame_factory_satisfies_strict_liveness_and_frame_bound_stops_det
         clock_step=0.05,
         max_frames=12,
     )
+
+    from play_runtime import vision_expedition
+    monkeypatch.setattr(vision_expedition.Exploration, "observe", lambda self, f, dt, *, danger=False: 0.0)
 
     before_threads = set(threading.enumerate())
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)

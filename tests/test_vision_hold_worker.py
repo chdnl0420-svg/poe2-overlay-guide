@@ -592,12 +592,12 @@ def test_attack_cursor_allowed_combat_play_area_and_validation(tmp_path: Path) -
     assert res["rightFieldOk"] is True
     assert res["titleBarBlocked"] is False
     assert res["outsideBlocked"] is False
-    assert res["chatBlocked"] is False
-    assert res["bottomHudBlocked"] is False
-    assert res["topRightHudBlocked"] is False
-    assert res["bottomRightHudBlocked"] is False
-    assert res["farLeftBlocked"] is False
-    assert res["farRightBlocked"] is False
+    assert res["chatBlocked"] is True
+    assert res["bottomHudBlocked"] is True
+    assert res["topRightHudBlocked"] is True
+    assert res["bottomRightHudBlocked"] is True
+    assert res["farLeftBlocked"] is True
+    assert res["farRightBlocked"] is True
     assert res["walkOnlyAllowedWithBlockedCursor"] is True
     assert res["attackBlockedWhenCursorOutside"] is False
     assert res["attackBlockedErr"] == "ATTACK_CURSOR_BLOCKED"

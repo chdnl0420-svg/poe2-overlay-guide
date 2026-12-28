@@ -284,7 +284,7 @@ class TestV415HideoutDeadPortalResupply(unittest.TestCase):
                               signals=("atlas","selected","occupied","slot_tier_1"))
                 run.selection = ("HideoutShrine:1", 12., 2)
                 verified = run.verify_insertion(panel, "HideoutShrine:1", 14.)
-                self.assertEqual([t.name for t in verified.targets], ["close"])
+                self.assertEqual([t.name for t in verified.targets], ["stone", "activate", "close"])
             finally:
                 run.close()
 
