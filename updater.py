@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -90,6 +91,36 @@ def parse_semver(version: str) -> Tuple[int, int, int]:
 _TAG_FROM_URL_RE = re.compile(r"/releases/tag/([^/?#]+)")
 
 
+def _certifi_cafile() -> Optional[str]:
+    try:
+        import certifi
+    except Exception:
+        return None
+    cafile = certifi.where()
+    return cafile if isinstance(cafile, str) and cafile and Path(cafile).is_file() else None
+
+
+def _is_ssl_cert_verify_error(exc: BaseException) -> bool:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLCertVerificationError):
+        return True
+    return False
+
+
+def _urlopen(req: Any, timeout: float) -> Any:
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except Exception as exc:
+        if not _is_ssl_cert_verify_error(exc):
+            raise
+        cafile = _certifi_cafile()
+        if not cafile:
+            raise
+        ctx = ssl.create_default_context(cafile=cafile)
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
 def _default_fetch_json(url: str, timeout: float) -> Any:
     req = urllib.request.Request(
         url,
@@ -98,7 +129,7 @@ def _default_fetch_json(url: str, timeout: float) -> Any:
             "Accept": "application/vnd.github+json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
@@ -111,7 +142,7 @@ def _default_resolve_redirect_url(url: str, timeout: float) -> str:
             "Accept": "text/html,application/xhtml+xml",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         return str(resp.geturl() or "")
 
 
@@ -268,7 +299,7 @@ def download_installer(
 
     req = urllib.request.Request(download_url, headers={"User-Agent": USER_AGENT})
     downloaded = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         total_hdr = resp.headers.get("Content-Length")
         total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
         with part_path.open("wb") as f:
@@ -348,7 +379,7 @@ def fetch_expected_sha256(sha256_url: str, timeout: float = 8.0) -> str:
     if not sha256_url:
         return ""
     req = urllib.request.Request(sha256_url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         text = resp.read(1024).decode("utf-8", errors="replace")
     return parse_sha256_text(text)
 

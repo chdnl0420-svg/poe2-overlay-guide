@@ -385,3 +385,127 @@ def test_legacy_local_commands_are_rejected():
     owner = SimpleNamespace(_quitting=False)
     assert "error" in Poe2OverlayWindow._handle_play_command(owner, "send_local_task", {"message": "가방 정리"})
     assert "error" in Poe2OverlayWindow._handle_play_command(owner, "game_panel", {"action": "hold"})
+
+
+def test_urlopen_falls_back_to_verified_certifi_context_only_on_ssl_verify_error(tmp_path, monkeypatch):
+    import io
+    import ssl
+    import urllib.request
+    import pytest
+    import updater
+
+    fake_ca = tmp_path / "cacert.pem"
+    fake_ca.write_text("DUMMY", encoding="utf-8")
+    monkeypatch.setattr(updater, "_certifi_cafile", lambda: str(fake_ca), raising=False)
+
+    created_contexts = []
+
+    def fake_create_ctx(*, cafile=None):
+        assert cafile == str(fake_ca)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        created_contexts.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(ssl, "create_default_context", fake_create_ctx)
+
+    class FakeResp:
+        def __init__(self, body: bytes, final_url: str = "https://github.com/r/releases/tag/v1.1.454"):
+            self._buf = io.BytesIO(body)
+            self._url = final_url
+            self.headers = {"Content-Length": str(len(body))}
+
+        def read(self, size: int = -1) -> bytes:
+            return self._buf.read(size)
+
+        def geturl(self) -> str:
+            return self._url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    sha_hex = "a" * 64
+    calls = []
+    fail_on_certifi = [False]
+    non_ssl_error = [False]
+
+    def fake_urlopen(req, timeout=None, context=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        calls.append((url, context))
+        if non_ssl_error[0]:
+            raise urllib.error.URLError("offline")
+        if context is None:
+            err = ssl.SSLCertVerificationError(1, "certificate verify failed: certificate has expired")
+            raise urllib.error.URLError(err)
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname is True
+        if fail_on_certifi[0]:
+            err = ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+            raise urllib.error.URLError(err)
+        if url.endswith("/releases/latest") and "api.github.com" in url:
+            payload = json.dumps({
+                "tag_name": "v1.1.454",
+                "body": "notes",
+                "html_url": "https://github.com/chdnl0420-svg/poe2-overlay-guide/releases/tag/v1.1.454",
+                "assets": [
+                    {"name": "payload.zip", "browser_download_url": "https://example.test/payload.zip"},
+                    {"name": "payload.zip.sha256", "browser_download_url": "https://example.test/payload.zip.sha256"},
+                ],
+            }).encode("utf-8")
+            return FakeResp(payload)
+        if url.endswith(".sha256"):
+            return FakeResp(f"{sha_hex}  payload.zip\n".encode("utf-8"))
+        return FakeResp(b"ZIPDATA")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    info = updater.check_for_update("1.1.453", "chdnl0420-svg/poe2-overlay-guide")
+    assert info.has_update is True
+    assert info.latest_version == "1.1.454"
+    assert info.fast_download_url == "https://example.test/payload.zip"
+    assert len(calls) == 2 and calls[0][1] is None and calls[1][1] is not None
+
+    got_sha = updater.fetch_expected_sha256("https://example.test/payload.zip.sha256")
+    assert got_sha == sha_hex
+
+    dest = tmp_path / "dl" / "payload.zip"
+    updater.download_installer("https://example.test/payload.zip", dest)
+    assert dest.read_bytes() == b"ZIPDATA"
+
+    fail_on_certifi[0] = True
+    with pytest.raises(urllib.error.URLError):
+        updater.fetch_expected_sha256("https://example.test/payload.zip.sha256")
+    with pytest.raises(urllib.error.URLError):
+        updater.download_installer("https://example.test/payload.zip", dest)
+    blocked_info = updater.check_for_update("1.1.453", "chdnl0420-svg/poe2-overlay-guide")
+    assert blocked_info.has_update is False and blocked_info.download_url == ""
+
+    calls.clear()
+    fail_on_certifi[0] = False
+    non_ssl_error[0] = True
+    with pytest.raises(urllib.error.URLError):
+        updater.fetch_expected_sha256("https://example.test/payload.zip.sha256")
+    assert len(calls) == 1
+
+    assert all(ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname is True for ctx in created_contexts)
+
+
+def test_build_release_dry_run_bundles_certifi_in_both_overlay_and_mcp(capsys):
+    import importlib.util
+    import build_release
+
+    assert importlib.util.find_spec("certifi") is not None
+    rc = build_release.main(["--dry-run", "--fast"])
+    assert rc == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[CMD] ")]
+    overlay_cmds = [line for line in lines if "--name Poe2GuideOverlay" in line]
+    mcp_cmds = [line for line in lines if "--name Poe2GuideMCP" in line]
+    assert len(overlay_cmds) == 1 and len(mcp_cmds) == 1
+    for cmd_line in (overlay_cmds[0], mcp_cmds[0]):
+        assert "--hidden-import certifi" in cmd_line
+        assert "--collect-data certifi" in cmd_line
+

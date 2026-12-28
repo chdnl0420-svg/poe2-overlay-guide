@@ -1013,9 +1013,9 @@ class Reader:
                 from .vision_atlas_progress import AtlasProgress
                 probe = AtlasProgress()
                 probe.requested = True
-                panel_scene = probe.panel(self, frame, observed, None, "메뉴 또는 패널")
-                if panel_scene is not None and panel_scene.screen in allowed:
-                    return panel_scene.screen
+                observed = probe.panel(self, frame, observed, None, "메뉴 또는 패널")
+                if observed is not None and observed.screen in allowed:
+                    return observed.screen
             if kind == "hideout" and private_hub and supply_active:
                 from . import inventory
                 from .vision_waystone_supply import _combined_shop, _dialog_rows
@@ -1097,11 +1097,11 @@ class Reader:
                     close=_close_button(frame,(585,5,632,43))
                     if close:
                         return Scene("atlas_tree",(Target("close",close),),signals=("atlas_close_ready",))
-                elif title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
+                if title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
                     obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                     return self.atlas(frame, obs, cursor)
-                elif (kind == "hideout" and private_hub and detail in ("", "메뉴 또는 패널")
-                      and _close_button(frame, (585, 5, 632, 43)) is None):
+                if (kind == "hideout" and private_hub and detail in ("", "메뉴 또는 패널")
+                        and _close_button(frame, (585, 5, 632, 43)) is None):
                     covered = self._covered_atlas_tree(frame)
                     if covered is not None:
                         return covered

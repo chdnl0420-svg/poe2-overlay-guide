@@ -327,6 +327,11 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
     for mod in OVERLAY_HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
     opt_hidden, opt_collect_data = _optional_dubbing_packaging_flags()
+    if importlib.util.find_spec("certifi") is not None:
+        if "certifi" not in opt_hidden:
+            opt_hidden.append("certifi")
+        if "certifi" not in opt_collect_data:
+            opt_collect_data.append("certifi")
     for mod in opt_hidden:
         if mod not in OVERLAY_HIDDEN_IMPORTS:
             cmd.extend(["--hidden-import", mod])
@@ -373,8 +378,10 @@ def build_mcp_exe(dry_run: bool = False, clean: bool = False) -> Path:
         "updater",
         "--hidden-import",
         "play_runtime.poe2_build_calculator",
-        str(ROOT / "mcp_server.py"),
     ])
+    if importlib.util.find_spec("certifi") is not None:
+        cmd.extend(["--hidden-import", "certifi", "--collect-data", "certifi"])
+    cmd.append(str(ROOT / "mcp_server.py"))
     _run(cmd, dry_run=dry_run)
     return DIST_DIR / "Poe2GuideMCP.exe"
 

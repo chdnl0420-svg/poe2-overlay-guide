@@ -402,5 +402,23 @@ def test_covered_atlas_tree_title_and_close_button_stay_observable_without_false
     resumed = progress.panel(reader, frame, observed, None, "")
     assert resumed is not None and resumed.screen == "atlas_tree"
 
+    rows_4x[:] = [row("아틀라스 스킬", 33, 12, 52, 10)]
+    rows_3x[:] = [row("아틀라스 스킬", 43, 12, 52, 10)]
+    full_title_covered_close = frame.copy()
+    full_title_covered_close[6:150, 503:695] = 18
+    covered_close_scene = reader.read(full_title_covered_close, "hideout", "", None, False, False, private_hub=True)
+    assert covered_close_scene is not None
+    assert covered_close_scene.screen == "atlas_tree"
+    assert set(covered_close_scene.signals) == {"atlas_close_ready", "covered_title"}
+
+    header_rows[:] = [row("패시브 스킬", 430, 14, 72, 12)]
+    assert reader.static_hub_screen(
+        full_title_covered_close,
+        "hideout",
+        private_hub=True,
+        raw=full_title_covered_close,
+        atlas_requested=True,
+    ) is None
+
     reader.close()
 
