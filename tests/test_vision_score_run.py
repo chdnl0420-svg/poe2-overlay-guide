@@ -3450,6 +3450,95 @@ def test_open_frontier_long_evading_retreat_and_opposite_corridor_travel_never_p
     run.close()
 
 
+def test_stale_portal_keeps_supply_active_separates_ring_features_and_penalizes_repeat_entry(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import ROLE_ACTION_START, features, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "stale-portal-supply")
+    hub = run.book.private_hub = run.book.zone = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    old_map = "MapCaldera:1"
+    run.book.unfinished = run.book.overtime_return = old_map
+    run.book.seen.add(old_map)
+    run.book.play_seconds[old_map] = 1200.
+    run.book.supplied = False
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_down", "move_left", "move_right")
+
+    stale_scene = Scene(
+        "hideout",
+        (Target("device", (470, 180)), Target("stash", (270, 300)), Target("ring", (500, 220))),
+        signals=("bag_unmarked",),
+        inventory_closed=True,
+        offset=(0., 12.),
+        supply_offset=(0., 180.),
+    )
+    opts = options(stale_scene, bounds)
+    ring_idx = next(i for i, o in enumerate(opts) if o.label == "ring" and o.duration == 2.2)
+    move_idx = next(i for i, o in enumerate(opts) if o.keys == ("move_down",))
+    monkeypatch.setattr(run.policy, "choose", lambda *a: ring_idx)
+
+    o1 = run.offer(frame, scene=stale_scene, captured=1., zone=hub, kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert "stale_portal" in o1.signals
+    assert run.landmark_key == f"{hub}/supply"
+    assert run.landmark.previous == (0., 180.)
+    assert not run.supply.portal_available
+
+    x_stale, a_stale = features(frame, Scene("hideout", stale_scene.targets, signals=("stale_portal",), inventory_closed=True), opts, [0.] * 96, None)
+    x_fresh, a_fresh = features(frame, Scene("hideout", stale_scene.targets, inventory_closed=True), opts, [0.] * 96, None)
+    assert a_stale[ring_idx, ROLE_ACTION_START + 3] == 0.
+    assert a_stale[ring_idx, ROLE_ACTION_START + 0] == 1.
+    assert a_fresh[ring_idx, ROLE_ACTION_START + 3] == 1.
+    assert a_fresh[ring_idx, ROLE_ACTION_START + 0] == 0.
+    assert not np.array_equal(a_stale[ring_idx], a_fresh[ring_idx])
+
+    for k in range(3):
+        t = 2. + k * 4.
+        ok_offer = run.offer(frame, scene=stale_scene, captured=t, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bounds)
+        run.ack(ok_offer, True, t + .03)
+        run.offer(frame, scene=Scene("field", life=1.), captured=t + 1.5, zone=old_map, kind="combat", atlas=True, deaths=0, bound=bounds)
+        assert run.last_rewards.get("repeat_map", 0.) < 0.
+        ret = run.offer(frame, scene=stale_scene, captured=t + 2.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bounds)
+        assert "stale_portal" in ret.signals
+
+    for _ in range(8):
+        run.policy.update(x_fresh, a_fresh[ring_idx], 2., x_stale, a_stale)
+        run.policy.update(x_stale, a_stale[ring_idx], -1.5, x_stale, a_stale)
+    assert run.policy.values(x_fresh, a_fresh)[ring_idx] > run.policy.values(x_stale, a_stale)[ring_idx]
+
+    adj = run.interface.estimate("hideout", ("stale_portal",), ("device", "stash", "ring"), (run._name(c) for c in opts))
+    assert adj and adj[0][ring_idx] < adj[0][move_idx]
+
+    run.book.stages.update(("atlas", "selected", "inserted", "activated"))
+    active_offer = run.offer(frame, scene=stale_scene, captured=20., zone=hub, kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert "stale_portal" not in active_offer.signals
+    run.close()
+
+
+def test_normal_unfinished_map_portal_is_not_marked_stale_when_unsupplied(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "normal-unfinished-portal")
+    hub = run.book.private_hub = run.book.zone = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.unfinished = "MapCaldera:1"
+    run.book.overtime_return = ""
+    run.book.early_exited = ""
+    run.book.supplied = False
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_down", "move_left", "move_right")
+    hideout_ring_scene = Scene(
+        "hideout",
+        (Target("device", (470, 180)), Target("stash", (270, 300)), Target("ring", (500, 220))),
+        signals=("bag_unmarked",),
+        inventory_closed=True,
+        offset=(0., 12.),
+        supply_offset=(0., 180.),
+    )
+
+    offer = run.offer(frame, scene=hideout_ring_scene, captured=1., zone=hub, kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert "stale_portal" not in offer.signals
+    assert run.landmark_key == hub
+    run.close()
+
+
 def test_overtime_map_isolates_early_exit_poison_and_converges_to_return_while_preserving_normal_early_exit(tmp_path, monkeypatch):
     from play_runtime.vision_score_scene import features, options
 

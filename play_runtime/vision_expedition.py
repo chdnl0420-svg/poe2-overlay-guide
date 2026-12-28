@@ -292,8 +292,9 @@ class Expedition:
         if atlas:
             if (changed and zone in self.seen and self.kind=="hideout" and self.zone==self.private_hub
                     and zone==self.unfinished and zone in (self.overtime_return, self.early_exited)
-                    and not deaths and "portal_entry" in signals and "repeat_map" not in self.paid_stages):
-                reward["repeat_map"]=-.3
+                    and "activated" not in self.stages
+                    and not deaths and "portal_entry" in signals):
+                reward["repeat_map"] = -.3 if "repeat_map" not in self.paid_stages else -1.5
                 self.paid_stages.add("repeat_map")
             if changed and zone not in self.seen:
                 arrival = (self.kind=="hideout" and self.zone and self.zone==self.private_hub

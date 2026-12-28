@@ -1190,11 +1190,17 @@ class ScoreRun:
         dt = captured - self.last_frame
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
+        stale_portal = (scene.screen == "hideout" and self.is_private_hub(scene, zone)
+                        and "ring" in visible and bool(self.book.unfinished)
+                        and "activated" not in self.book.stages and self.activation is None
+                        and self.book.unfinished in (self.book.overtime_return, self.book.early_exited))
+        if stale_portal and "stale_portal" not in scene.signals:
+            scene = replace(scene, signals=scene.signals + ("stale_portal",))
         supply = (scene.screen=="hideout" and self.is_private_hub(scene, zone)
                   and {"supply_check_device","supply_seek_vendor"}.isdisjoint(scene.signals)
                   and "activated" not in self.book.stages
                   and self.needs_supply
-                  and "bag_unmarked" in scene.signals and "ring" not in visible)
+                  and "bag_unmarked" in scene.signals and ("ring" not in visible or stale_portal))
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
         key = zone+"/vendor" if "supply_seek_vendor" in scene.signals else zone+"/supply" if supply else zone
@@ -1674,7 +1680,7 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
-        elif (scene.screen in self.interface.screens and scene.screen != "hideout") or (
+        elif (scene.screen in self.interface.screens and (scene.screen != "hideout" or "stale_portal" in scene.signals)) or (
                 scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
                 and not scene.bars and "boss_visible" not in scene.signals and scene.targets):
             ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)

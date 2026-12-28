@@ -559,6 +559,7 @@ def features(frame, scene, choices, embedding, previous):
     completed_map = scene.screen == "field" and ("map_cleared" in scene.signals or "complete" in scene.signals)
     return_map = completed_map or (scene.screen == "field" and "map_overtime" in scene.signals)
     incomplete_map = scene.screen == "field" and not return_map
+    stale_portal = scene.screen == "hideout" and "stale_portal" in scene.signals
     recoverable = (min(max(0., 1. - scene.life), max(0., float(scene.life_lost)))
                    if scene.screen == "field" and 0. < scene.life <= 1. else 0.)
     state = np.array([*embedding, *(float(name == scene.screen) for name in _SCREENS),
@@ -572,7 +573,7 @@ def features(frame, scene, choices, embedding, previous):
                       *(float(flag in scene.signals) for flag in _HUB_SIGNALS),
                       *(float(flag in scene.signals) for flag in _FLASK_SIGNALS),
                       float(incomplete_map),
-                      float("early_exit_pending" in scene.signals),
+                      float("early_exit_pending" in scene.signals or "stale_portal" in scene.signals),
                       recoverable,
                       float(scene.offset is not None),
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
@@ -582,10 +583,10 @@ def features(frame, scene, choices, embedding, previous):
                         + [float(bool(aim_relation(opt,scene.bars))),
                            *(float(opt.label == t) for t in _EXTRA_TARGETS),
                            float(aim_relation(opt,scene.bars) == "direct"),
-                           float(incomplete_map and opt.label == "ring"),
+                           float((incomplete_map or stale_portal) and opt.label == "ring"),
                            float(incomplete_map and opt.label == "button"),
                            float(return_map and opt.label == "ring"),
-                           float(scene.screen == "hideout" and opt.label == "ring"),
+                           float(scene.screen == "hideout" and not stale_portal and opt.label == "ring"),
                            flask_need if "flask" in opt.keys else 0.,
                            flask_full if "flask" in opt.keys else 0.]
                         for opt in choices], np.float32)

@@ -283,7 +283,7 @@ def test_first_overdue_hub_observation_considers_fresh_proof_in_the_same_frame(t
     assert not book.returned and book.cycles==0
 
 
-def test_reentering_same_overdue_map_only_reverses_the_exit_score_once(tmp_path):
+def test_reentering_same_overdue_map_keeps_penalizing_repeat_entry(tmp_path):
     from play_runtime.vision_expedition import Expedition
     b=Expedition(tmp_path)
     zone="MapTrial:5"
@@ -295,7 +295,9 @@ def test_reentering_same_overdue_map_only_reverses_the_exit_score_once(tmp_path)
     assert b.observe(zone,"combat",True,0,{"portal_entry"})=={"repeat_map":-.3}
     assert b.play_seconds[zone]==1250. and not b.cycles
     b.observe(hub,"hideout",False,0,{"voluntary_return"})
-    assert not b.observe(zone,"combat",True,0,{"portal_entry"})
+    assert b.observe(zone,"combat",True,0,{"portal_entry"})["repeat_map"] < 0
+    b.observe(hub,"hideout",False,0,{"voluntary_return"})
+    assert b.observe(zone,"combat",True,0,{"portal_entry"})["repeat_map"] < 0
     assert not b.cleared and not b.returned
 
 

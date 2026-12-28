@@ -42,6 +42,8 @@ class InterfaceValue:
                 return screen, frozenset(("map_cleared",)), frozenset(labels)
             if "map_overtime" in signals:
                 return screen, frozenset(("map_overtime",)), frozenset(labels)
+        if screen == "hideout" and "stale_portal" in signals:
+            return screen, frozenset(("stale_portal",)), frozenset(labels)
         return screen, frozenset(signals), frozenset(labels)
 
     def observe(self,row):
