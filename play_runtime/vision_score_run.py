@@ -117,6 +117,8 @@ class ScoreRun:
         self._start_landmark = self._ready_since = self._hub_delay = self._hub_distance = None
         self._atlas_since = None
         self._atlas_checked_view = None
+        self._uninserted_setup_bonus = 0.
+        self._hub_target_best = {}
         self._timed_frame = None
         self.captures = {}
         self.last_enemy = None
@@ -521,7 +523,7 @@ class ScoreRun:
             self.rewards["route_loss"]=-loss
             self._route_balance+=loss
 
-    def _score_hub_motion(self,previous,scene,zone,now):
+    def _score_hub_motion(self,previous,scene,zone,now,*,allow_recovery=True):
         prior,self._hub_delay=self._hub_delay,None
         if (not zone or zone!=previous.zone or zone!=self.book.private_hub
                 or previous.screen!="hideout" or scene.screen!="hideout"
@@ -542,7 +544,7 @@ class ScoreRun:
                 balance,since=cost,at
         progress=float(np.linalg.norm(start)-np.linalg.norm(scene.offset))
         if progress>=4.:
-            refund=min(balance,max(0.,min(.3,progress/120.)-self.rewards.get("approach",0.)))
+            refund=min(balance,max(0.,min(.3,progress/120.)-self.rewards.get("approach",0.))) if allow_recovery else 0.
             if refund:
                 self.rewards["regained"]=refund
                 balance-=refund
@@ -564,7 +566,7 @@ class ScoreRun:
             if loss>0:
                 self.rewards["detour"]=-loss
                 cost=min(1.,cost+loss)
-        elif progress>=4.:
+        elif progress>=4. and allow_recovery:
             recovered=min(cost,amount-self.rewards.get("approach",0.)-self.rewards.get("regained",0.))
             if recovered>0:
                 self.rewards["recovered_distance"]=recovered
@@ -1094,6 +1096,7 @@ class ScoreRun:
             self._life_lost=0.
             self.portal_attempts=0
             self.ranger = RangerCombat()
+            self._hub_target_best.clear()
         if zone!=self.zone and self.zone:
             self.atlas_progress = AtlasProgress()
             self.supply.observe("",zone,captured)
@@ -1269,12 +1272,14 @@ class ScoreRun:
                 (scene.screen=="hideout" and (key!=self._hub_distance[0] or "tab_map_visible" not in scene.signals))):
             self._hub_distance=None
         if key != self.landmark_key:
+            self._hub_target_best.pop(self.landmark_key, None)
+            self._hub_target_best.pop(key, None)
             if not self.landmark_key or self.landmark_key.split("/")[0]!=zone:
                 self.policy.begin_area()
             self.landmark = Landmark()
             self.landmark_key = key
             self.landmark.best = self.book.closest.get(key)
-            if key in self._landmark_rebased and not key.endswith(("/supply", "/vendor", "/entry")):
+            if key in self._landmark_rebased and not key.endswith(("/supply", "/vendor", "/entry")) and key != self.book.private_hub:
                 self.landmark._anchored = True
             else:
                 self._landmark_rebased.add(key)
@@ -1284,15 +1289,26 @@ class ScoreRun:
                     or (self.exploration.verified >= 2 and abs(self.exploration.position-self.start_position) >= 12)):
                 self.moved = True
                 self.rewards.pop("stall",None)
+        hub_dist = (float(np.linalg.norm(scene.offset))
+                    if scene.screen == "hideout" and zone == self.book.private_hub and scene.offset is not None else None)
+        prev_hub_best = self._hub_target_best.get(self.landmark_key) if hub_dist is not None else None
+        self._hub_allow_recovery = prev_hub_best is None or hub_dist <= prev_hub_best - 4.
         if evading or (field and scene.goal_id is None and key!=zone):
             progress=self.landmark.observe(None)
         else:
             progress=self.landmark.observe(scene.offset,scene.remaining)
         if (progress and zone and self.pending and self.pending.zone == zone
-                and scene.screen == self.pending.screen and (field or scene.screen in ("town","hideout"))):
+                and scene.screen == self.pending.screen
+                and (field or (scene.screen == "hideout" and self._hub_allow_recovery) or scene.screen == "town")):
             self.book.closest[self.landmark_key] = self.landmark.best
             self.book.save()
             self.rewards["approach"] += progress
+        goal_targets = (("stash",) if self.landmark_key.endswith("/supply")
+                        else ("supply_vendor",) if self.landmark_key.endswith("/vendor")
+                        else ("device", "ring"))
+        if (hub_dist is not None and (prev_hub_best is None or self._hub_allow_recovery)
+                and any(t.name in goal_targets for t in scene.targets)):
+            self._hub_target_best[self.landmark_key] = hub_dist
         if kind == "hideout" and not self.private_hub(zone, captured):
             signals.add("unverified_hub")
         transit = self.ui_actions.get("early_exit")
@@ -1349,6 +1365,10 @@ class ScoreRun:
                 if link and link[0].zone==zone and 0<captured-link[1]<=20. and link[1]<=self.selection[1]:
                     signals.add(stage+"_setup")
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
+        if self.book.supplied and self.book.stages.isdisjoint(("inserted", "activated")) and zone == self.book.private_hub and not deaths:
+            self._uninserted_setup_bonus += sum(scores.get(k, 0.) for k in ("atlas", "selected"))
+        else:
+            self._uninserted_setup_bonus = 0.
         purchase=self.ui_actions.get("purchase")
         if purchase and (deaths or not zone or zone!=purchase[0].zone or zone!=self.book.private_hub
                          or not 0<captured-purchase[1]<=20.):
@@ -1522,7 +1542,8 @@ class ScoreRun:
                     and self.book.stages.isdisjoint(("inserted","activated")) and not self._device_receipt
                     and (scene.screen=="hideout" or (scene.screen=="stash" and "inventory_only" in scene.signals))
                     and 0<captured-self.ack_time<=2.8 and self.ack_time>self._ready_since):
-                self.rewards["setup_lost"]=-.035*min(3.,self.ack_time-self._ready_since)
+                self.rewards["setup_lost"] = -(.35 + self._uninserted_setup_bonus)
+                self._uninserted_setup_bonus = 0.
             if (not terminal and previous.screen in self.interface.screens and scene.screen in self.interface.screens
                     and not self.rewards and previous.offered > 1):
                 before = previous.screen, frozenset(previous.signals), sorted(previous.targets)
@@ -1542,7 +1563,7 @@ class ScoreRun:
             else:
                 self._previous_ui = None
             if not terminal and scene.screen=="hideout" and not self.rewards.keys()-{"delay","approach"}:
-                self._score_hub_motion(previous,scene,zone,captured)
+                self._score_hub_motion(previous,scene,zone,captured,allow_recovery=self._hub_allow_recovery)
             else:
                 self._hub_delay=None
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
@@ -1570,6 +1591,8 @@ class ScoreRun:
                     self.policy.save()
                     if self.book.play_seconds:
                         self.book.save()
+        if scene.screen != "atlas":
+            self._uninserted_setup_bonus = 0.
         self.pending = None
         self.rewards.clear()
         adjustment = ()
@@ -1577,7 +1600,7 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
-        elif scene.screen in self.interface.screens:
+        elif scene.screen in self.interface.screens and scene.screen != "hideout":
             ids = (self._name(c) for c in choices)
             adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
         profile = scene.screen=="field" and isinstance(controls,dict)
@@ -1632,16 +1655,12 @@ class ScoreRun:
         self._ready_since = None
         if (proposal.screen=="atlas" and proposal.zone and proposal.zone==self.book.private_hub
                 and self.book.supplied and self.book.stages.isdisjoint(("inserted","activated"))
-                and not self._device_receipt):
-            if "slot_empty" in proposal.signals:
-                if (self.selection and self.selection[0]==proposal.zone and self.selection[2]>=2
-                        and self._empty_compatible_slot(proposal.signals)
-                        and "bag_tier_mismatch" not in proposal.signals):
-                    self._ready_since=self.selection[1]
-            elif {"occupied","travel_only","tier_incompatible","bag_tier_mismatch"}.isdisjoint(proposal.signals):
-                self._ready_since = (self.selection[1]
-                                     if self.selection and self.selection[0] == proposal.zone
-                                     else (self._atlas_since if self._atlas_since is not None else proposal.captured))
+                and not self._device_receipt
+                and ("slot_empty" not in proposal.signals or "selected" in proposal.signals)
+                and {"occupied","travel_only","tier_incompatible","bag_tier_mismatch"}.isdisjoint(proposal.signals)):
+            self._ready_since = (self.selection[1]
+                                 if self.selection and self.selection[0] == proposal.zone
+                                 else (self._atlas_since if self._atlas_since is not None else proposal.captured))
         self.pending = proposal
         if proposal.action.label == "open_atlas_tree":
             self.atlas_progress.requested = self.atlas_progress.checked = True

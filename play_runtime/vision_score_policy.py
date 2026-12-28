@@ -208,7 +208,11 @@ class ScorePolicy:
         exp = np.exp((values - values.max()) / .24)
         prior = np.ones_like(exp)
         if self.group_by is not None:
-            _, ids, sizes = np.unique(self.group_by(np.asarray(actions)), axis=0,
+            try:
+                grouped = self.group_by(np.asarray(actions), state)
+            except TypeError:
+                grouped = self.group_by(np.asarray(actions))
+            _, ids, sizes = np.unique(grouped, axis=0,
                                       return_inverse=True, return_counts=True)
             prior /= sizes[ids.reshape(-1)]
         exp *= prior

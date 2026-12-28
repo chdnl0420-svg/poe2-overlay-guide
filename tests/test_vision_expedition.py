@@ -609,3 +609,114 @@ def test_verified_tier_progress_survives_restarts_and_never_advances_on_death(tm
     assert b.desired_tier==1 and b.cycles==1
     b.observe(b.private_hub,"hideout",False,0,{"supply_lower_tier_3"})
     assert b.desired_tier==1
+
+
+def test_supplied_transition_and_reload_reset_empty_bag_atlas_stages_once_only(tmp_path):
+    import json
+    from play_runtime.vision_expedition import Expedition
+    b = Expedition(tmp_path)
+    hub = b.zone = b.private_hub = "HideoutShrine:1"
+    b.kind = "hideout"
+    assert b.observe(hub, "hideout", False, 0, {"atlas"}) == {"atlas": b.points["atlas"]}
+    assert b.observe(hub, "hideout", False, 0, {"selected"}) == {"selected": b.points["selected"]}
+    assert {"atlas", "selected"}.issubset(b.stages)
+
+    assert b.observe(hub, "hideout", False, 0, {"supplied"}) == {"supplied": 1.}
+    assert b.supplied is True
+    assert b.stages.isdisjoint(("atlas", "selected"))
+    assert b.paid_stages.isdisjoint(("atlas", "selected"))
+
+    assert b.observe(hub, "hideout", False, 0, {"atlas"}) == {"atlas": b.points["atlas"]}
+    assert b.observe(hub, "hideout", False, 0, {"selected"}) == {"selected": b.points["selected"]}
+    b.save()
+
+    reloaded = Expedition(tmp_path)
+    assert reloaded.supplied is True
+    assert {"atlas", "selected"}.issubset(reloaded.stages)
+    assert reloaded.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {}
+
+    legacy_dir = tmp_path / "legacy_json"
+    legacy_dir.mkdir()
+    (legacy_dir / "expedition_v1.json").write_text(json.dumps({
+        "zone": hub, "kind": "hideout", "private_hub": hub, "supplied": True,
+        "stages": ["hideout", "atlas", "selected"], "paid_stages": ["hideout", "supplied", "atlas", "selected"],
+    }), encoding="utf8")
+    leg = Expedition(legacy_dir)
+    assert leg.stages.isdisjoint(("atlas", "selected"))
+    assert leg.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {"atlas": leg.points["atlas"], "selected": leg.points["selected"]}
+    leg.save()
+    leg2 = Expedition(legacy_dir)
+    assert {"atlas", "selected"}.issubset(leg2.stages)
+    assert leg2.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {}
+
+
+def test_replacement_cycle_resets_empty_bag_atlas_stages_and_pays_rewards_once(tmp_path):
+    import json
+    from play_runtime.vision_expedition import Expedition
+    hub = "HideoutShrine:1"
+    old_map = "MapWaywardIsle:1214314698"
+    (tmp_path / "expedition_v1.json").write_text(json.dumps({
+        "zone": hub, "kind": "hideout", "private_hub": hub,
+        "seen": [old_map], "play_seconds": {old_map: 120.},
+        "unfinished": old_map, "run_deaths": 6, "supplied": True,
+        "stages": ["atlas", "selected"], "paid_stages": ["atlas", "selected", "supplied"],
+        "desired_tier": 1, "slot_tier": None,
+    }), encoding="utf8")
+
+    b = Expedition(tmp_path)
+    assert b._replacement() is True
+    assert b.stages.isdisjoint(("atlas", "selected"))
+    assert b.paid_stages.isdisjoint(("atlas", "selected"))
+    assert b.observe(hub, "hideout", False, 0, {"atlas"}) == {"atlas": b.points["atlas"]}
+    assert b.observe(hub, "hideout", False, 0, {"selected"}) == {"selected": b.points["selected"]}
+    b.save()
+
+    reloaded = Expedition(tmp_path)
+    assert {"atlas", "selected"}.issubset(reloaded.stages)
+    assert reloaded.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {}
+
+
+def test_mark_depleted_keeps_reset_guard_until_new_map_entry_and_legacy_empty_replacement_persists(tmp_path):
+    import json
+    from play_runtime.vision_expedition import Expedition
+    hub = "HideoutShrine:1"
+
+    b = Expedition(tmp_path)
+    b.zone = b.private_hub = hub
+    b.kind = "hideout"
+    assert b.observe(hub, "hideout", False, 0, {"supplied"}) == {"supplied": 1.}
+    assert b.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {"atlas": b.points["atlas"], "selected": b.points["selected"]}
+    assert b.mark_depleted() is True
+    assert b.supplied is False
+    assert b.observe(hub, "hideout", False, 0, {"supplied"}) == {}
+    assert {"atlas", "selected"}.issubset(b.stages)
+    assert b.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {}
+
+    assert b.observe(hub, "hideout", False, 0, {"inserted", "occupied", "slot_tier_1", "activated"})
+    b.observe("MapCycle:2", "combat", True, 0, {"portal_entry"})
+    assert b.atlas_reset_for_supply is False
+    b.observe("MapCycle:2", "combat", True, 0, {"complete"})
+    b.observe("MapCycle:2", "combat", True, 0, {"complete"})
+    b.observe(hub, "hideout", False, 0, {"voluntary_return"})
+    b.observe(hub, "hideout", False, 0, {"atlas", "selected"})
+    assert b.observe(hub, "hideout", False, 0, {"supplied"}) == {"supplied": 1.}
+    assert b.stages.isdisjoint(("atlas", "selected"))
+
+    legacy_dir = tmp_path / "legacy_empty"
+    legacy_dir.mkdir()
+    old_map = "MapOld:1"
+    legacy_file = legacy_dir / "expedition_v1.json"
+    legacy_file.write_text(json.dumps({
+        "zone": hub, "kind": "hideout", "private_hub": hub,
+        "seen": [old_map], "play_seconds": {old_map: 90.},
+        "unfinished": old_map, "run_deaths": 2, "supplied": True,
+        "stages": [], "paid_stages": ["supplied"],
+    }), encoding="utf8")
+    leg = Expedition(legacy_dir)
+    assert leg.atlas_reset_for_supply is True
+    assert json.loads(legacy_file.read_text(encoding="utf8"))["atlas_reset_for_supply"] is True
+    assert leg.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {"atlas": leg.points["atlas"], "selected": leg.points["selected"]}
+    leg.save()
+    leg2 = Expedition(legacy_dir)
+    assert leg2.atlas_reset_for_supply is True
+    assert leg2.observe(hub, "hideout", False, 0, {"atlas", "selected"}) == {}

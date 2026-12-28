@@ -2981,3 +2981,268 @@ def test_setup_lost_skips_uninserted_atlas_close_when_bag_tier_mismatch(tmp_path
     step(3., floor)
     assert run.totals["setup_lost"] == 0.
     run.close()
+
+
+def test_setup_lost_fast_close_and_open_select_close_net_score_strictly_negative(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import features, options
+    run = ScoreRun(tmp_path, FakeEncoder(), "setup-lost-net")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    floor = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    atlas_nodes = Scene("atlas", (Target("node", (350, 200)), Target("close", (600, 16))), signals=("atlas",))
+    atlas_selected = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "selected", "bag_unmarked"))
+
+    def step(t, scene, label=None):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .05)
+        return offer
+
+    run.book.observe(zone, "hideout", False, 0, {"atlas", "selected"})
+    run.book.observe(zone, "hideout", False, 0, {"supplied"})
+    before_total = sum(run.totals.values())
+
+    step(1., floor, "device")
+    step(1.3, atlas_nodes, "node")
+    step(4.0, atlas_selected, "close")
+    step(4.3, floor)
+    after_cycle1 = sum(run.totals.values())
+    assert run.totals["setup_lost"] <= -1.9
+    assert after_cycle1 - before_total <= -.25
+
+    step(6., floor, "device")
+    step(6.3, atlas_nodes, "close")
+    step(6.6, floor)
+    assert sum(run.totals.values()) - after_cycle1 <= -.3
+
+    atlas_pool = options(atlas_nodes, ())
+    ax, avecs = features(frame, atlas_nodes, atlas_pool, [.01] * 96, None)
+    run.policy.update(ax, avecs[next(i for i, c in enumerate(atlas_pool) if c.label == "node")], .65, ax, avecs)
+    run.policy.update(ax, avecs[next(i for i, c in enumerate(atlas_pool) if c.label == "close")], -.35, ax, avecs)
+    atlas_probs = run.policy.probabilities(ax, avecs)
+    node_idx = next(i for i, c in enumerate(atlas_pool) if c.label == "node")
+    close_idx = next(i for i, c in enumerate(atlas_pool) if c.label == "close")
+    assert atlas_probs[node_idx] > atlas_probs[close_idx]
+    run.close()
+
+
+def test_hideout_excludes_interface_value_and_normalizes_move_groups_only_with_targets(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import _DIRECTIONS, action_groups, features, options
+    run = ScoreRun(tmp_path, FakeEncoder(), "hideout-groups")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = tuple({k for d in _DIRECTIONS for k in d})
+
+    hub_with_device = Scene("hideout", (Target("device", (450, 220)),), signals=("tab_map_visible",), inventory_closed=True, offset=(11., 2.))
+    hub_empty = Scene("hideout", (), signals=("tab_map_visible",), inventory_closed=True, offset=(90., 2.))
+    field_scene = Scene("field", (Target("ring", (450, 220)),), life=1.)
+
+    row = dict(source="score_policy", event="decision", ack=True, session="s", captured=1.,
+               screen="hideout", signals=["tab_map_visible"], labels=["device"], action="move_up", scores={})
+    run.interface.observe(row)
+    run.interface.observe(dict(row, event="result", scores={"approach": .5}))
+    captured_adj = []
+    def spy_choose(state, vecs, *adj):
+        captured_adj.append(adj)
+        return 0
+    monkeypatch.setattr(run.policy, "choose", spy_choose)
+    run.offer(frame, scene=hub_with_device, captured=2., zone=zone, kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert captured_adj[-1] == ()
+
+    pool_dev = options(hub_with_device, bounds)
+    x_dev, v_dev = features(frame, hub_with_device, pool_dev, [.01] * 96, None)
+    assert len(np.unique(action_groups(v_dev, x_dev), axis=0)) < len(np.unique(action_groups(v_dev), axis=0))
+    p_dev = run.policy.probabilities(x_dev, v_dev)
+    dev_total_p = sum(p_dev[i] for i, c in enumerate(pool_dev) if c.label == "device")
+    assert dev_total_p >= .18
+
+    pool_empty = options(hub_empty, bounds)
+    x_emp, v_emp = features(frame, hub_empty, pool_empty, [.01] * 96, None)
+    assert np.array_equal(action_groups(v_emp, x_emp), action_groups(v_emp))
+
+    pool_fld = options(field_scene, bounds)
+    x_fld, v_fld = features(frame, field_scene, pool_fld, [.01] * 96, None)
+    assert np.array_equal(action_groups(v_fld, x_fld), action_groups(v_fld))
+    run.close()
+
+
+def test_hideout_landmark_target_shuttle_oscillation_yields_nonpositive_net_score(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "shuttle-guard")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_down", "move_left", "move_right")
+
+    def step(t, offset, has_device=True, move="move_up"):
+        targets = (Target("device", (460, 210)),) if has_device else ()
+        sc = Scene("hideout", targets=targets, signals=("tab_map_visible",), inventory_closed=True, offset=offset)
+        pool = options(sc, bounds)
+        idx = next(i for i, c in enumerate(pool) if c.kind == "play" and "+".join(c.keys) == move)
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=bounds)
+        run.ack(offer, True, t + .03)
+
+    step(1., (24., 16.))
+    step(2., (8., 8.))
+    initial_approach = run.totals["approach"]
+    assert initial_approach > 0.
+
+    for cycle in range(3):
+        base = 3. + cycle * 3.
+        step(base, (24., 16.), has_device=False, move="move_down")
+        step(base + 1., (8., 8.), has_device=True, move="move_up")
+
+    assert run.totals["regained"] == 0.
+    assert run.totals["recovered_distance"] == 0.
+    assert run.totals["approach"] == pytest.approx(initial_approach)
+    assert sum(run.totals.values()) < initial_approach
+    run.close()
+
+
+def test_review_patch_incremental_creep_oob_targets_and_bonus_reset(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import _DIRECTIONS, action_groups, features, options
+    run = ScoreRun(tmp_path, FakeEncoder(), "creep-and-oob")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = tuple({k for d in _DIRECTIONS for k in d})
+
+    oob_hub = Scene("hideout", (Target("device", (955, 220)),), signals=("tab_map_visible",), inventory_closed=True, offset=(30., 0.))
+    pool_oob = options(oob_hub, bounds)
+    assert all(c.label != "device" for c in pool_oob)
+    x_oob, v_oob = features(frame, oob_hub, pool_oob, [.01] * 96, None)
+    assert np.array_equal(action_groups(v_oob, x_oob), action_groups(v_oob))
+
+    def move_step(t, x_off):
+        sc = Scene("hideout", (Target("device", (460, 210)),), signals=("tab_map_visible",), inventory_closed=True, offset=(x_off, 0.))
+        pool = options(sc, bounds)
+        idx = next(i for i, c in enumerate(pool) if c.kind == "play" and c.keys == ("move_up",))
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=bounds)
+        run.ack(offer, True, t + .03)
+
+    for i, x_off in enumerate((30., 28., 26., 24.)):
+        move_step(1. + i, x_off)
+    assert run.totals["approach"] > 0.
+
+    run.book.supplied = True
+    floor = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    atlas_nodes = Scene("atlas", (Target("node", (350, 200)), Target("close", (600, 16))), signals=("atlas",))
+    atlas_mismatch = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "selected", "bag_tier_mismatch"))
+
+    def ui_step(t, scene, label=None):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .05)
+
+    ui_step(10., floor, "device")
+    ui_step(10.5, atlas_mismatch, "close")
+    ui_step(11., floor)
+    assert run._uninserted_setup_bonus == 0.
+    ui_step(13., floor, "device")
+    ui_step(13.5, atlas_nodes, "close")
+    ui_step(14., floor)
+    assert run.totals["setup_lost"] == pytest.approx(-.35)
+    run.close()
+
+
+def test_second_review_first_frame_slot_empty_close_detour_balance_and_unpending_bonus_reset(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "second-review")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.supplied = True
+    frame = np.zeros((576, 960, 3), np.uint8)
+    floor = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    atlas_nodes = Scene("atlas", (Target("node", (350, 200)), Target("close", (600, 16))), signals=("atlas",))
+    atlas_first_slot_empty = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "selected", "slot_empty"))
+
+    def ui_step(t, scene, label=None, approve=True):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        if offer is not None:
+            run.ack(offer, approve, t + .05)
+        return offer
+
+    ui_step(1., floor, "device")
+    ui_step(1.3, atlas_nodes, "node")
+    run.selection = (zone, 1.3, 1)
+    ui_step(4.0, atlas_first_slot_empty, "close")
+    ui_step(4.3, floor)
+    assert run.totals["setup_lost"] <= -1.9
+    assert sum(run.totals.values()) <= -.35 + 1e-9
+
+    ui_step(6., floor, "device")
+    rejected = ui_step(6.3, atlas_nodes, "close", approve=False)
+    assert rejected is not None and run.pending is None
+    run._uninserted_setup_bonus = .9
+    ui_step(7., floor)
+    assert run._uninserted_setup_bonus == 0.
+
+    bounds = ("move_up", "move_down")
+    run2 = ScoreRun(tmp_path / "m", FakeEncoder(), "detour-keep")
+    run2.book.zone = run2.book.private_hub = zone
+    run2.book.kind = "hideout"
+    def move2(t, y_off, has_stash=True, key="move_up"):
+        targets = (Target("stash", (460, 210)),) if has_stash else ()
+        sc = Scene("hideout", targets, signals=("tab_map_visible", "bag_unmarked"), inventory_closed=True, offset=(0., y_off), supply_offset=(0., y_off))
+        pool = options(sc, bounds)
+        idx = next(i for i, c in enumerate(pool) if c.kind == "play" and c.keys == (key,))
+        monkeypatch.setattr(run2.policy, "choose", lambda *args: idx)
+        offer = run2.offer(frame, scene=sc, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=bounds)
+        run2.ack(offer, True, t + .03)
+
+    move2(1., 24., True, "move_up")
+    move2(2., 40., False, "move_down")
+    assert run2.totals["detour"] < 0.
+    move2(3., 40., False, "move_down")
+    assert run2.totals["delay"] < 0.
+    move2(4., 25., False, "move_up")
+    assert run2.totals["recovered_distance"] == 0. and run2.totals["regained"] == 0.
+    assert run2._hub_distance is not None and run2._hub_delay is not None
+    move2(5., 15., True, "move_up")
+    assert run2.totals["approach"] > 0. and (run2.totals["regained"] + run2.totals["recovered_distance"]) > 0.
+    run.close()
+    run2.close()
+
+
+def test_hideout_landmark_switch_rebases_target_best_and_ignores_unrelated_targets(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "hub-rebase-target-match")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_down")
+
+    def move(t, dist, signals=(), targets=(), key="move_up"):
+        off = (0., dist)
+        sc = Scene("hideout", targets, signals=("tab_map_visible", *signals), inventory_closed=True, offset=off, supply_offset=off)
+        pool = options(sc, bounds)
+        idx = next(i for i, c in enumerate(pool) if c.kind == "play" and c.keys == (key,))
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=bounds)
+        run.ack(offer, True, t + .03)
+
+    move(1., 30., targets=(Target("device", (450, 220)),))
+    move(2., 12., targets=(Target("device", (450, 220)),))
+    assert run.totals["approach"] > 0.
+
+    move(3., 195., signals=("bag_unmarked",), targets=(Target("stash", (450, 300)),), key="move_down")
+    move(4., 195., signals=("supply_seek_vendor",), targets=(Target("supply_vendor", (450, 300)),), key="move_down")
+
+    before_return_approach = run.totals["approach"]
+    move(5., 195., signals=("supplied",), targets=(Target("waypoint", (300, 350)), Target("stash", (420, 350))))
+    assert zone not in run._hub_target_best
+    move(6., 80., signals=("supplied",), targets=(Target("waypoint", (300, 350)),))
+    move(7., 20., signals=("supplied",), targets=(Target("device", (450, 220)),))
+    assert run.totals["approach"] > before_return_approach
+    run.close()

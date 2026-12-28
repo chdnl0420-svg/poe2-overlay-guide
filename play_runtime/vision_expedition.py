@@ -161,6 +161,7 @@ class Expedition:
         self.stages = set(data.get("stages", ()))
         self.paid_stages = set(data.get("paid_stages", self.stages)).intersection((*self.hub_events, "supplied", "repeat_map"))
         self.supplied = data.get("supplied",False)
+        self.atlas_reset_for_supply = bool(data.get("atlas_reset_for_supply", False))
         if self.supplied:
             self.paid_stages.add("supplied")
         self.portals = set(data.get("portals", ()))
@@ -186,6 +187,16 @@ class Expedition:
         self.active_tier = data.get("active_tier")
         self.run_deaths = data.get("run_deaths",0)
         self.streak = 0
+        if (self.supplied and (not self.unfinished or self._replacement())
+                and not self.atlas_reset_for_supply
+                and self.stages.isdisjoint(("inserted", "activated"))):
+            self.stages.difference_update(("atlas", "selected"))
+            self.paid_stages.difference_update(("atlas", "selected"))
+            self.atlas_reset_for_supply = True
+            try:
+                self.save()
+            except OSError:
+                pass
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -198,7 +209,8 @@ class Expedition:
                     play_seconds=self.play_seconds,baseline_runs=sorted(self.baseline_runs),
                     overtime_return=self.overtime_return,early_exited=self.early_exited,explored_maps=sorted(self.explored_maps),
                     combat_maps=sorted(self.combat_maps),
-                    active_tier=self.active_tier,run_deaths=self.run_deaths)
+                    active_tier=self.active_tier,run_deaths=self.run_deaths,
+                    atlas_reset_for_supply=self.atlas_reset_for_supply)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 
@@ -306,6 +318,7 @@ class Expedition:
                 self.seen.add(zone)
                 self.stages.clear()
                 self.paid_stages.clear()
+                self.atlas_reset_for_supply = False
             if not deaths and not changed and "map_revealed" in signals and zone not in self.mapped:
                 self.mapped.add(zone)
                 reward["map_revealed"] = .25
@@ -315,6 +328,7 @@ class Expedition:
             if self.streak >= 2 and zone not in self.cleared:
                 self.cleared.add(zone)
                 self.supplied = False
+                self.atlas_reset_for_supply = False
                 self.unfinished = ""
                 self.stages.clear()
                 self.paid_stages.clear()
@@ -330,6 +344,7 @@ class Expedition:
                     self.desired_tier = max(1,self.desired_tier-1)
                     self.active_tier = None
                     self.supplied = False
+                    self.atlas_reset_for_supply = False
             invalid_slot = hub and (self._empty_slot_frames == 2
                                     or ("occupied" in signals and "tier_incompatible" in signals))
             if invalid_slot and "activated" not in self.stages:
@@ -377,18 +392,24 @@ class Expedition:
                     reward["supplied"]=1.
                     self.paid_stages.add("supplied")
                 self.supplied=True
+                if ((not self.unfinished or replacement) and not self.atlas_reset_for_supply
+                        and self.stages.isdisjoint(("inserted", "activated"))):
+                    self.stages.difference_update(("atlas", "selected"))
+                    self.paid_stages.difference_update(("atlas", "selected"))
+                    self.atlas_reset_for_supply = True
                 stage_changed = True
             for index, name in enumerate(self.hub_events):
                 reopened=replacement and name in ("inserted","activated")
                 if reopened and (not hub or deaths or self.slot_tier!=self.desired_tier
                                  or (name=="inserted" and not verified_slot)):
                     continue
-                if (replacement and hub and self._empty_slot_frames==2 and name in ("atlas","selected")
-                        and name+"_setup" in signals):
+                if (replacement and hub and not deaths and name in ("atlas","selected")
+                        and ((self.supplied and self.atlas_reset_for_supply and name not in self.paid_stages)
+                             or (self._empty_slot_frames==2 and name+"_setup" in signals))):
                     reopened=True
                 if (name in signals and (name not in self.stages or (reopened and name not in self.paid_stages))
                         and not (invalid_slot and name in ("inserted","activated"))
-                        and (not index or self.hub_events[index - 1] in self.stages)):
+                        and (not index or self.hub_events[index - 1] in self.stages or (reopened and name == "inserted"))):
                     self.stages.add(name)
                     stage_changed = True
                     if (not self.unfinished or reopened) and name not in self.paid_stages:

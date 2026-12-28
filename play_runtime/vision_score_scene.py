@@ -526,9 +526,19 @@ STATE_DIM = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS)
              + len(_HUB_SIGNALS) + len(_FLASK_SIGNALS) + len(_FIELD_STATE_SIGNALS) + 1 + 3)
 
 
-def action_groups(vectors):
+def action_groups(vectors, state=None, *, collapse_move=None):
     base = len(_TYPES) + len(_KEYS) + len(_TARGETS)
     categorical = vectors[:, :base].copy()
+    if collapse_move is None and state is not None and len(state) >= 96 + len(_SCREENS) + len(_TARGETS):
+        hideout_bit = 96 + _SCREENS.index("hideout")
+        has_target = bool((vectors[:, len(_TYPES) + len(_KEYS):base] > .5).any())
+        has_vendor = (vectors.shape[1] >= EXTRA_TARGETS_END
+                      and bool((vectors[:, EXTRA_ACTION_START + _EXTRA_TARGETS.index("supply_vendor")] > .5).any()))
+        collapse_move = float(state[hideout_bit]) > .5 and (has_target or has_vendor)
+    if collapse_move:
+        play_mask = categorical[:, _TYPES.index("play")] > .5
+        key_start = len(_TYPES)
+        categorical[play_mask, key_start:key_start + 4] = 0.
     if vectors.shape[1] > EXTRA_ACTION_START:
         return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END]))
     return categorical
