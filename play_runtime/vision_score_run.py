@@ -1079,7 +1079,7 @@ class ScoreRun:
     def _make_landmark(self, key):
         lm = Landmark()
         lm.best = self.book.closest.get(key)
-        if key in self._landmark_rebased and not key.endswith(("/supply", "/vendor", "/entry")) and key != self.book.private_hub:
+        if key in self._landmark_rebased and not key.endswith(("/supply", "/vendor", "/entry", "/device")) and key != self.book.private_hub:
             lm._anchored = True
         else:
             self._landmark_rebased.add(key)
@@ -1209,7 +1209,15 @@ class ScoreRun:
                   and "bag_unmarked" in scene.signals and ("ring" not in visible or stale_portal))
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
-        key = zone+"/vendor" if "supply_seek_vendor" in scene.signals else zone+"/supply" if supply else zone
+        device_goal = (scene.screen == "hideout" and self.is_private_hub(scene, zone)
+                       and not supply and "supply_seek_vendor" not in scene.signals
+                       and "workbench_modal" not in scene.signals
+                       and ("supply_check_device" in scene.signals
+                            or (self.book.supplied and "activated" not in self.book.stages)))
+        key = (zone+"/vendor" if "supply_seek_vendor" in scene.signals
+               else zone+"/supply" if supply
+               else zone+"/device" if device_goal
+               else zone)
         if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
                 and "workbench_modal" not in scene.signals
                 and "activated" in self.book.stages and self.book.slot_tier==self.book.desired_tier
@@ -1387,6 +1395,7 @@ class ScoreRun:
             self.rewards["approach"] += progress
         goal_targets = (("stash",) if self.landmark_key.endswith("/supply")
                         else ("supply_vendor",) if self.landmark_key.endswith("/vendor")
+                        else ("device",) if self.landmark_key.endswith("/device")
                         else ("device", "ring"))
         if (hub_dist is not None and (prev_hub_best is None or self._hub_allow_recovery)
                 and any(t.name in goal_targets for t in scene.targets)):

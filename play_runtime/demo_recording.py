@@ -465,6 +465,167 @@ def _check_screen(bot, frame):
         raise _End("unsafe_screen", "생명력 확인 실패")
 
 
+_ATLAS_DIALOG_BLOCK_WORDS = (
+    "취소", "수락", "거부", "아니오", "아니요",
+    "환불", "삭제", "파괴", "재설정", "초기화", "종료", "계속",
+)
+_ATLAS_TOOLTIP_WORDS = (
+    "할당", "미할당", "패시브", "노드", "아틀라스",
+    "효과", "확률", "증가", "소환", "기원", "기운", "스킬",
+    "경로석", "지도", "등급", "지역", "희귀도", "수량",
+    "우두머리", "선도자", "타락", "클릭하여", "포인트",
+)
+_ATLAS_OCR_LOCK = threading.Lock()
+_ATLAS_OCR_READER = None
+
+
+def _has_atlas_button_rect(frame, top_y, bottom_y):
+    if bottom_y - top_y < 16:
+        return False
+    roi = frame[max(0, top_y):min(frame.shape[0], bottom_y + 1), 380:580].max(axis=2).astype(np.int16)
+    h, w = roi.shape
+    for y1 in range(1, h - 13):
+        t_on = (roi[y1] - roi[y1 - 1]) > 10
+        if t_on.sum() < 24:
+            continue
+        for y2 in range(y1 + 12, min(h - 1, y1 + 33)):
+            both = t_on & ((roi[y2] - roi[y2 + 1]) > 10)
+            if both.sum() < 24:
+                continue
+            both[1:-1] |= both[:-2] & both[2:]
+            padded = np.concatenate(([False], both, [False]))
+            starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+            ends = np.flatnonzero(~padded[1:] & padded[:-1])
+            for c0, c1 in zip(starts, ends):
+                span = c1 - c0
+                if span < 24 or span > 136:
+                    continue
+                left_closed = c0 > 1 and (np.abs(roi[y1:y2 + 1, c0] - roi[y1:y2 + 1, c0 - 1]) > 10).mean() >= .7
+                right_closed = c1 < w - 1 and (np.abs(roi[y1:y2 + 1, c1 - 1] - roi[y1:y2 + 1, c1]) > 10).mean() >= .7
+                if left_closed and right_closed:
+                    return True
+    return False
+
+
+def _atlas_box_x_bounds(frame, top_y, bottom_y):
+    y0 = max(0, top_y + 2)
+    y1 = min(frame.shape[0], bottom_y)
+    if y1 <= y0:
+        return 408, 552
+    band = frame[y0:y1, 360:620].max(axis=2).astype(np.int16)
+    col_med = np.median(band, axis=0)
+    col_diff = np.abs(np.diff(band, axis=1))
+    wall = (col_diff > 15).mean(axis=0) >= .55
+    top_row = frame[max(0, top_y):min(frame.shape[0], top_y + 2), 360:620].max(axis=(0, 2))
+    bot_row = frame[min(frame.shape[0] - 1, bottom_y):min(frame.shape[0], bottom_y + 2), 360:620].max(axis=(0, 2))
+    has_rim = np.median(top_row[80:160]) >= 60 and np.median(bot_row[80:160]) >= 60
+    lx = 360
+    for i in range(120, 0, -1):
+        if col_med[i - 1] >= 65 or wall[i - 1] or (has_rim and top_row[i - 1] < 45 and bot_row[i - 1] < 45):
+            lx = 360 + i
+            break
+    rx = 620
+    for i in range(120, band.shape[1] - 1):
+        if col_med[i + 1] >= 65 or wall[i] or (has_rim and top_row[i + 1] < 45 and bot_row[i + 1] < 45):
+            rx = 360 + i + 1
+            break
+    if rx - lx < 80:
+        return 408, 552
+    return lx, rx
+
+
+def _atlas_box_ocr_text(frame, top_y, bottom_y, cache=None, bounds=None):
+    global _ATLAS_OCR_READER
+    key = (top_y, bottom_y)
+    if cache is not None and key in cache:
+        return cache[key]
+    bx0, bx1 = bounds if bounds is not None else _atlas_box_x_bounds(frame, top_y, bottom_y)
+    from .vision_score_scene import Reader
+    with _ATLAS_OCR_LOCK:
+        try:
+            if _ATLAS_OCR_READER is None:
+                _ATLAS_OCR_READER = Reader()
+            rows = _ATLAS_OCR_READER.region(
+                frame,
+                (bx0, max(0, top_y - 4), bx1, min(frame.shape[0], bottom_y + 6)),
+                4.,
+            )
+            result = [r.get("text", "") for r in rows]
+        except Exception:
+            result = None
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _has_top_rim(frame, ty):
+    band = frame[max(0, ty - 2):ty + 1, 408:552].max(axis=2)
+    return band.size > 0 and float(np.median(band, axis=1).max()) >= 60.0
+
+
+def _is_pure_blank_band(frame, y0, y1, bx0, bx1, skip_rows=()):
+    x0 = max(bx0 + 2, 0)
+    x1 = min(bx1 - 2, frame.shape[1])
+    rows = [y for y in range(max(0, y0), min(frame.shape[0], y1)) if y not in skip_rows]
+    if x1 <= x0 or not rows:
+        return False
+    return int(np.ptp(frame[rows, x0:x1].max(axis=2))) <= 10
+
+
+def _has_confirm_words(texts):
+    joined = " ".join(texts)
+    compact = "".join(joined.split())
+    return bool(
+        re.search(r"(?<![가-힣])예(?![가-힣])", joined)
+        or re.search(r"(?<!미)확인", compact)
+        or any(w in compact for w in _ATLAS_DIALOG_BLOCK_WORDS)
+    )
+
+
+def _has_tooltip_words(texts):
+    compact = "".join(" ".join(texts).split())
+    return any(w in compact for w in _ATLAS_TOOLTIP_WORDS)
+
+
+def _is_atlas_tooltip_box(frame, down, flat, lines, top, bottom, ocr_cache=None):
+    top_y = 118 + top
+    bottom_y = 118 + bottom
+    if _has_atlas_button_rect(frame, top_y + 1, bottom_y):
+        return False
+    bounds = _atlas_box_x_bounds(frame, top_y, bottom_y)
+    texts = _atlas_box_ocr_text(frame, top_y, bottom_y, ocr_cache, bounds=bounds)
+    if texts is None or _has_confirm_words(texts):
+        return False
+    if _has_tooltip_words(texts):
+        return True
+    if not _has_top_rim(frame, top_y):
+        ext_bot = min(frame.shape[0], bottom_y + 95)
+        if not _has_atlas_button_rect(frame, top_y + 1, ext_bot):
+            ext_texts = _atlas_box_ocr_text(frame, top_y, ext_bot, ocr_cache, bounds=bounds)
+            if ext_texts is not None and not _has_confirm_words(ext_texts) and _has_tooltip_words(ext_texts):
+                return True
+        return False
+    bx0, bx1 = bounds
+    sep_hits = [h for h in lines if 18 <= h - top <= 48 and flat[top + 1:h].mean() >= .65]
+    if sep_hits:
+        skip = set()
+        for h in sep_hits:
+            skip.add(118 + h)
+            skip.add(118 + h + 1)
+        if _is_pure_blank_band(frame, top_y + 1, bottom_y, bx0, bx1, skip):
+            return True
+    for h in np.flatnonzero(down):
+        if 18 <= top - h <= 48 and flat[h + 1:top].mean() >= .65:
+            hy = 118 + h
+            if (
+                _has_top_rim(frame, hy)
+                and _is_pure_blank_band(frame, hy + 1, top_y, bx0, bx1)
+                and _is_pure_blank_band(frame, top_y + 1, bottom_y, bx0, bx1)
+            ):
+                return True
+    return False
+
+
 def _pause_menu(frame):
     menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
     edges = np.diff(menu, axis=0)
@@ -480,12 +641,20 @@ def _pause_menu(frame):
             borders.append(y)
     if len(borders) >= 6 and up.sum() >= 3 and down.sum() >= 3 and flat.mean() >= .35:
         return True
+    atlas_panel = None
     modal = None
+    ocr_cache = {}
     for top in np.flatnonzero(down):
         for bottom in np.flatnonzero(up[top+38:]) + top + 38:
             if flat[top+1:bottom+1].mean() >= .65:
+                if atlas_panel is None:
+                    from .vision_atlas_mapping import _detect_atlas_top_chrome
+                    from .vision_score_scene import _close_button, workbench_modal_close
+                    atlas_panel = bool(_detect_atlas_top_chrome(frame, frame.shape[0], frame.shape[1])
+                                       and _close_button(frame, (585, 5, 632, 43)))
+                if atlas_panel and _is_atlas_tooltip_box(frame, down, flat, lines, top, bottom, ocr_cache):
+                    continue
                 if modal is None:
-                    from .vision_score_scene import workbench_modal_close
                     modal = workbench_modal_close(frame) or False
                 if (modal and modal[0] + 20 >= 408 and modal[0] - 280 <= 552
                         and modal[1] - 6 <= 118 + top <= modal[1] + 28

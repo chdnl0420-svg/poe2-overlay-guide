@@ -3276,6 +3276,47 @@ def test_hideout_landmark_switch_rebases_target_best_and_ignores_unrelated_targe
     run.close()
 
 
+def test_hideout_device_goal_tracks_detour_recovery_and_rebases_after_atlas_close(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "hub-device-detour")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.supplied = True
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_down")
+
+    def move(t, dist, has_device=True, key="move_up"):
+        targets = (Target("device", (450, 220)),) if has_device else ()
+        sc = Scene("hideout", targets, signals=("tab_map_visible",), inventory_closed=True, offset=(0., dist))
+        pool = options(sc, bounds)
+        idx = next(i for i, c in enumerate(pool) if c.kind == "play" and c.keys == (key,))
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=bounds)
+        run.ack(offer, True, t + .03)
+
+    move(1., 30., True, "move_up")
+    assert run.landmark_key == f"{zone}/device"
+    move(2., 50., False, "move_down")
+    assert run.totals["detour"] < 0.
+    move(3., 50., False, "move_down")
+    assert run.totals["delay"] < 0.
+    move(4., 18., True, "move_up")
+    assert run.totals["approach"] > 0.
+    assert run.totals["recovered_distance"] > 0. and run.totals["regained"] > 0.
+
+    atlas_sc = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas",))
+    pool = options(atlas_sc, ())
+    monkeypatch.setattr(run.policy, "choose", lambda *args: next(i for i, c in enumerate(pool) if c.label == "close"))
+    off = run.offer(frame, scene=atlas_sc, captured=5., zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off, True, 5.03)
+
+    before = run.totals["approach"]
+    move(6., 106., False, "move_up")
+    move(7., 75., True, "move_up")
+    assert run.totals["approach"] > before
+    run.close()
+
+
 def test_field_frontier_continues_approach_and_route_when_goal_id_drops_to_none(tmp_path, monkeypatch):
     run = ScoreRun(tmp_path, FakeEncoder(), "frontier-none-keep")
     monkeypatch.setattr(run.policy, "choose", lambda *a: 1)

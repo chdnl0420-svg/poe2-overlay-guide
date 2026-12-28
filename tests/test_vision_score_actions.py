@@ -728,3 +728,266 @@ def test_landmark_targets_finds_split_device_despite_preceding_noise_blob(monkey
     targets = list(reader._landmark_targets(frame))
     assert [t.name for t in targets] == ["device"]
     assert abs(targets[0].point[0] - 330) <= 2 and abs(targets[0].point[1] - 50) <= 2
+
+
+def test_atlas_tree_tooltip_not_blocked_as_pause_menu_while_six_button_esc_still_blocks():
+    import cv2
+    from play_runtime import demo_recording as demo
+    from play_runtime import vision_session
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[4:38, 360:600] = (55, 75, 95)
+    frame[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(frame, (600, 16), 7, (40, 40, 185), -1)
+    frame[140:280, 408:552] = 24
+    frame[139, 408:552] = 145
+    frame[170, 408:552] = 140
+    frame[280, 408:552] = 155
+
+    assert not demo._pause_menu(frame)
+    assert vision_session._score_frame_safety(frame) == ""
+
+    esc_over_atlas = frame.copy()
+    esc_over_atlas[118:322, 408:552] = 16
+    for top in range(128, 298, 28):
+        esc_over_atlas[top:top + 20, 408:552] = 44
+        esc_over_atlas[[top, top + 19], 408:552] = (70, 110, 145)
+    assert demo._pause_menu(esc_over_atlas)
+    assert vision_session._score_frame_safety(esc_over_atlas) == "일시정지 메뉴 또는 대화창"
+
+    for dimmed in (True, False):
+        dlg_over_atlas = np.zeros((576, 960, 3), np.uint8)
+        dlg_over_atlas[4:38, 360:600] = (55, 75, 95)
+        dlg_over_atlas[10:28, 445:515] = (145, 165, 185)
+        cv2.circle(dlg_over_atlas, (600, 16), 7, (40, 40, 185), -1)
+        if dimmed:
+            dlg_over_atlas[118:322, 408:552] = 25
+        else:
+            dlg_over_atlas[118:148, 408:552] = 90
+            dlg_over_atlas[148:289, 408:552] = 25
+            dlg_over_atlas[289:322, 408:552] = 90
+        dlg_over_atlas[[148, 288], 408:552] = 130
+        dlg_over_atlas[183:203, 428:528:3] = 170
+        assert demo._pause_menu(dlg_over_atlas)
+        assert vision_session._score_frame_safety(dlg_over_atlas) == "일시정지 메뉴 또는 대화창"
+
+    btn_dlg_over_atlas = np.zeros((576, 960, 3), np.uint8)
+    btn_dlg_over_atlas[4:38, 360:600] = (55, 75, 95)
+    btn_dlg_over_atlas[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(btn_dlg_over_atlas, (600, 16), 7, (40, 40, 185), -1)
+    btn_dlg_over_atlas[140:280, 408:552] = 24
+    btn_dlg_over_atlas[139, 408:552] = 145
+    btn_dlg_over_atlas[170, 408:552] = 140
+    btn_dlg_over_atlas[252:270, 420:540] = 52
+    btn_dlg_over_atlas[[252, 270], 420:540] = 145
+    btn_dlg_over_atlas[280, 408:552] = 155
+    assert demo._pause_menu(btn_dlg_over_atlas)
+    assert vision_session._score_frame_safety(btn_dlg_over_atlas) == "일시정지 메뉴 또는 대화창"
+
+
+def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
+    import os
+    from pathlib import Path
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+    from play_runtime import demo_recording as demo
+    from play_runtime import vision_session
+
+    two_btn_dlg = np.zeros((576, 960, 3), np.uint8)
+    two_btn_dlg[4:38, 360:600] = (55, 75, 95)
+    two_btn_dlg[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(two_btn_dlg, (600, 16), 7, (40, 40, 185), -1)
+    two_btn_dlg[140:280, 408:552] = 24
+    two_btn_dlg[139, 408:552] = 145
+    two_btn_dlg[170, 408:552] = 140
+    two_btn_dlg[280, 408:552] = 155
+    for x0, x1 in ((420, 460), (500, 540)):
+        two_btn_dlg[249:268, x0:x1] = 26
+        two_btn_dlg[[249, 268], x0:x1] = 135
+        two_btn_dlg[249:269, [x0, x1 - 1]] = 135
+    font = ImageFont.truetype("C:/Windows/Fonts/malgun.ttf", 11)
+    pil_dlg = Image.fromarray(two_btn_dlg)
+    draw_dlg = ImageDraw.Draw(pil_dlg)
+    draw_dlg.text((429, 252), "확인", fill=(220, 220, 220), font=font)
+    draw_dlg.text((509, 252), "취소", fill=(220, 220, 220), font=font)
+    two_btn_dlg = np.array(pil_dlg)
+    assert demo._pause_menu(two_btn_dlg)
+    assert vision_session._score_frame_safety(two_btn_dlg) == "일시정지 메뉴 또는 대화창"
+
+    low_contrast_2btn = np.zeros((576, 960, 3), np.uint8)
+    low_contrast_2btn[4:38, 360:600] = (55, 75, 95)
+    low_contrast_2btn[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(low_contrast_2btn, (600, 16), 7, (40, 40, 185), -1)
+    low_contrast_2btn[140:280, 408:552] = 24
+    low_contrast_2btn[139, 408:552] = 145
+    low_contrast_2btn[170, 408:552] = 140
+    low_contrast_2btn[280, 408:552] = 155
+    for x0, x1 in ((420, 460), (500, 540)):
+        low_contrast_2btn[249:268, x0:x1] = 26
+        low_contrast_2btn[[249, 268], x0:x1] = 82
+        low_contrast_2btn[249:269, [x0, x1 - 1]] = 82
+    assert demo._pause_menu(low_contrast_2btn)
+    assert vision_session._score_frame_safety(low_contrast_2btn) == "일시정지 메뉴 또는 대화창"
+
+    ocr_confirm_dlg = np.zeros((576, 960, 3), np.uint8)
+    ocr_confirm_dlg[4:38, 360:600] = (55, 75, 95)
+    ocr_confirm_dlg[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(ocr_confirm_dlg, (600, 16), 7, (40, 40, 185), -1)
+    ocr_confirm_dlg[140:280, 408:552] = 24
+    ocr_confirm_dlg[139, 408:552] = 145
+    ocr_confirm_dlg[170, 408:552] = 140
+    ocr_confirm_dlg[280, 408:552] = 155
+    pil_ocr_dlg = Image.fromarray(ocr_confirm_dlg)
+    draw_ocr_dlg = ImageDraw.Draw(pil_ocr_dlg)
+    draw_ocr_dlg.text((435, 146), "패시브 환불", fill=(230, 210, 160), font=font)
+    draw_ocr_dlg.text((418, 195), "초기화하시겠습니까?", fill=(215, 215, 215), font=font)
+    draw_ocr_dlg.text((466, 252), "취소", fill=(220, 220, 220), font=font)
+    ocr_confirm_dlg = np.array(pil_ocr_dlg)
+    assert demo._pause_menu(ocr_confirm_dlg)
+    assert vision_session._score_frame_safety(ocr_confirm_dlg) == "일시정지 메뉴 또는 대화창"
+
+    small_modal = np.zeros((576, 960, 3), np.uint8)
+    small_modal[4:38, 360:600] = (55, 75, 95)
+    small_modal[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(small_modal, (600, 16), 7, (40, 40, 185), -1)
+    small_modal[150:215, 408:552] = 24
+    small_modal[149, 408:552] = 145
+    small_modal[215, 408:552] = 155
+    assert demo._pause_menu(small_modal)
+    assert vision_session._score_frame_safety(small_modal) == "일시정지 메뉴 또는 대화창"
+
+    for box_h in (72, 130):
+        ko_tip = np.zeros((576, 960, 3), np.uint8)
+        ko_tip[4:38, 360:600] = (55, 75, 95)
+        ko_tip[10:28, 445:515] = (145, 165, 185)
+        cv2.circle(ko_tip, (600, 16), 7, (40, 40, 185), -1)
+        ko_tip[140:140 + box_h, 408:552] = 24
+        ko_tip[139, 408:552] = 145
+        ko_tip[140 + box_h, 408:552] = 155
+        pil_tip = Image.fromarray(ko_tip)
+        draw_tip = ImageDraw.Draw(pil_tip)
+        draw_tip.text((424, 145), "미할당 노드", fill=(230, 210, 160), font=font)
+        draw_tip.text((412, 140 + box_h - 22), "클릭하여 이 패시브 스킬 할당 가능", fill=(215, 215, 215), font=font)
+        ko_tip = np.array(pil_tip)
+        assert float((ko_tip[140 + box_h - 22:140 + box_h, 408:552].max(axis=2) > 90).mean()) > 0.05
+        assert not demo._pause_menu(ko_tip)
+        assert vision_session._score_frame_safety(ko_tip) == ""
+
+    stall_path = Path(os.environ.get("TEMP", "")) / "poe2_v11468_stall.jpg"
+    if stall_path.is_file():
+        stall = cv2.resize(cv2.imread(str(stall_path)), (960, 576))
+        assert not demo._pause_menu(stall)
+        assert vision_session._score_frame_safety(stall) == ""
+        stall_2a = stall.copy()
+        stall_2a[148:289, 408:552] = 25
+        stall_2a[[148, 288], 408:552] = 130
+        stall_2a[183:203, 428:528:3] = 170
+        assert demo._pause_menu(stall_2a)
+        assert vision_session._score_frame_safety(stall_2a) == "일시정지 메뉴 또는 대화창"
+
+    bg_leak_dlg = np.zeros((576, 960, 3), np.uint8)
+    bg_leak_dlg[4:38, 360:600] = (55, 75, 95)
+    bg_leak_dlg[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(bg_leak_dlg, (600, 16), 7, (40, 40, 185), -1)
+    bg_leak_dlg[118:148, 408:552] = 90
+    bg_leak_dlg[148:289, 408:552] = 25
+    bg_leak_dlg[289:322, 408:552] = 90
+    bg_leak_dlg[[148, 288], 408:552] = 130
+    pil_bg_leak = Image.fromarray(bg_leak_dlg)
+    draw_bg_leak = ImageDraw.Draw(pil_bg_leak)
+    draw_bg_leak.text((556, 175), "이 스킬은", fill=(230, 230, 230), font=font)
+    draw_bg_leak.text((556, 195), "미할당 패시브", fill=(230, 230, 230), font=font)
+    draw_bg_leak.text((556, 215), "효과 (기원)", fill=(230, 230, 230), font=font)
+    bg_leak_dlg = np.array(pil_bg_leak)
+    assert demo._pause_menu(bg_leak_dlg)
+    assert vision_session._score_frame_safety(bg_leak_dlg) == "일시정지 메뉴 또는 대화창"
+
+    unidentified_tip = np.zeros((576, 960, 3), np.uint8)
+    unidentified_tip[4:38, 360:600] = (55, 75, 95)
+    unidentified_tip[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(unidentified_tip, (600, 16), 7, (40, 40, 185), -1)
+    unidentified_tip[140:250, 408:552] = 24
+    unidentified_tip[139, 408:552] = 145
+    unidentified_tip[250, 408:552] = 155
+    pil_uid = Image.fromarray(unidentified_tip)
+    draw_uid = ImageDraw.Draw(pil_uid)
+    draw_uid.text((430, 148), "미확인 노드", fill=(230, 210, 160), font=font)
+    unidentified_tip = np.array(pil_uid)
+    assert not demo._pause_menu(unidentified_tip)
+    assert vision_session._score_frame_safety(unidentified_tip) == ""
+
+
+def test_atlas_ocr_failure_fails_closed_on_confirm_dialog(monkeypatch):
+    import cv2
+    from play_runtime import demo_recording as demo
+    from play_runtime import vision_score_scene, vision_session
+
+    dlg = np.zeros((576, 960, 3), np.uint8)
+    dlg[4:38, 360:600] = (55, 75, 95)
+    dlg[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(dlg, (600, 16), 7, (40, 40, 185), -1)
+    dlg[140:280, 408:552] = 24
+    dlg[139, 408:552] = 145
+    dlg[170, 408:552] = 140
+    dlg[280, 408:552] = 155
+
+    monkeypatch.setattr(demo, "_ATLAS_OCR_READER", None)
+    def broken_init(self):
+        raise RuntimeError("ocr init boom")
+    monkeypatch.setattr(vision_score_scene.Reader, "__init__", broken_init)
+    assert demo._pause_menu(dlg)
+    assert vision_session._score_frame_safety(dlg) == "일시정지 메뉴 또는 대화창"
+
+    class BrokenRegionReader:
+        def region(self, *args, **kwargs):
+            raise RuntimeError("ocr region boom")
+
+    monkeypatch.setattr(demo, "_ATLAS_OCR_READER", BrokenRegionReader())
+    assert demo._pause_menu(dlg)
+    assert vision_session._score_frame_safety(dlg) == "일시정지 메뉴 또는 대화창"
+
+    class EmptyRegionReader:
+        def region(self, *args, **kwargs):
+            return []
+
+    nonblank_dlg = dlg.copy()
+    nonblank_dlg[190:202, 430:530:3] = 170
+    monkeypatch.setattr(demo, "_ATLAS_OCR_READER", EmptyRegionReader())
+    assert demo._pause_menu(nonblank_dlg)
+    assert vision_session._score_frame_safety(nonblank_dlg) == "일시정지 메뉴 또는 대화창"
+
+
+def test_atlas_narrow_dialog_over_live_ring_blocks_and_live_bg_korean_tooltips_pass():
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+    from play_runtime import demo_recording as demo
+    from play_runtime import vision_session
+
+    font = ImageFont.truetype("C:/Windows/Fonts/malgun.ttf", 11)
+    live_bg = np.zeros((576, 960, 3), np.uint8)
+    live_bg[4:38, 360:600] = (55, 75, 95)
+    live_bg[10:28, 445:515] = (145, 165, 185)
+    cv2.circle(live_bg, (600, 16), 7, (40, 40, 185), -1)
+    live_bg[118:126, 370:590] = 85
+    live_bg[126:195, 378:580] = 14
+    live_bg[126:195, 580:600] = 85
+    live_bg[195:322, 370:600] = 85
+
+    narrow_2a = live_bg.copy()
+    narrow_2a[148:289, 408:552] = 25
+    narrow_2a[[148, 288], 408:552] = 130
+    assert demo._pause_menu(narrow_2a)
+    assert vision_session._score_frame_safety(narrow_2a) == "일시정지 메뉴 또는 대화창"
+
+    for x0, x1, box_h in ((408, 552, 72), (405, 555, 130)):
+        tip = live_bg.copy()
+        tip[140:140 + box_h, x0:x1] = 24
+        tip[139, x0:x1] = 145
+        tip[140 + box_h, x0:x1] = 155
+        pil_tip = Image.fromarray(tip)
+        draw_tip = ImageDraw.Draw(pil_tip)
+        draw_tip.text((x0 + 10, 146), "미할당 노드", fill=(230, 210, 160), font=font)
+        draw_tip.text((x0 + 8, 140 + box_h - 22), "아틀라스 경로석 확률 증가", fill=(215, 215, 215), font=font)
+        tip = np.array(pil_tip)
+        assert not demo._pause_menu(tip)
+        assert vision_session._score_frame_safety(tip) == ""
