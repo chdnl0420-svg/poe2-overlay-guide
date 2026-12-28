@@ -180,6 +180,7 @@ class WaystoneSupply:
         self.verified_body = None
         self.stash_tab_offer = self.stash_tab_ack = None
         self.seen_shop_tiers = {}
+        self.slot_occupied = False
         if not keep_bag:
             self.bag_readings = {}
         self._unsent_receipt = None
@@ -230,6 +231,9 @@ class WaystoneSupply:
             return ()
         if screen == "atlas" and slot_empty is False:
             self.device_at = -math.inf
+            self.slot_occupied = True
+        elif screen == "atlas" and slot_empty is True:
+            self.slot_occupied = False
         if screen == "stash" and type(stash_t1) is int and stash_t1 > 0:
             self.stash_at = -math.inf
         device_empty = screen == "atlas" and slot_empty is True
@@ -654,7 +658,7 @@ def _lower_stock(supply, items, point, tier, total, frame):
     return max((t for t in readings if t<supply.tier),default=None)
 
 
-def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zone,captured):
+def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zone,captured,*,device_confirmed=False):
     from . import inventory
     from .vision_score_scene import Scene, Target, stash_border_only, landmark_offset
     chat = detail=="채팅 입력창"
@@ -667,7 +671,7 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             supply.zone = ""
         return None if chat else scene
     screen = scene.screen if scene is not None else ""
-    if screen == "stash" and "non_personal_stash" in scene.signals:
+    if (screen == "stash" and "non_personal_stash" in scene.signals) or (scene is not None and "workbench_modal" in scene.signals):
         supply.quote = None
         supply.armed_at = -math.inf
         return scene
@@ -739,6 +743,8 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         if count == 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=0,map_tab_active=True)
+            if device_confirmed and not supply.slot_occupied and supply.device_at < 0 and supply.stash_at == captured:
+                supply.device_at = captured
             if bag is None and bag_points:
                 return replace(scene,targets=with_options(Target("unread",p) for p in bag_points))
             if supply.stash_at == captured:
@@ -825,6 +831,8 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             return Scene("vendor_dialog",targets)
     if screen == "hideout" and scene.inventory_closed and not detail:
         supply.observe(screen,zone,captured)
+        if device_confirmed and not supply.slot_occupied and supply.device_at < 0 and captured - supply.stash_at <= 180.:
+            supply.device_at = captured
         supply.shop_at = -math.inf
         if captured-supply.device_at > 180. and not supply.pending:
             return replace(scene,signals=scene.signals+("supply_check_device",))

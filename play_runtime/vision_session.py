@@ -5156,6 +5156,7 @@ def _play(
                             if progress.requested:
                                 return progress.panel(score_run.reader,pixels,observed,cursor,detail)
                             if (observed and observed.screen=="hideout" and observed.inventory_closed
+                                    and "workbench_modal" not in observed.signals
                                     and not detail and not score_run.supply.pending
                                     and score_run.activation is None and atlas_binding(config_text)):
                                 progress.panel(score_run.reader,pixels,observed,cursor,detail)
@@ -5167,7 +5168,8 @@ def _play(
                                                                   "activated" in score_run.book.stages)
                             observed = observe_supply_scene(score_run.supply, score_run.reader, pixels, observed,
                                                             cursor, detail, private, zone_tracker.instance_key,
-                                                            score_run.reader.captured)
+                                                            score_run.reader.captured,
+                                                            device_confirmed=score_run.supply_device_confirmed())
                         return _score_map_scene(observed,pixels,score_run.raw_frame,tab_map_guard,bot,
                                                 score_run.reader.captured,detail,fresh=pixels is not frame)
 

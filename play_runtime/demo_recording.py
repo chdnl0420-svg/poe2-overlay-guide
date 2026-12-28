@@ -474,17 +474,25 @@ def _pause_menu(frame):
     level = np.median(menu, axis=1)
     flat = (level < 100) & ((np.abs(menu - level[:, None]) <= 12).mean(axis=1) >= .7)
     lines = np.flatnonzero(up | down)
-    # A dialog can have just two bright rims enclosing a dark body.
-    for top in np.flatnonzero(down):
-        for bottom in np.flatnonzero(up[top+38:]) + top + 38:
-            if flat[top+1:bottom+1].mean() >= .65:
-                return True
-    # Count distinct button borders, collapsing bevels into one border.
     borders = []
     for y in lines:
         if flat[max(0, y-2):y+4].any() and (not borders or y - borders[-1] > 3):
             borders.append(y)
-    return len(borders) >= 6 and up.sum() >= 3 and down.sum() >= 3 and flat.mean() >= .35
+    if len(borders) >= 6 and up.sum() >= 3 and down.sum() >= 3 and flat.mean() >= .35:
+        return True
+    modal = None
+    for top in np.flatnonzero(down):
+        for bottom in np.flatnonzero(up[top+38:]) + top + 38:
+            if flat[top+1:bottom+1].mean() >= .65:
+                if modal is None:
+                    from .vision_score_scene import workbench_modal_close
+                    modal = workbench_modal_close(frame) or False
+                if (modal and modal[0] - 280 <= 552
+                        and modal[1] - 6 <= 118 + top <= modal[1] + 28
+                        and 118 + bottom <= modal[1] + 125):
+                    continue
+                return True
+    return False
 
 
 def _rearm_count(stable, actions):

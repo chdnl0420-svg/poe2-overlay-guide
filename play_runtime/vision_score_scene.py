@@ -1,4 +1,5 @@
 import re
+import threading
 import time
 from dataclasses import dataclass, field, replace
 
@@ -350,8 +351,8 @@ _DIRECTIONS = ((), ("move_up",), ("move_down",), ("move_left",), ("move_right",)
                ("move_down", "move_left"), ("move_down", "move_right"))
 _ALLOWED = {
     "field": {"button", "ring", "ladder", "loot"},
-    "town": {"waypoint", "ring", "hideout"},
-    "hideout": {"device", "ring", "stash", "waypoint", "supply_vendor"},
+    "town": {"waypoint", "ring", "hideout", "close"},
+    "hideout": {"device", "ring", "stash", "waypoint", "supply_vendor", "close"},
     "vendor_dialog": {"supply_shop", "close"},
     "vendor": {"buy_t1", "unread", "close"},
     "atlas_tree": {"atlas_allocate","unread","close"},
@@ -534,9 +535,21 @@ def action_groups(vectors, state=None, *, collapse_move=None):
         hideout_bit = 96 + _SCREENS.index("hideout")
         field_bit = 96 + _SCREENS.index("field")
         incomplete_bit = STATE_DIM - 6
-        has_target = bool((vectors[:, len(_TYPES) + len(_KEYS):base] > .5).any())
-        has_role_target = (vectors.shape[1] >= ROLE_ACTION_END
-                           and bool((vectors[:, ROLE_ACTION_START:ROLE_ACTION_END] > .5).any()))
+        target_start = len(_TYPES) + len(_KEYS)
+        if float(state[hideout_bit]) > .5:
+            bag_unmarked_bit = PRE_MAP_STATE_DIM + _SUPPLY_SIGNALS.index("bag_unmarked")
+            mask = np.ones(len(_TARGETS), bool)
+            mask[_TARGETS.index("waypoint")] = False
+            mask[_TARGETS.index("ring")] = False
+            if float(state[bag_unmarked_bit]) < .5 or float(state[incomplete_bit]) > .5:
+                mask[_TARGETS.index("stash")] = False
+            has_target = bool((vectors[:, target_start:base][:, mask] > .5).any())
+            has_role_target = (vectors.shape[1] >= ROLE_ACTION_END
+                               and bool((vectors[:, ROLE_ACTION_START + 3] > .5).any()))
+        else:
+            has_target = bool((vectors[:, target_start:base] > .5).any())
+            has_role_target = (vectors.shape[1] >= ROLE_ACTION_END
+                               and bool((vectors[:, ROLE_ACTION_START:ROLE_ACTION_END] > .5).any()))
         has_vendor = (vectors.shape[1] >= EXTRA_TARGETS_END
                       and bool((vectors[:, EXTRA_ACTION_START + _EXTRA_TARGETS.index("supply_vendor")] > .5).any()))
         collapse_move = (float(state[hideout_bit]) > .5
@@ -559,6 +572,8 @@ def features(frame, scene, choices, embedding, previous):
     completed_map = scene.screen == "field" and ("map_cleared" in scene.signals or "complete" in scene.signals)
     return_map = completed_map or (scene.screen == "field" and "map_overtime" in scene.signals)
     incomplete_map = scene.screen == "field" and not return_map
+    stash_checked = (scene.screen == "hideout"
+                     and not {"supply_empty_tier", "supply_empty_t1", "supply_seek_vendor", "supply_check_device"}.isdisjoint(scene.signals))
     stale_portal = scene.screen == "hideout" and "stale_portal" in scene.signals
     recoverable = (min(max(0., 1. - scene.life), max(0., float(scene.life_lost)))
                    if scene.screen == "field" and 0. < scene.life <= 1. else 0.)
@@ -572,7 +587,7 @@ def features(frame, scene, choices, embedding, previous):
                       *(float(flag in scene.signals) for flag in COMBAT_SIGNALS),
                       *(float(flag in scene.signals) for flag in _HUB_SIGNALS),
                       *(float(flag in scene.signals) for flag in _FLASK_SIGNALS),
-                      float(incomplete_map),
+                      float(incomplete_map or stash_checked),
                       float("early_exit_pending" in scene.signals or "stale_portal" in scene.signals),
                       recoverable,
                       float(scene.offset is not None),
@@ -704,12 +719,61 @@ def _tier_marks(raw,xs,ys,pitch,cols):
     return tuple(points)
 
 
-def _close_button(frame, bounds):
+def _close_button(frame, bounds, max_y=None):
     x1,y1,x2,y2 = bounds
     pixels = [(x,y) for x in range(x1,x2) for y in range(y1,y2)
-              if panels._is_red_close_at(frame,x,y,min_y=6)]
+              if panels._is_red_close_at(frame,x,y,min_y=6,max_y=max_y)]
     if pixels:
         return tuple(map(int,np.median(pixels,axis=0).round()))
+    return None
+
+
+_WORKBENCH_TITLES = frozenset({
+    "분해작업대", "부해작업대", "제련장인의작업대", "재련작업대",
+    "salvagebench", "artificersbench", "artificerbench", "reforgingbench",
+})
+_WORKBENCH_READER = None
+_WORKBENCH_LOCK = threading.Lock()
+
+
+def _is_workbench_title(rows):
+    joined = "".join(re.findall(r"[가-힣a-z0-9]", "".join(r.get("text", "") for r in rows).lower()))
+    if joined in _WORKBENCH_TITLES:
+        return True
+    for r in rows:
+        part = "".join(re.findall(r"[가-힣a-z0-9]", r.get("text", "").lower()))
+        if part in _WORKBENCH_TITLES or (len(part) >= 5 and part.endswith("작업대")):
+            return True
+    return False
+
+
+def workbench_modal_close(frame, reader=None):
+    if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
+        return None
+    roi = frame[80:400, 440:840].astype(np.int16)
+    b, g, r = cv2.split(roi)
+    red_mask = ((r - b > 40) & (r - g > 30) & (r >= 115)).astype(np.uint8)
+    n, _, stats, centroids = cv2.connectedComponentsWithStats(red_mask)
+    candidates = []
+    for i in range(1, n):
+        _, _, w, h, area = stats[i]
+        if not (6 <= w <= 22 and 6 <= h <= 22 and 20 <= area <= 260):
+            continue
+        cx, cy = round(440 + float(centroids[i][0])), round(80 + float(centroids[i][1]))
+        if panels._is_red_close_at(frame, cx, cy, min_y=80, max_y=400):
+            candidates.append((cx, cy))
+    if not candidates:
+        return None
+    global _WORKBENCH_READER
+    if reader is None:
+        with _WORKBENCH_LOCK:
+            if _WORKBENCH_READER is None:
+                _WORKBENCH_READER = Reader()
+            reader = _WORKBENCH_READER
+    for cx, cy in candidates:
+        rows = reader.region(frame, (max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 4.)
+        if _is_workbench_title(rows):
+            return cx, cy
     return None
 
 
@@ -1185,6 +1249,14 @@ class Reader:
                 if private_hub and kind == "hideout":
                     return self.stash(frame,cursor)
                 return None
+            workbench_close = workbench_modal_close(frame, self)
+            if workbench_close is not None:
+                return Scene(
+                    "hideout" if kind == "hideout" else "town",
+                    (Target("close", workbench_close),),
+                    signals=("workbench_modal",),
+                    inventory_closed=True,
+                )
             offset = landmark_offset(self.original, "device" if private_hub else "waypoint") if frame is self.frame else None
             if kind == "hideout" and not private_hub:
                 waypoint = _waypoint(frame, self.region)

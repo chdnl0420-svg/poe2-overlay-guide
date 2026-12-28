@@ -3070,6 +3070,34 @@ def test_hideout_excludes_interface_value_and_normalizes_move_groups_only_with_t
     run.close()
 
 
+def test_hideout_non_target_waypoint_or_checked_stash_keeps_eight_move_groups(tmp_path):
+    from play_runtime.vision_score_scene import _DIRECTIONS, action_groups, features, options
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = tuple({k for d in _DIRECTIONS for k in d})
+
+    for scene in (
+        Scene("hideout", (Target("waypoint", (700, 200)),), signals=("bag_unmarked",), inventory_closed=True, offset=(120., 40.)),
+        Scene("hideout", (Target("waypoint", (700, 200)), Target("stash", (308, 278))), signals=("bag_unmarked", "supply_empty_tier"), inventory_closed=True, offset=(120., 40.)),
+        Scene("hideout", (Target("stash", (308, 278)),), signals=("bag_unmarked", "supply_seek_vendor"), inventory_closed=True, offset=(120., 40.)),
+        Scene("hideout", (Target("stash", (308, 278)), Target("ring", (500, 220))), signals=("bag_unmarked", "supply_check_device", "stale_portal"), inventory_closed=True, offset=(120., 40.)),
+        Scene("hideout", (Target("stash", (308, 278)),), signals=(), inventory_closed=True, offset=(0., -120.)),
+    ):
+        pool = options(scene, bounds)
+        x, v = features(frame, scene, pool, [.01] * 96, None)
+        assert np.array_equal(action_groups(v, x), action_groups(v))
+
+    for active_scene in (
+        Scene("hideout", (Target("stash", (308, 278)),), signals=("bag_unmarked",), inventory_closed=True, offset=(20., 30.)),
+        Scene("hideout", (Target("device", (450, 220)),), signals=("bag_unmarked",), inventory_closed=True, offset=(11., 2.)),
+        Scene("hideout", (Target("ring", (500, 220)),), signals=(), inventory_closed=True, offset=(11., 2.)),
+        Scene("hideout", (Target("supply_vendor", (681, 71)), Target("stash", (308, 278))), signals=("bag_unmarked", "supply_seek_vendor"), inventory_closed=True, offset=(30., 10.)),
+    ):
+        pool = options(active_scene, bounds)
+        x, v = features(frame, active_scene, pool, [.01] * 96, None)
+        assert len(np.unique(action_groups(v, x), axis=0)) < len(np.unique(action_groups(v), axis=0))
+
+
 def test_hideout_landmark_target_shuttle_oscillation_yields_nonpositive_net_score(tmp_path, monkeypatch):
     from play_runtime.vision_score_scene import options
     run = ScoreRun(tmp_path, FakeEncoder(), "shuttle-guard")

@@ -855,3 +855,58 @@ def test_tier2_ordinary_empty_stash_and_combined_doryani_downgrade_to_t1(tmp_pat
     assert "supply_lower_tier_1" in hovered_shop.signals
 
 
+def test_restarted_expedition_selected_without_supply_skips_device_recheck_for_vendor(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene, Target
+
+    class _NoopEncoder:
+        def encode(self, _frame):
+            return [0.] * 96
+
+    run = ScoreRun(tmp_path, _NoopEncoder(), "restart-vendor")
+    run.book.private_hub = run.book.zone = ZONE
+    run.book.kind = "hideout"
+    run.book.supplied = False
+    run.book.stages.update(("atlas", "selected"))
+    run.book.atlas_reset_for_supply = True
+    assert run.supply_device_confirmed()
+    run.book.slot_tier = 1
+    assert not run.supply_device_confirmed()
+    run.book.slot_tier = None
+    run.book.stages.add("inserted")
+    assert not run.supply_device_confirmed()
+    run.book.stages.discard("inserted")
+    assert run.supply_device_confirmed()
+    assert run.supply.device_at < 0
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    reader = SimpleNamespace(frame=f, original=f, region=lambda *a: [])
+    monkeypatch.setattr(mod, "stash_t1_count", lambda *_: 0)
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 42, ()))
+    monkeypatch.setattr(mod, "doryani_target", lambda *a: (681, 71))
+    from play_runtime import vision_score_scene as vss
+    monkeypatch.setattr(vss, "landmark_offset", lambda *a: (110, 45))
+
+    stash = Scene("stash", (Target("close", (294, 35)),), signals=("personal", "bag_unmarked"))
+    floor = Scene("hideout", (Target("waypoint", (700, 200)), Target("stash", (308, 278))), inventory_closed=True)
+
+    stash_obs = mod.observe_supply_scene(
+        run.supply, reader, f, stash, None, "", True, ZONE, 1.0,
+        device_confirmed=run.supply_device_confirmed(),
+    )
+    assert "supply_empty_t1" in stash_obs.signals
+
+    floor_obs = mod.observe_supply_scene(
+        run.supply, reader, f, floor, None, "", True, ZONE, 2.0,
+        device_confirmed=run.supply_device_confirmed(),
+    )
+    assert "supply_check_device" not in floor_obs.signals
+    assert "supply_seek_vendor" in floor_obs.signals
+    assert Target("supply_vendor", (681, 71)) in floor_obs.targets
+    assert floor_obs.offset == (110, 45)
+    run.close()
+
+

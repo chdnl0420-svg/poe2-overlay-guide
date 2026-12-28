@@ -178,6 +178,11 @@ class ScoreRun:
         self._shot_bar = None
         self._matched_hit = False
 
+    def supply_device_confirmed(self):
+        return (not self.book.supplied and self.book.slot_tier is None
+                and self.book.stages.isdisjoint(("inserted", "activated"))
+                and ("selected" in self.book.stages or self.book.atlas_reset_for_supply))
+
     def hold_failed(self,captured,zone,reason):
         if self.pending:
             self._log(self.pending,"keep_failed",False,{},reason=reason)
@@ -1197,6 +1202,7 @@ class ScoreRun:
         if stale_portal and "stale_portal" not in scene.signals:
             scene = replace(scene, signals=scene.signals + ("stale_portal",))
         supply = (scene.screen=="hideout" and self.is_private_hub(scene, zone)
+                  and "workbench_modal" not in scene.signals
                   and {"supply_check_device","supply_seek_vendor"}.isdisjoint(scene.signals)
                   and "activated" not in self.book.stages
                   and self.needs_supply
@@ -1205,6 +1211,7 @@ class ScoreRun:
             scene = replace(scene,offset=scene.supply_offset)
         key = zone+"/vendor" if "supply_seek_vendor" in scene.signals else zone+"/supply" if supply else zone
         if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
+                and "workbench_modal" not in scene.signals
                 and "activated" in self.book.stages and self.book.slot_tier==self.book.desired_tier
                 and frame is self.reader.frame):
             from .vision_score_scene import portal_group_offset
@@ -1680,7 +1687,7 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
-        elif (scene.screen in self.interface.screens and (scene.screen != "hideout" or "stale_portal" in scene.signals)) or (
+        elif (scene.screen in self.interface.screens and (scene.screen != "hideout" or "stale_portal" in scene.signals or "workbench_modal" in scene.signals)) or (
                 scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
                 and not scene.bars and "boss_visible" not in scene.signals and scene.targets):
             ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)

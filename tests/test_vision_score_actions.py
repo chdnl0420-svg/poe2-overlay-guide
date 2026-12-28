@@ -529,3 +529,103 @@ def test_tab_observation_is_not_a_click_target_and_needs_center_and_icon():
     assert offset and 150 < offset[0] < 180 and -87 < offset[1] < -56
     assert not any(o.point for o in options(Scene("town",offset=offset),("move_left",)))
     assert landmark_offset(frame,"device") is None
+
+
+def _draw_workbench_modal(frame, x, y, w=264, h=110):
+    import cv2
+    frame[y:y + h, x:x + w] = 28
+    frame[y:y + 32, x:x + w] = (68, 108, 130)
+    frame[y + 32, x:x + w] = (95, 135, 155)
+    frame[y + h - 1, x:x + w] = (145, 165, 175)
+    cx, cy = x + w - 20, y + 16
+    cv2.circle(frame, (cx, cy), 8, (40, 40, 185), -1)
+    return cx, cy
+
+
+def test_workbench_modal_not_blocked_as_pause_menu_and_exposes_close_target(monkeypatch, tmp_path):
+    from play_runtime import demo_recording as demo
+    from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM, Reader, action_groups, features, options
+    from play_runtime.vision_score_policy import InterfaceValue, ScorePolicy
+    from play_runtime.vision_waystone_supply import WaystoneSupply, observe_supply_scene
+    import play_runtime.vision_score_scene as vss
+
+    centered = np.zeros((576, 960, 3), np.uint8)
+    cx, cy = _draw_workbench_modal(centered, 348, 188)
+
+    class _StubReader(Reader):
+        def read_text(self, image, scale=1., detail=False):
+            return [{"text": "분해 작업대", "x": 80, "y": 8, "w": 64, "h": 14}]
+
+    stub = _StubReader()
+    monkeypatch.setattr(vss, "_WORKBENCH_READER", stub, raising=False)
+
+    assert not demo._pause_menu(centered)
+    stub.bind(centered, centered, None)
+    scene = stub.read(centered, "hideout", "", None, False, False, private_hub=True)
+    assert scene is not None and scene.screen == "hideout"
+    assert "workbench_modal" in scene.signals
+    assert [t.name for t in scene.targets] == ["close"]
+    assert max(abs(scene.targets[0].point[0] - cx), abs(scene.targets[0].point[1] - cy)) <= 2
+    bounds = ("move_up", "move_down", "move_left", "move_right")
+    opts = options(scene, bounds)
+    assert [o.label for o in opts if o.kind == "click"] == ["close", "close"]
+    assert sum(1 for o in opts if o.kind == "play") == 8
+
+    x, v = features(centered, scene, opts, [0.] * 96, None)
+    policy = ScorePolicy(tmp_path, STATE_DIM, ACTION_DIM, group_by=action_groups, seed=1)
+    iv = InterfaceValue(None)
+    labels = ["close"]
+    names = ["wait" if o.kind == "wait" else (f"{o.kind}/{o.label}" if o.label else "+".join(o.keys)) for o in opts]
+    close_idx = next(i for i, o in enumerate(opts) if o.label == "close")
+    wait_idx = next(i for i, o in enumerate(opts) if o.kind == "wait")
+    for step in range(4):
+        iv.observe({"screen": "hideout", "signals": ["workbench_modal"], "labels": labels,
+                    "source": "score_policy", "ack": True, "session": 1, "captured": float(step),
+                    "action": "click/close", "event": "decision"})
+        iv.observe({"screen": "hideout", "signals": ["workbench_modal"], "labels": labels,
+                    "source": "score_policy", "ack": True, "session": 1, "captured": float(step),
+                    "action": "click/close", "event": "result", "scores": {"delay": .8}})
+        iv.observe({"screen": "hideout", "signals": ["workbench_modal"], "labels": labels,
+                    "source": "score_policy", "ack": True, "session": 1, "captured": 10. + step,
+                    "action": "wait", "event": "decision"})
+        iv.observe({"screen": "hideout", "signals": ["workbench_modal"], "labels": labels,
+                    "source": "score_policy", "ack": True, "session": 1, "captured": 10. + step,
+                    "action": "wait", "event": "result", "scores": {"delay": -.2}})
+        policy.update(x, v[close_idx], .8, x, v)
+        policy.update(x, v[wait_idx], -.2, x, v)
+    adv, cw = iv.estimate("hideout", ("workbench_modal",), labels, names)
+    probs = policy.probabilities(x, v, advantage=adv, context_weight=cw)
+    p_close = sum(probs[i] for i, o in enumerate(opts) if o.label == "close")
+    p_wait = sum(probs[i] for i, o in enumerate(opts) if o.kind == "wait")
+    p_play = sum(probs[i] for i, o in enumerate(opts) if o.kind == "play")
+    assert p_close > .7 and p_close > p_wait and p_close > p_play
+
+    supply = WaystoneSupply(tmp_path)
+    supply.observe("HideoutShrine:1", "atlas", 1., slot_empty=True)
+    kept = observe_supply_scene(supply, stub, centered, scene, None, "", True, "HideoutShrine:1", 2.)
+    assert kept == scene
+
+    scaled_2560 = np.zeros((1351, 2560, 3), np.uint8)
+    _draw_workbench_modal(scaled_2560, round(470 * 2560 / 960), round(245 * 1351 / 576),
+                          w=round(264 * 2560 / 960), h=round(110 * 1351 / 576))
+    import cv2
+    downscaled = cv2.resize(scaled_2560, (960, 576), interpolation=cv2.INTER_AREA)
+    assert not demo._pause_menu(downscaled)
+    stub.bind(downscaled, scaled_2560, None)
+    scaled_scene = stub.read(downscaled, "hideout", "", None, False, False, private_hub=True)
+    assert scaled_scene is not None and [t.name for t in scaled_scene.targets] == ["close"]
+
+    bg_with_pause = np.full((576, 960, 3), 20, dtype=np.uint8)
+    _draw_workbench_modal(bg_with_pause, 470, 245)
+    for y0 in (135, 162, 189, 216, 243, 270):
+        bg_with_pause[y0:y0 + 16, 408:552] = 55
+        bg_with_pause[y0, 408:552] = 150
+        bg_with_pause[y0 + 16, 408:552] = 150
+    assert demo._pause_menu(bg_with_pause)
+
+    bg_with_dialog = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(bg_with_dialog, 470, 245)
+    bg_with_dialog[118:322, 408:552] = 25
+    bg_with_dialog[[148, 288], 408:552] = 130
+    bg_with_dialog[183:203, 428:528:3] = 170
+    assert demo._pause_menu(bg_with_dialog)

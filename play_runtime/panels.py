@@ -9,9 +9,9 @@ _MAP_TITLE_OCR_REF = None
 _MAP_TITLE_OCR_CLS = None
 
 
-def _is_red_close_at(frame, x, y, *, min_y=24):
+def _is_red_close_at(frame, x, y, *, min_y=24, max_y=None):
     h,w = frame.shape[:2]
-    if not (8 < x < w-8 and min_y < y < h*.20):
+    if not (8 < x < w-8 and min_y < y < (h*.20 if max_y is None else max_y)):
         return False
     if y - 6 < 0 or y + 7 > h or x - 6 < 0 or x + 7 > w:
         return False
