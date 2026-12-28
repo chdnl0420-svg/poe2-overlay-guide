@@ -257,3 +257,19 @@ def test_visible_frontier_beats_old_projection_and_unrelated_frames_do_not_creat
     assert m.observe("MapA:5",current,(42,30))==(42,30)
     assert m.observe("MapA:5",np.fliplr(current).copy(),None) is None
     assert m.observe("",current,None) is None
+
+
+def test_travel_cost_waypoint_bypasses_u_barrier_within_short_range():
+    import math
+    from play_runtime.vision_survey import cost_surface
+
+    mask = np.zeros((284, 640), np.uint8)
+    poly = np.array([(270, 123), (335, 123), (335, 207), (392, 207),
+                     (392, 120), (437, 120), (437, 237), (270, 237)], np.int32)
+    cv2.polylines(mask, [poly], True, 1, 2)
+    cost = cost_surface(mask, (320, 139), (413, 139))
+    wp = cost.waypoint((372, 0))
+    assert wp is not None
+    assert cost.distance > 680
+    assert wp[1] > 40 and abs(wp[0]) < wp[1]
+    assert math.hypot(*wp) <= 161.

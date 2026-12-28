@@ -30,6 +30,7 @@ class Scene:
     motion: tuple = ()
     inventory_closed: bool = False
     offset: tuple | None = None
+    waypoint: tuple | None = None
     bars: tuple = ()
     supply_offset: tuple | None = None
     remaining: float | None = None
@@ -578,6 +579,7 @@ def features(frame, scene, choices, embedding, previous):
     stale_portal = scene.screen == "hideout" and "stale_portal" in scene.signals
     recoverable = (min(max(0., 1. - scene.life), max(0., float(scene.life_lost)))
                    if scene.screen == "field" and 0. < scene.life <= 1. else 0.)
+    steer = scene.waypoint if getattr(scene, "waypoint", None) is not None else scene.offset
     state = np.array([*embedding, *(float(name == scene.screen) for name in _SCREENS),
                       *(float(name in names) for name in _TARGETS),
                       scene.life, scene.mana, scene.enemy, min(1., scene.stalled / 3.),
@@ -591,8 +593,8 @@ def features(frame, scene, choices, embedding, previous):
                       float(incomplete_map or stash_checked),
                       float("early_exit_pending" in scene.signals or "stale_portal" in scene.signals),
                       recoverable,
-                      float(scene.offset is not None),
-                      *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
+                      float(steer is not None),
+                      *(np.asarray(steer or (0.,0.))/160.)], np.float32)
     flask_need = max(0., 1. - scene.life) if 0. < scene.life < .95 else 0.
     flask_full = float(scene.life >= .95)
     actions = np.array([_action_vector(frame, opt, completed_map=return_map)
@@ -892,21 +894,77 @@ def _portal_clearance(px, py, ellipses):
     return best
 
 
-def _safe_device_point(x, y, ellipses, blue):
-    if not ellipses:
+def _clipped_portal_ellipses(frame, ellipses, blue, mask):
+    if frame is None or mask is None or blue is None:
+        return ()
+    clipped = []
+    for bx, by, bw, bh, area in cv2.connectedComponentsWithStats(mask)[2][1:]:
+        bx, by, bw, bh, area = int(bx), int(by), int(bw), int(bh), int(area)
+        if not (bw >= 24 and bh >= 20 and area >= 140):
+            continue
+        if not (by + bh >= 395 or by <= 42 or bx <= 42 or bx + bw >= 918):
+            continue
+        if np.count_nonzero(blue[by:by + bh, bx:bx + bw]) < max(80, int(.18 * area)):
+            continue
+        if _inside_portal_ellipse(bx + bw // 2, by + bh // 2, ellipses, pad=8.):
+            continue
+        ix0, ix1 = bx + max(4, bw // 6), bx + bw - max(4, bw // 6)
+        iy0, iy1 = by + max(4, bh // 5), min(576, by + max(bh + 14, 48))
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        if (frame[iy0:iy1, ix0:ix1].max(axis=2) < 55).mean() < .15:
+            continue
+        left_right = (blue[by:by + bh, bx:bx + max(1, bw // 3)].any()
+                      and blue[by:by + bh, bx + bw - max(1, bw // 3):bx + bw].any())
+        top_bot = (blue[by:by + max(1, bh // 3), bx:bx + bw].any()
+                   and blue[by + bh - max(1, bh // 3):by + bh, bx:bx + bw].any())
+        if not (left_right or top_bot):
+            continue
+        if by + bh >= 395 and by > 42:
+            rx, ry = bx + bw // 2, min(460, round(by + max(bh * .6, 36.)))
+            rw, rh = max(float(bw), 48.), max(float(bh) * 1.25, 72.)
+        elif by <= 42:
+            rx, ry = bx + bw // 2, max(35, round(by + bh - max(bh * .6, 36.)))
+            rw, rh = max(float(bw), 48.), max(float(bh) * 1.25, 72.)
+        elif bx <= 42:
+            rx, ry = max(35, round(bx + bw - max(bw * .55, 28.))), by + bh // 2
+            rw, rh = max(float(bw) * 1.25, 56.), max(float(bh), 64.)
+        else:
+            rx, ry = min(925, round(bx + max(bw * .55, 28.))), by + bh // 2
+            rw, rh = max(float(bw) * 1.25, 56.), max(float(bh), 64.)
+        clipped.append((int(rx), int(ry), float(rw), float(rh), 0.0))
+    return tuple(clipped)
+
+
+def _dark_portal_void(px, py, blue, frame):
+    if frame is None or blue is None:
+        return False
+    if frame[max(0, py - 6):py + 7, max(0, px - 6):px + 7].max(axis=2).mean() >= 55.:
+        return False
+    sides = (
+        (np.count_nonzero(blue[max(0, py - 16):py + 16, max(0, px - 56):max(0, px - 16)]) >= 8)
+        + (np.count_nonzero(blue[max(0, py - 16):py + 16, min(960, px + 16):min(960, px + 56)]) >= 8)
+        + (np.count_nonzero(blue[max(0, py - 56):max(0, py - 16), max(0, px - 16):px + 16]) >= 8)
+        + (np.count_nonzero(blue[min(576, py + 16):min(576, py + 56), max(0, px - 16):px + 16]) >= 8)
+    )
+    return sides >= 2
+
+
+def _safe_device_point(x, y, ellipses, blue, frame=None):
+    if not ellipses and not _dark_portal_void(x, y, blue, frame):
         return x, y
     near_blue = float(blue[max(0, y - 6):y + 7, max(0, x - 6):x + 7].mean()) if blue is not None else 0.
-    if not _inside_portal_ellipse(x, y, ellipses, pad=18.) and near_blue < .08:
+    if not _inside_portal_ellipse(x, y, ellipses, pad=18.) and near_blue < .08 and not _dark_portal_void(x, y, blue, frame):
         return x, y
     pedestal_x = min(894, max(65, x))
-    pedestal_y = min(434, max(60, y + 36))
+    pedestal_y = min(434, max(60, y - 36 if y >= 395 else y + 36))
     candidates = [(pedestal_x, pedestal_y)]
     if len(ellipses) >= 2:
         cx = min(894, max(65, round(sum(e[0] for e in ellipses) / len(ellipses))))
         cy = min(434, max(60, round(sum(e[1] for e in ellipses) / len(ellipses))))
         if abs(cx - x) <= 72 and -48 <= cy - y <= 84 and float(np.hypot(cx - x, cy - y)) <= 90.:
             candidates.append((cx, cy))
-    for dy in (24, 42, 60, 76, 0, -24, -44):
+    for dy in (24, 42, 60, 76, 0, -24, -44, -60, -76):
         for dx in (0, -24, 24, -44, 44, -64, 64):
             cx, cy = x + dx, y + dy
             if 65 <= cx < 895 and 60 <= cy < 435 and float(np.hypot(cx - x, cy - y)) <= 90.:
@@ -918,7 +976,7 @@ def _safe_device_point(x, y, ellipses, blue):
         if _inside_portal_ellipse(cx, cy, ellipses, pad=14.):
             continue
         bf = float(blue[max(0, cy - 8):cy + 9, max(0, cx - 8):cx + 9].mean()) if blue is not None else 0.
-        if bf >= .08:
+        if bf >= .08 or _dark_portal_void(cx, cy, blue, frame):
             continue
         clear = _portal_clearance(cx, cy, ellipses)
         score = min(clear, 48.) - .15 * float(np.hypot(cx - pedestal_x, cy - pedestal_y))
@@ -1790,8 +1848,9 @@ class Reader:
                 if all(abs(x - dx) > 24 or abs(y - dy) > 12 for dx, dy in seen_devices):
                     seen_devices.append((x, y))
                     if ellipses is None:
-                        ellipses, blue_mask, _ = _portal_ellipses(frame)
-                    pt = _safe_device_point(x, y, ellipses, blue_mask)
+                        ellipses, blue_mask, portal_mask = _portal_ellipses(frame)
+                        ellipses = ellipses + _clipped_portal_ellipses(frame, ellipses, blue_mask, portal_mask)
+                    pt = _safe_device_point(x, y, ellipses, blue_mask, frame=frame)
                     if pt is not None:
                         yield Target("device", pt)
             elif not split_pair and w <= 26 and not any(bad in text for bad in ("길드", "기드", "골드", "유물")):

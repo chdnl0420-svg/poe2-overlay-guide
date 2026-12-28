@@ -81,6 +81,23 @@ def _reachable_surface(mask,offset):
     return _surface(1-walls,(189,162),(189+offset[0]/4,162+offset[1]/4),3)
 
 
+def _clear_line(dist, x0, y0, x1, y1):
+    dx, dy = x1 - x0, y1 - y0
+    steps = max(abs(dx), abs(dy)) * 2
+    if not steps:
+        return True
+    px, py = x0, y0
+    for i in range(1, steps + 1):
+        nx = round(x0 + dx * i / steps)
+        ny = round(y0 + dy * i / steps)
+        if dist[ny, nx] >= 1.e4:
+            return False
+        if nx != px and ny != py and dist[py, nx] >= 1.e4 and dist[ny, px] >= 1.e4:
+            return False
+        px, py = nx, ny
+    return True
+
+
 class TravelCost:
     def __init__(self,dist,x,y):
         self.dist=dist
@@ -99,6 +116,52 @@ class TravelCost:
             if not (0<=x<self.dist.shape[1] and 0<=y<self.dist.shape[0] and self.dist[y,x]<1e4):
                 return 0.
         return self.distance-float(self.dist[y,x])
+
+    def waypoint(self, target=None):
+        h, w = self.dist.shape
+        cx, cy = self.x, self.y
+        cur = float(self.dist[cy, cx])
+        if cur >= 1.e4:
+            return target
+        path = [(cx, cy)]
+        for _ in range(min(self.dist.size, 512)):
+            best = None
+            best_d = cur - 1e-3
+            for ny in range(max(0, cy - 1), min(h, cy + 2)):
+                for nx in range(max(0, cx - 1), min(w, cx + 2)):
+                    if nx == cx and ny == cy:
+                        continue
+                    d = float(self.dist[ny, nx])
+                    if d < best_d:
+                        best_d = d
+                        best = (nx, ny)
+            if best is None:
+                break
+            cx, cy = best
+            cur = best_d
+            path.append(best)
+            if cur <= 4.:
+                break
+        if len(path) <= 1:
+            return target
+        los = path[1]
+        los_idx = 1
+        for i in range(2, len(path)):
+            px, py = path[i]
+            if not _clear_line(self.dist, self.x, self.y, px, py):
+                break
+            los = (px, py)
+            los_idx = i
+        if target is not None and los_idx == len(path) - 1 and math.hypot(*target) < 160.:
+            return tuple(map(int, target))
+        ox, oy = (los[0] - self.x) * 4., (los[1] - self.y) * 4.
+        dist = math.hypot(ox, oy)
+        if dist < 1e-3:
+            return target
+        if dist >= 160.:
+            scale = 160. / dist
+            ox, oy = ox * scale, oy * scale
+        return int(round(ox)), int(round(oy))
 
 
 def cost_surface(lines,origin,target):

@@ -3815,3 +3815,168 @@ def test_overtime_portal_two_step_shuttle_cannot_farm_approach(tmp_path, monkeyp
         assert run.last_rewards.get("approach", 0.) == 0.
         run.ack(off_back, True, t + 0.03)
     run.close()
+
+
+def test_transfer_then_immediate_activate_without_rehover_records_inserted_and_activated(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "immediate-activate")
+    hub = "HideoutShrine:1"
+    run.book.private_hub = run.book.zone = hub
+    run.book.kind = "hideout"
+    run.book.unfinished = run.book.overtime_return = "MapCaldera:1"
+    run.book.seen.add("MapCaldera:1")
+    run.book.play_seconds["MapCaldera:1"] = 120.0
+    run.book.supplied = True
+    run.book.stages.update(("hideout", "atlas", "selected"))
+    frame = np.zeros((576, 960, 3), np.uint8)
+
+    def choose_label(scene, label):
+        choices = options(scene, ())
+        idx = next(i for i, c in enumerate(choices) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *a, i=idx: i)
+
+    s_stone = Scene("atlas", (Target("stone", (700, 350)), Target("close", (600, 16))),
+                    signals=("atlas", "selected", "slot_empty", "supplied"))
+    choose_label(s_stone, "stone")
+    o_stone = run.offer(frame, scene=s_stone, captured=10.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(o_stone, True, 10.05)
+
+    s_act = Scene("atlas", (Target("activate", (412, 373)), Target("close", (600, 16))),
+                  signals=("atlas", "selected", "occupied", "supplied"))
+    choose_label(s_act, "activate")
+    o_act = run.offer(frame, scene=s_act, captured=11.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(o_act, True, 11.05)
+    assert run.activation is not None
+
+    s_ring = Scene("hideout", (Target("ring", (501, 244)), Target("device", (360, 188))), inventory_closed=True)
+    choose_label(s_ring, "ring")
+    o_r1 = run.offer(frame, scene=s_ring, captured=11.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(o_r1, True, 11.55)
+    o_r2 = run.offer(frame, scene=s_ring, captured=12.6, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert o_r2 is not None
+    assert "inserted" in run.book.stages
+    assert "activated" in run.book.stages
+    assert run.book.slot_tier == 1
+    assert run.totals.get("inserted", 0.) > 0.
+    assert run.totals.get("activated", 0.) > 0.
+    assert "stale_portal" not in o_r2.signals
+    run.ack(o_r2, True, 12.65)
+
+    s_field = Scene("field", life=1.0, inventory_closed=True)
+    choose_label(s_field, None)
+    run.offer(frame, scene=s_field, captured=14.0, zone="MapCliffside:421", kind="combat", atlas=True, deaths=0, bound=())
+    assert run.book.unfinished == "MapCliffside:421"
+    assert run.book.active_tier == 1
+    assert run.last_rewards.get("entered", 0.) > 0.
+    run.close()
+
+
+def test_route_balance_survives_transient_none_and_jump_without_roundtrip_profit(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "route-balance-keep")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 1)
+    frame = np.zeros((576, 960, 3), np.uint8)
+
+    def take(at, x, distance, goal=1, deaths=0):
+        s = Scene("field", life=1., offset=(x, -168), remaining=distance, goal_id=goal, signals=("tab_map_visible",))
+        p = run.offer(frame, scene=s, zone="MapCliff:1", kind="combat", atlas=True, deaths=deaths,
+                      captured=at, bound=("move_up",))
+        if p is not None:
+            run.ack(p, True, at + .03)
+
+    take(1., 160, 240.)
+    take(2., 210, 297.)
+    assert run.last_rewards.get("route_loss", 0.) < 0.
+    saved = run._route_balance
+    assert saved > 0.
+
+    take(3., 210, None)
+    assert run._route_balance == pytest.approx(saved)
+
+    take(4., 300, 290.)
+    assert run._route_balance == pytest.approx(saved)
+
+    take(5., 250, 255.)
+    assert run.last_rewards.get("route_recovered", 0.) > 0.
+    assert run.totals.get("route_recovered", 0.) <= -run.totals.get("route_loss", 0.) + 1e-6
+
+    take(6., 210, 210.)
+    assert run.totals.get("route_recovered", 0.) <= -run.totals.get("route_loss", 0.) + 1e-6
+
+    take(7.0, 210, 210., goal=1)
+    take(8.0, 240, 260., goal=1)
+    loss_before_none = run._route_balance
+    assert loss_before_none > 0.
+    take(9.0, 240, 260., goal=None)
+    assert run._route_balance == pytest.approx(loss_before_none)
+    take(10.0, 210, 220., goal=2)
+    assert run._route_balance == 0.
+    assert run.last_rewards.get("route_recovered", 0.) == 0.
+    run.close()
+
+
+def test_curved_canyon_observe_points_offset_to_open_pass_keeping_full_remaining(tmp_path, monkeypatch):
+    import cv2
+
+    raw = np.zeros((1351, 2560, 3), np.uint8)
+    raw[653:658, 1278:1283] = (30, 125, 220)
+    outer = np.array([(1100, 760), (1100, 420), (1860, 420), (1860, 760)], np.int32)
+    cliff = np.array([(1420, 760), (1420, 560), (1680, 560), (1680, 760)], np.int32)
+    cv2.polylines(raw, [outer], True, (158, 131, 131), 3)
+    cv2.polylines(raw, [cliff], True, (158, 131, 131), 3)
+    frame = cv2.resize(raw, (960, 576))
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "canyon-bfs")
+    run.reader.bind(frame, raw, 1.0)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    scene = Scene("field", life=1.0, offset=(500, 0), frontiers=((500, 0),), signals=("tab_map_visible",))
+    offer = run.offer(frame, scene=scene, captured=1.0, zone="MapCliff:9", kind="combat", atlas=True, deaths=0, bound=())
+    assert offer is not None
+    assert offer.state.shape == (193,)
+    assert offer.remaining is not None and offer.remaining > 560.
+    assert offer.state[-3] == 1.0
+    assert float(offer.state[-1] * 160.) < -25.
+    assert max(abs(offer.state[-2]), abs(offer.state[-1])) <= 1.05
+    assert offer.offset == (500, 0)
+    run.close()
+
+
+def test_l_bend_waypoint_switch_and_160_boundary_do_not_break_offset_cluster_or_rewards(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "waypoint-vs-offset")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 1)
+    frame = np.zeros((576, 960, 3), np.uint8)
+    controls = ("move_up", "move_right")
+
+    def step(at, offset, waypoint, remaining):
+        s = Scene("field", life=1., offset=offset, waypoint=waypoint, remaining=remaining,
+                  goal_id=None, signals=("tab_map_visible",))
+        p = run.offer(frame, scene=s, zone="MapBend:1", kind="combat", atlas=True, deaths=0,
+                      captured=at, bound=controls)
+        if p is not None:
+            run.ack(p, True, at + .03)
+        return p
+
+    p1 = step(1.0, (310, 12), (15, 105), 400.)
+    cluster_key = run.landmark_key
+    assert p1.state[-2:] == pytest.approx(np.asarray((15, 105), np.float32) / 160.)
+
+    step(2.0, (340, 12), (15, 115), 435.)
+    assert run.last_rewards.get("route_loss", 0.) < 0.
+    saved = run._route_balance
+    assert saved > 0.
+
+    step(3.0, (300, 12), (125, 12), 385.)
+    assert run.landmark_key == cluster_key
+    assert run.last_rewards.get("route_recovered", 0.) > 0.
+    assert run.last_rewards.get("approach", 0.) > 0.
+    assert run._route_balance < saved
+
+    from play_runtime.vision_survey import TravelCost
+    dist = np.full((100, 100), 1.e4, np.float32)
+    dist[50, 10:90] = np.arange(79, -1, -1, dtype=np.float32) * 4.
+    cost_a = TravelCost(dist, 49, 50)
+    cost_b = TravelCost(dist, 50, 50)
+    wp_a = cost_a.waypoint((160, 0))
+    wp_b = cost_b.waypoint((156, 0))
+    assert np.hypot(wp_a[0] - wp_b[0], wp_a[1] - wp_b[1]) <= 8.0
+    run.close()

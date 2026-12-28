@@ -1145,3 +1145,40 @@ def test_safe_device_point_returns_none_when_all_candidates_inside_portals(monke
     monkeypatch.setattr(vision_score_scene, "_portal_ellipses", lambda _f: (full_cover, blue, blue.astype(np.uint8)))
     monkeypatch.setattr(reader, "region", lambda _f, box, _s: [{"text": "지도 장치"}] if box[0] <= 360 <= box[2] else [])
     assert [t for t in reader._landmark_targets(frame) if t.name == "device"] == []
+
+
+def test_clipped_bottom_portal_avoids_dark_void_and_is_not_emitted_as_ring(monkeypatch):
+    import cv2
+    from play_runtime.vision_score_scene import Reader, rings
+
+    frame = np.full((576, 960, 3), 85, np.uint8)
+    frame[452:576, :] = 25
+    frame[380:452, 118:207] = 10
+    cv2.ellipse(frame, (162, 438), (44, 58), 0, 180, 360, (255, 220, 40), 8)
+    frame[452:576, :] = 25
+    frame[415:429, 146:178] = 15
+    frame[418:426, 150:174] = 220
+
+    assert rings(frame) == []
+
+    reader = Reader()
+    monkeypatch.setattr(reader, "region", lambda _f, box, _s: [{"text": "지도 장치"}] if box[0] <= 162 <= box[2] else [])
+    devices = [t for t in reader._landmark_targets(frame) if t.name == "device"]
+    assert len(devices) == 1
+    px, py = devices[0].point
+    assert not (118 <= px <= 207 and 372 <= py <= 455)
+
+    dark_frame = np.full((576, 960, 3), 10, np.uint8)
+    dark_frame[452:576, :] = 25
+    cv2.ellipse(dark_frame, (162, 438), (44, 58), 0, 180, 360, (255, 220, 40), 8)
+    cv2.ellipse(dark_frame, (162, 438), (110, 120), 0, 180, 360, (255, 220, 40), 8)
+    dark_frame[452:576, :] = 25
+    dark_frame[415:429, 146:178] = 15
+    dark_frame[418:426, 150:174] = 220
+    assert [t for t in reader._landmark_targets(dark_frame) if t.name == "device"] == []
+
+    from play_runtime.vision_score_scene import _dark_portal_void
+    corner_noise_frame = np.full((576, 960, 3), 12, np.uint8)
+    noise_blue = np.zeros((576, 960), bool)
+    noise_blue[405:408, 148:150] = True
+    assert _dark_portal_void(162, 422, noise_blue, corner_noise_frame) is False
