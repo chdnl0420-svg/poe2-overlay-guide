@@ -629,3 +629,21 @@ def test_workbench_modal_not_blocked_as_pause_menu_and_exposes_close_target(monk
     bg_with_dialog[[148, 288], 408:552] = 130
     bg_with_dialog[183:203, 428:528:3] = 170
     assert demo._pause_menu(bg_with_dialog)
+
+    split_modal = np.zeros((576, 960, 3), np.uint8)
+    scx, scy = _draw_workbench_modal(split_modal, 325, 187)
+    cv2.line(split_modal, (scx - 6, scy - 6), (scx + 6, scy + 6), (118, 154, 181), 2)
+    cv2.line(split_modal, (scx - 6, scy + 6), (scx + 6, scy - 6), (118, 154, 181), 2)
+    split_modal[scy - 7:scy - 3, scx - 7:scx + 8] = (118, 154, 181)
+    assert not demo._pause_menu(split_modal)
+    stub.bind(split_modal, split_modal, None)
+    split_scene = stub.read(split_modal, "hideout", "", None, False, False, private_hub=True)
+    assert split_scene is not None and [t.name for t in split_scene.targets] == ["close"]
+
+    left_modal = np.zeros((576, 960, 3), np.uint8)
+    lcx, lcy = _draw_workbench_modal(left_modal, 106, 187)
+    assert 340 <= lcx <= 360
+    stub.bind(left_modal, left_modal, None)
+    left_scene = stub.read(left_modal, "hideout", "", None, False, False, private_hub=True)
+    assert left_scene is not None and [t.name for t in left_scene.targets] == ["close"]
+    assert max(abs(left_scene.targets[0].point[0] - lcx), abs(left_scene.targets[0].point[1] - lcy)) <= 2

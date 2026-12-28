@@ -487,7 +487,7 @@ def _pause_menu(frame):
                 if modal is None:
                     from .vision_score_scene import workbench_modal_close
                     modal = workbench_modal_close(frame) or False
-                if (modal and modal[0] - 280 <= 552
+                if (modal and modal[0] + 20 >= 408 and modal[0] - 280 <= 552
                         and modal[1] - 6 <= 118 + top <= modal[1] + 28
                         and 118 + bottom <= modal[1] + 125):
                     continue

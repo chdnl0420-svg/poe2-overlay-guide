@@ -750,20 +750,23 @@ def _is_workbench_title(rows):
 def workbench_modal_close(frame, reader=None):
     if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
         return None
-    roi = frame[80:400, 440:840].astype(np.int16)
+    roi = frame[80:400, 320:860].astype(np.int16)
     b, g, r = cv2.split(roi)
     red_mask = ((r - b > 40) & (r - g > 30) & (r >= 115)).astype(np.uint8)
+    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     n, _, stats, centroids = cv2.connectedComponentsWithStats(red_mask)
     candidates = []
     for i in range(1, n):
         _, _, w, h, area = stats[i]
-        if not (6 <= w <= 22 and 6 <= h <= 22 and 20 <= area <= 260):
+        if not (4 <= w <= 22 and 4 <= h <= 22 and 12 <= area <= 260):
             continue
-        cx, cy = round(440 + float(centroids[i][0])), round(80 + float(centroids[i][1]))
-        if panels._is_red_close_at(frame, cx, cy, min_y=80, max_y=400):
-            candidates.append((cx, cy))
+        cx, cy = round(320 + float(centroids[i][0])), round(80 + float(centroids[i][1]))
+        pt = _close_button(frame, (max(8, cx - 6), max(80, cy - 6), min(952, cx + 7), min(400, cy + 7)), max_y=400)
+        if pt is not None:
+            candidates.append(pt)
     if not candidates:
         return None
+    candidates = list(dict.fromkeys(candidates))
     global _WORKBENCH_READER
     if reader is None:
         with _WORKBENCH_LOCK:
