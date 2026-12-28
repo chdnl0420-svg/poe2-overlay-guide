@@ -409,7 +409,8 @@ def options(scene, bound):
         vendor_plate = (scene.inventory_closed and scene.screen == "hideout"
                         and t.name == "supply_vendor" and 65 <= x <= 890 and 45 <= y <= 435)
         inventory_close = scene.screen == "stash" and t.name == "close" and 929 <= x < 953 and 23 <= y < 54
-        if not (scene.inventory_closed or sidebar or landmark or vendor_plate or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
+        field_ring = scene.screen == "field" and scene.inventory_closed and t.name == "ring"
+        if not (field_ring or sidebar or landmark or vendor_plate or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "buy_t1": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
@@ -846,13 +847,13 @@ def _stash_border(frame,panel_width,top):
     return True
 
 
-def rings(frame,caption=None):
+def _portal_ellipses(frame):
     b, g, r = cv2.split(frame)
     blue = (b.astype(np.int16) - r > 28) & (b > 183)
     bright = ((b > 200) & (g > 105) & (blue | ((r > 188) & (g > 215)))).astype(np.uint8)
     mask = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     contours, tree = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-    locations = []
+    ellipses = []
     for i, contour in enumerate(contours):
         if tree[0,i,3] < 0 or len(contour) < 5:
             continue
@@ -866,7 +867,100 @@ def rings(frame,caption=None):
         band = np.zeros_like(mask)
         cv2.ellipse(band, ((x,y), (w+8,h+8), angle), 1, 9)
         if bright[band > 0].mean() >= .6 and blue[band > 0].mean() >= .25:
-            locations.append((round(x), round(y)))
+            ellipses.append((round(x), round(y), float(w), float(h), float(angle)))
+    return tuple(ellipses), blue, mask
+
+
+def _inside_portal_ellipse(px, py, ellipses, pad=16.):
+    for rx, ry, rw, rh, angle in ellipses:
+        rad = np.deg2rad(angle)
+        dx, dy = px - rx, py - ry
+        ca, sa = float(np.cos(rad)), float(np.sin(rad))
+        ux = dx * ca + dy * sa
+        uy = -dx * sa + dy * ca
+        if (ux / max(1., rw * .5 + pad)) ** 2 + (uy / max(1., rh * .5 + pad)) ** 2 <= 1.:
+            return True
+    return False
+
+
+def _portal_clearance(px, py, ellipses):
+    best = 999.
+    for rx, ry, rw, rh, _ in ellipses:
+        d = float(np.hypot(px - rx, py - ry)) - .5 * min(rw, rh)
+        if d < best:
+            best = d
+    return best
+
+
+def _safe_device_point(x, y, ellipses, blue):
+    if not ellipses:
+        return x, y
+    near_blue = float(blue[max(0, y - 6):y + 7, max(0, x - 6):x + 7].mean()) if blue is not None else 0.
+    if not _inside_portal_ellipse(x, y, ellipses, pad=18.) and near_blue < .08:
+        return x, y
+    pedestal_x = min(894, max(65, x))
+    pedestal_y = min(434, max(60, y + 36))
+    candidates = [(pedestal_x, pedestal_y)]
+    if len(ellipses) >= 2:
+        cx = min(894, max(65, round(sum(e[0] for e in ellipses) / len(ellipses))))
+        cy = min(434, max(60, round(sum(e[1] for e in ellipses) / len(ellipses))))
+        if abs(cx - x) <= 72 and -48 <= cy - y <= 84 and float(np.hypot(cx - x, cy - y)) <= 90.:
+            candidates.append((cx, cy))
+    for dy in (24, 42, 60, 76, 0, -24, -44):
+        for dx in (0, -24, 24, -44, 44, -64, 64):
+            cx, cy = x + dx, y + dy
+            if 65 <= cx < 895 and 60 <= cy < 435 and float(np.hypot(cx - x, cy - y)) <= 90.:
+                candidates.append((cx, cy))
+    candidates = tuple(dict.fromkeys(candidates))
+    best_pt = None
+    best_score = -1e9
+    for cx, cy in candidates:
+        if _inside_portal_ellipse(cx, cy, ellipses, pad=14.):
+            continue
+        bf = float(blue[max(0, cy - 8):cy + 9, max(0, cx - 8):cx + 9].mean()) if blue is not None else 0.
+        if bf >= .08:
+            continue
+        clear = _portal_clearance(cx, cy, ellipses)
+        score = min(clear, 48.) - .15 * float(np.hypot(cx - pedestal_x, cy - pedestal_y))
+        if score > best_score:
+            best_score = score
+            best_pt = (cx, cy)
+    return best_pt
+
+
+def _has_periodic_grid_lines(indices, lo, hi):
+    grouped = []
+    for v in indices:
+        if not grouped or v - grouped[-1] > 4:
+            grouped.append(int(v))
+    for a in grouped:
+        for b in grouped:
+            if lo <= b - a <= hi:
+                step = b - a
+                if any(abs(c - (b + step)) <= 3 for c in grouped):
+                    return True
+    return False
+
+
+def _has_inventory_grid_frame(frame):
+    if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
+        return False
+    area = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    pitch = 576 * .0486
+    if (_grid_axis(area[328:449].mean(axis=0), 960 * .683, pitch, 12) is not None
+            and _grid_axis(area[:, 668:941].mean(axis=1), 576 * .55, pitch, 5) is not None):
+        return True
+    if float((area[320:460, 660:945] < 45).mean()) < .60:
+        return False
+    roi = area[315:465, 650:952].astype(np.int16)
+    rows = np.flatnonzero((np.diff(roi, axis=0) > 8).mean(axis=1) >= .35)
+    cols = np.flatnonzero((np.diff(roi, axis=1) > 7).mean(axis=0) >= .30)
+    return _has_periodic_grid_lines(rows, 22, 30) and _has_periodic_grid_lines(cols, 21, 29)
+
+
+def rings(frame,caption=None):
+    ellipses, blue, mask = _portal_ellipses(frame)
+    locations = [(x, y) for x, y, _, _, _ in ellipses]
     if caption and not locations:
         for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:]:
             if not (60<h<175 and 8<w<.66*h and n>.12*w*h and y>=42):
@@ -1299,6 +1393,13 @@ class Reader:
             return replace(hub,inventory_closed=True,offset=offset)
         if kind not in ("field", "combat"):
             return None
+        from .vision_atlas_mapping import _detect_inventory_panel_header
+        inv_open = (
+            any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True))
+            or _close_button(frame, (929, 23, 953, 54)) is not None
+            or _has_inventory_grid_frame(frame)
+            or bool(stamped_cells(self.original) if frame is self.frame else ())
+        )
         scan=map_pool.submit(frontier_offsets,self.original) if atlas and map_pool and frame is self.frame else None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
         previous_life = self.last_life
@@ -1311,10 +1412,12 @@ class Reader:
             signals += ("life_confirmed",)
         bars=overhead_bars(self.original) if frame is self.frame else ()
         if bars and scan is None:
-            return Scene("field", field.targets, life=hp, mana=mp, signals=signals,bars=bars,cursor=cursor)
+            return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
+                         inventory_closed=not inv_open, bars=bars, cursor=cursor)
         points = scan.result() if scan else frontier_offsets(self.original) if atlas and frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
-                     offset=self.track_frontier(points),bars=bars,frontiers=points,cursor=cursor)
+                     inventory_closed=not inv_open, offset=self.track_frontier(points),
+                     bars=bars, frontiers=points, cursor=cursor)
 
     def waypoint(self, frame, cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header
@@ -1401,7 +1504,7 @@ class Reader:
             if bag_stones:
                 if self.desired_tier == 1 and not self._bag_tiers:
                     return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
-                bag = self._bag_candidates(frame,bag_stones,cursor)
+                bag = self._bag_candidates(frame,bag_stones,cursor,bag_stones)
                 if any(t.name == "stone" for t in bag):
                     return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
                 if bag:
@@ -1526,11 +1629,11 @@ class Reader:
 
     def _bag_candidates(self, frame, points, cursor, layout_key=None):
         points = tuple(dict.fromkeys(points))
-        layout = (self.desired_tier, points) if layout_key is None else (self.desired_tier, layout_key)
+        cache_stone = layout_key is not None
+        layout = (self.desired_tier, cache_stone, points if layout_key is None else layout_key)
         if layout != self._bag_tier_layout:
             self._bag_tiers.clear()
             self._bag_tier_layout = layout
-        now = time.monotonic()
         targets = []
         for x, y in points:
             tile = frame[y-8:y+11, x-7:x+11]
@@ -1540,15 +1643,20 @@ class Reader:
                 self._tooltip_seen = None
                 tier = self.item_tier(frame,(x,y))
                 if self._matches_desired_tier(tier):
-                    self._bag_tiers.pop((x,y),None)
+                    if cache_stone:
+                        self._bag_tiers[(x,y)] = mark, True
+                    else:
+                        self._bag_tiers.pop((x,y),None)
                     targets.append(Target("stone",(x,y)))
                     continue
                 if tier or self._tooltip_seen is True or (
                         self._tooltip_seen is None and self._has_non_waystone_tooltip(frame,(x,y))):
-                    self._bag_tiers[(x,y)] = now, mark
+                    self._bag_tiers[(x,y)] = mark, False
                     continue
                 self._bag_tiers.pop((x,y),None)
-            elif known and now-known[0] <= 6. and known[1] == mark:
+            elif known and known[0] == mark:
+                if known[1]:
+                    targets.append(Target("stone",(x,y)))
                 continue
             targets.append(Target("unread",(x,y)))
         return targets
@@ -1663,6 +1771,8 @@ class Reader:
                     bottom = max(left[1] + left[3], right[1] + right[3])
                     candidates.append((left[0], top, span_w, bottom - top, True))
         seen_devices = []
+        ellipses = None
+        blue_mask = None
         for l, t, w, h, split_pair in candidates:
             patch = gray[t-3:t+h+4,l-4:l+w+4]
             if (patch < 60).mean() < .54 or (patch > 120).sum() < 16:
@@ -1679,7 +1789,11 @@ class Reader:
                     continue
                 if all(abs(x - dx) > 24 or abs(y - dy) > 12 for dx, dy in seen_devices):
                     seen_devices.append((x, y))
-                    yield Target("device", (x, y))
+                    if ellipses is None:
+                        ellipses, blue_mask, _ = _portal_ellipses(frame)
+                    pt = _safe_device_point(x, y, ellipses, blue_mask)
+                    if pt is not None:
+                        yield Target("device", pt)
             elif not split_pair and w <= 26 and not any(bad in text for bad in ("길드", "기드", "골드", "유물")):
                 if not re.fullmatch(r"\W*보관함\W*", text):
                     rows = self.region(frame, (max(0, x - 32), y - 10, x + 32, y + 10), 2.)

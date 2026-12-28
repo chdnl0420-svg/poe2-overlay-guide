@@ -3652,3 +3652,166 @@ def test_overtime_map_isolates_early_exit_poison_and_converges_to_return_while_p
     adj = run.interface.estimate("field", ("map_overtime",), ("button", "ring"), ((run._name(c), c.duration) for c in ring_opts))
     assert adj and adj[0][ring_idx] > adj[0][move_idx]
     run.close()
+
+
+def test_overtime_penalizes_redundant_button_and_empty_whiff_while_rewarding_ring_approach_and_return(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "overtime-fixes")
+    run.book.private_hub = "HideoutShrine:1"
+    run.book.cleared.update(("MapPrev:1", "MapPrev:2"))
+    run.book.seen.update(("MapPrev:1", "MapPrev:2", "MapOver:2"))
+    run.book.play_seconds.update({"MapPrev:1": 100., "MapPrev:2": 100., "MapOver:2": 130.})
+    run.book.zone = run.book.unfinished = "MapOver:2"
+    run.book.kind = "combat"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    controls = {
+        "move_up": "w", "move_down": "s", "move_left": "a", "move_right": "d",
+        "dodge": "space", "flask": "1",
+        "skill_2": "Ice-Tipped_Arrows", "skill_5": "Barrage", "skill_8": "Escape_Shot",
+    }
+
+    over_ring_far = Scene("field", (Target("button", (642, 496)), Target("ring", (730, 80))), life=1.0, signals=("map_overtime",), inventory_closed=True)
+    opts = options(over_ring_far, controls)
+    btn_idx = next(i for i, o in enumerate(opts) if o.label == "button" and o.duration == .58)
+    ring_idx = next(i for i, o in enumerate(opts) if o.label == "ring" and o.duration == .58)
+    sk2_idx = next(i for i, o in enumerate(opts) if o.keys == ("skill_2",))
+    sk8_idx = next(i for i, o in enumerate(opts) if o.keys == ("skill_8",))
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=btn_idx: idx)
+    btn_offer = run.offer(frame, scene=over_ring_far, captured=10., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(btn_offer, True, 10.03)
+    run.offer(frame, scene=over_ring_far, captured=11., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("portal_waste", 0.) <= -0.25
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=sk2_idx: idx)
+    sk2_offer = run.offer(frame, scene=over_ring_far, captured=12., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(sk2_offer, True, 12.03)
+    run.offer(frame, scene=over_ring_far, captured=13., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("whiff", 0.) <= -0.15
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=sk8_idx: idx)
+    sk8_offer = run.offer(frame, scene=over_ring_far, captured=14., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(sk8_offer, True, 14.03)
+    run.offer(frame, scene=over_ring_far, captured=15., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("whiff", 0.) <= -0.15
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=ring_idx: idx)
+    ring_offer = run.offer(frame, scene=over_ring_far, captured=16., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(ring_offer, True, 16.03)
+    over_ring_near = Scene("field", (Target("button", (642, 496)), Target("ring", (560, 190))), life=1.0, signals=("map_overtime",), inventory_closed=True)
+    run.offer(frame, scene=over_ring_near, captured=17., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    assert "stall" not in run.last_rewards and "delay" not in run.last_rewards
+
+    empty_over = Scene("field", (), life=1.0, signals=("map_overtime",))
+    empty_opts = options(empty_over, controls)
+    empty_flask_idx = next(i for i, o in enumerate(empty_opts) if o.keys == ("flask",))
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=empty_flask_idx: idx)
+    f_offer = run.offer(frame, scene=empty_over, captured=18., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(f_offer, True, 18.03)
+    run.offer(frame, scene=empty_over, captured=19., zone="MapOver:2", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("flask_waste", 0.) <= -0.35
+    adj_empty = run.interface.estimate("field", ("map_overtime",), (), ((run._name(c), c.duration) for c in empty_opts), life=1.0)
+    assert adj_empty and adj_empty[0][empty_flask_idx] < 0.
+    run.close()
+
+
+def test_overtime_multi_ring_no_free_approach_on_stationary_or_away_move(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "overtime-multi-ring")
+    run.book.private_hub = "HideoutShrine:1"
+    run.book.cleared.update(("MapPrev:1", "MapPrev:2"))
+    run.book.seen.update(("MapPrev:1", "MapPrev:2", "MapOver:3"))
+    run.book.play_seconds.update({"MapPrev:1": 100., "MapPrev:2": 100., "MapOver:3": 130.})
+    run.book.zone = run.book.unfinished = "MapOver:3"
+    run.book.kind = "combat"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    controls = {"move_up": "w", "move_down": "s", "move_left": "a", "move_right": "d"}
+
+    multi_ring = Scene(
+        "field",
+        (Target("button", (642, 496)), Target("ring", (520, 280)), Target("ring", (780, 90)), Target("ring", (820, 120))),
+        life=1.0,
+        signals=("map_overtime",),
+        inventory_closed=True,
+    )
+    opts = options(multi_ring, controls)
+    far_ring_idx = next(i for i, o in enumerate(opts) if o.label == "ring" and o.point == (780, 90) and o.duration == .58)
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=far_ring_idx: idx)
+    monkeypatch.setattr(run.exploration, "observe", lambda *a, **kw: (setattr(run.exploration, "shift", 12 + 0j) or 0.0))
+    off1 = run.offer(frame, scene=multi_ring, captured=10., zone="MapOver:3", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(off1, True, 10.03)
+    run.offer(frame, scene=multi_ring, captured=11., zone="MapOver:3", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("approach", 0.) == 0.
+
+    multi_away = Scene(
+        "field",
+        (Target("button", (642, 496)), Target("ring", (560, 240)), Target("ring", (800, 80))),
+        life=1.0,
+        signals=("map_overtime",),
+        inventory_closed=True,
+    )
+    off2 = run.offer(frame, scene=multi_ring, captured=12., zone="MapOver:3", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(off2, True, 12.03)
+    run.offer(frame, scene=multi_away, captured=13., zone="MapOver:3", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("approach", 0.) == 0.
+
+    multi_closer = Scene(
+        "field",
+        (Target("button", (642, 496)), Target("ring", (500, 282)), Target("ring", (760, 100))),
+        life=1.0,
+        signals=("map_overtime",),
+        inventory_closed=True,
+    )
+    off3 = run.offer(frame, scene=multi_ring, captured=14., zone="MapOver:3", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(off3, True, 14.03)
+    run.offer(frame, scene=multi_closer, captured=15., zone="MapOver:3", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    run.close()
+
+
+def test_overtime_portal_two_step_shuttle_cannot_farm_approach(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "overtime-shuttle")
+    run.book.private_hub = "HideoutShrine:1"
+    run.book.cleared.update(("MapPrev:1", "MapPrev:2"))
+    run.book.seen.update(("MapPrev:1", "MapPrev:2", "MapOver:4"))
+    run.book.play_seconds.update({"MapPrev:1": 100., "MapPrev:2": 100., "MapOver:4": 130.})
+    run.book.zone = run.book.unfinished = "MapOver:4"
+    run.book.kind = "combat"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    controls = {"move_up": "w", "move_down": "s", "move_left": "a", "move_right": "d"}
+
+    far_scene = Scene("field", (Target("button", (642, 496)), Target("ring", (740, 120))), life=1.0, signals=("map_overtime",), inventory_closed=True)
+    near_scene = Scene("field", (Target("button", (642, 496)), Target("ring", (540, 220))), life=1.0, signals=("map_overtime",), inventory_closed=True)
+    opts_far = options(far_scene, controls)
+    opts_near = options(near_scene, controls)
+    far_ring_idx = next(i for i, o in enumerate(opts_far) if o.label == "ring" and o.duration == .58)
+    retreat_idx = next(i for i, o in enumerate(opts_near) if o.keys == ("move_left",) and o.duration == .58)
+
+    t = 10.0
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=far_ring_idx: idx)
+    off0 = run.offer(frame, scene=far_scene, captured=t, zone="MapOver:4", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(off0, True, t + 0.03)
+    t += 1.0
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=retreat_idx: idx)
+    off_first = run.offer(frame, scene=near_scene, captured=t, zone="MapOver:4", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    run.ack(off_first, True, t + 0.03)
+
+    for _ in range(4):
+        t += 1.0
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=far_ring_idx: idx)
+        off_ret = run.offer(frame, scene=far_scene, captured=t, zone="MapOver:4", kind="combat", atlas=True, deaths=0, bound=controls)
+        assert run.last_rewards.get("approach", 0.) == 0.
+        run.ack(off_ret, True, t + 0.03)
+        t += 1.0
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=retreat_idx: idx)
+        off_back = run.offer(frame, scene=near_scene, captured=t, zone="MapOver:4", kind="combat", atlas=True, deaths=0, bound=controls)
+        assert run.last_rewards.get("approach", 0.) == 0.
+        run.ack(off_back, True, t + 0.03)
+    run.close()

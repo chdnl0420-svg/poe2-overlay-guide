@@ -48,7 +48,9 @@ class InterfaceValue:
 
     def observe(self,row):
         field=row.get("screen")=="field"
-        if field and (not row.get("labels") or row.get("bars") or "boss_visible" in row.get("signals",())):
+        signals = row.get("signals", ())
+        if field and ((not row.get("labels") and not ({"map_cleared", "map_overtime"} & set(signals)))
+                      or row.get("bars") or "boss_visible" in signals):
             return
         if ((not field and row.get("screen") not in self.screens) or row.get("source")!="score_policy"
                 or row.get("ack") is not True):

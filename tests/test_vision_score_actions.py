@@ -991,3 +991,157 @@ def test_atlas_narrow_dialog_over_live_ring_blocks_and_live_bg_korean_tooltips_p
         tip = np.array(pil_tip)
         assert not demo._pause_menu(tip)
         assert vision_session._score_frame_safety(tip) == ""
+
+
+def test_device_target_avoids_overlapping_portal_ring_ellipse(monkeypatch):
+    import cv2
+    from play_runtime import vision_score_scene
+    from play_runtime.vision_score_scene import Reader, _portal_ellipses
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[181:195, 344:376] = 15
+    frame[184:192, 348:372] = 220
+    cv2.ellipse(frame, (360, 192), (32, 46), 0, 0, 360, (255, 165, 25), 9)
+
+    ellipses, _, _ = _portal_ellipses(frame)
+    assert len(ellipses) == 1
+
+    reader = Reader()
+    def fake_region(_frame, box, _scale):
+        bx0, by0, bx1, by1 = box
+        if bx0 <= 360 <= bx1 and by0 <= 188 <= by1:
+            return [{"text": "지도 장치"}]
+        return []
+    monkeypatch.setattr(reader, "region", fake_region)
+    targets = [t for t in reader._landmark_targets(frame) if t.name == "device"]
+    assert len(targets) == 1
+    dx, dy = targets[0].point
+    assert 65 <= dx < 895 and 60 <= dy < 435
+    rx, ry, rw, rh, _ = ellipses[0]
+    assert ((dx - rx) / (rw * 0.5 + 14.0)) ** 2 + ((dy - ry) / (rh * 0.5 + 14.0)) ** 2 > 1.0
+
+
+def test_bag_tiers_retains_verified_stone_and_skips_beyond_six_seconds(monkeypatch):
+    import time
+    from play_runtime.vision_score_scene import Reader, Target
+
+    reader = Reader()
+    reader.desired_tier = 1
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[342:361, 693:711] = (40, 80, 140)
+    frame[342:361, 723:741] = (70, 50, 40)
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(reader, "item_tier", lambda _f, pt: 1 if abs(pt[0] - 700) < 8 else 0)
+    monkeypatch.setattr(reader, "_has_non_waystone_tooltip", lambda _f, pt: abs(pt[0] - 730) < 8)
+
+    points = ((700, 350), (730, 350))
+    res1 = reader._bag_candidates(frame, points, (700, 350), points)
+    assert res1 == [Target("stone", (700, 350)), Target("unread", (730, 350))]
+
+    res2 = reader._bag_candidates(frame, points, (730, 350), points)
+    assert res2 == [Target("stone", (700, 350))]
+
+    now[0] = 132.0
+    res3 = reader._bag_candidates(frame, points, (200, 200), points)
+    assert res3 == [Target("stone", (700, 350))]
+
+    frame_changed = frame.copy()
+    frame_changed[342:361, 693:711] = (15, 25, 35)
+    res4 = reader._bag_candidates(frame_changed, points, (200, 200), points)
+    assert res4 == [Target("unread", (700, 350))]
+
+
+def test_field_read_tracks_inventory_closed_and_exposes_upper_right_portal_ring(monkeypatch):
+    from play_runtime import vision_atlas_mapping, vision_score_scene
+    from play_runtime.vision_score_scene import Reader, Scene, Target, options
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    reader = Reader()
+    monkeypatch.setattr(reader, "field", lambda *a: Scene("field", (Target("ring", (730, 80)),)))
+    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda *a: ())
+    monkeypatch.setattr(vision_score_scene, "frontier_offsets", lambda *a: ())
+    monkeypatch.setattr(vision_score_scene.vision_io_core, "estimate_hp_mp_ratio_bgr", lambda *a: (1.0, 1.0))
+
+    monkeypatch.setattr(vision_atlas_mapping, "_detect_inventory_panel_header", lambda *a, **kw: False)
+    closed_scene = reader.read(frame, "combat", "", None, False, False)
+    assert closed_scene.inventory_closed is True
+    assert any(o.label == "ring" for o in options(closed_scene, ()))
+
+    monkeypatch.setattr(vision_atlas_mapping, "_detect_inventory_panel_header", lambda *a, **kw: True)
+    open_scene = reader.read(frame, "combat", "", None, False, False)
+    assert open_scene.inventory_closed is False
+    assert not any(o.label == "ring" for o in options(open_scene, ()))
+
+
+def test_field_tooltip_over_inventory_header_stays_closed_false_and_danger_zone_blocks_loot(monkeypatch):
+    from play_runtime import vision_atlas_mapping, vision_score_scene
+    from play_runtime.vision_score_scene import Reader, Scene, Target, _safe_device_point, options
+
+    inv_frame = np.zeros((576, 960, 3), np.uint8)
+    inv_frame[315:465, 650:952] = 16
+    for row_y in range(332, 460, 26):
+        inv_frame[row_y, 655:945] = 95
+    for col_x in range(660, 945, 25):
+        inv_frame[320:460, col_x] = 90
+
+    dark_stairs = np.zeros((576, 960, 3), np.uint8)
+    dark_stairs[315:465, 650:952] = 16
+    for row_y in range(332, 460, 26):
+        dark_stairs[row_y, 655:945] = 95
+
+    reader = Reader()
+    monkeypatch.setattr(vision_atlas_mapping, "_detect_inventory_panel_header", lambda *a, **kw: False)
+    monkeypatch.setattr(reader, "field", lambda *a: Scene("field", (Target("ring", (750, 180)), Target("loot", (760, 220)))))
+    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda *a: ())
+    monkeypatch.setattr(vision_score_scene, "frontier_offsets", lambda *a: ())
+    monkeypatch.setattr(vision_score_scene.vision_io_core, "estimate_hp_mp_ratio_bgr", lambda *a: (1.0, 1.0))
+
+    occluded_open = reader.read(inv_frame, "combat", "", None, False, False)
+    assert occluded_open.inventory_closed is False
+    occluded_opts = options(occluded_open, ())
+    assert not any(o.label in ("ring", "loot") for o in occluded_opts)
+
+    stairs_closed = reader.read(dark_stairs, "combat", "", None, False, False)
+    assert stairs_closed.inventory_closed is True
+
+    closed_field = Scene("field", (Target("ring", (750, 180)), Target("loot", (760, 220))), inventory_closed=True)
+    closed_opts = options(closed_field, ())
+    assert any(o.label == "ring" and o.point == (750, 180) for o in closed_opts)
+    assert not any(o.label == "loot" for o in closed_opts)
+
+    split_ellipses = ((360, 190, 64.0, 92.0, 0.0), (760, 220, 64.0, 92.0, 0.0))
+    blue = np.zeros((576, 960), bool)
+    safe_pt = _safe_device_point(360, 188, split_ellipses, blue)
+    assert safe_pt is not None and np.hypot(safe_pt[0] - 360, safe_pt[1] - 188) <= 90.0
+
+
+def test_bag_tiers_layout_key_none_does_not_leak_cached_stone(monkeypatch):
+    from play_runtime.vision_score_scene import Reader, Target
+
+    reader = Reader()
+    reader.desired_tier = 1
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[342:361, 693:711] = (40, 80, 140)
+    monkeypatch.setattr(reader, "item_tier", lambda _f, _pt: 1)
+
+    points = ((700, 350),)
+    assert reader._bag_candidates(frame, points, (700, 350), points) == [Target("stone", (700, 350))]
+    assert reader._bag_candidates(frame, points, (200, 200), None) == [Target("unread", (700, 350))]
+
+
+def test_safe_device_point_returns_none_when_all_candidates_inside_portals(monkeypatch):
+    from play_runtime import vision_score_scene
+    from play_runtime.vision_score_scene import Reader, _safe_device_point
+
+    full_cover = ((360, 220, 220.0, 220.0, 0.0),)
+    blue = np.zeros((576, 960), bool)
+    assert _safe_device_point(360, 188, full_cover, blue) is None
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[181:195, 344:376] = 15
+    frame[184:192, 348:372] = 220
+    reader = Reader()
+    monkeypatch.setattr(vision_score_scene, "_portal_ellipses", lambda _f: (full_cover, blue, blue.astype(np.uint8)))
+    monkeypatch.setattr(reader, "region", lambda _f, box, _s: [{"text": "지도 장치"}] if box[0] <= 360 <= box[2] else [])
+    assert [t for t in reader._landmark_targets(frame) if t.name == "device"] == []

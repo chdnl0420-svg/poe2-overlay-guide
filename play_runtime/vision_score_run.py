@@ -177,6 +177,7 @@ class ScoreRun:
         self._pending_hit_source = None
         self._shot_bar = None
         self._matched_hit = False
+        self._prev_ring_min_d = self._proposal_ring_min_d = self._best_ring_min_d = None
 
     def supply_device_confirmed(self):
         return (not self.book.supplied and self.book.slot_tier is None
@@ -1155,6 +1156,7 @@ class ScoreRun:
             self.portal_attempts=0
             self.ranger = RangerCombat()
             self._hub_target_best.clear()
+            self._prev_ring_min_d = self._proposal_ring_min_d = self._best_ring_min_d = None
         if zone!=self.zone and self.zone:
             self.atlas_progress = AtlasProgress()
             self.supply.observe("",zone,captured)
@@ -1582,17 +1584,37 @@ class ScoreRun:
         embedding = self.encoder.encode(frame) if encoded is None else encoded
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         for offer,event,amount in recovered:
-            terminal = bool(deaths or scene.screen == "death" or offer.zone != zone)
+            bootstrap = not deaths and scene.screen != "death" and event in ("overtime_return", "return")
+            terminal = bool(deaths or scene.screen == "death" or (offer.zone != zone and not bootstrap))
             self.policy.update(offer.state,offer.vector,amount,
                                None if terminal else state,None if terminal else vectors)
             self.totals[event] += amount
-            self._log(offer,"delayed_result",True,{event:amount},terminal=terminal)
+            self._log(offer,"delayed_result",True,{event:amount},terminal=bool(terminal or offer.zone != zone))
         if holding:
             return None
         self.cut_short = False
+        cur_rings = [t.point for t in scene.targets if t.name == "ring"]
+        cur_ring_min_d = (
+            min(float(np.hypot(px - 480., py - 288.)) for px, py in cur_rings)
+            if (scene.screen == "field" and cur_rings) else None
+        )
         self._score_route(previous if atlas and not deaths else None,scene,zone,captured)
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
+            overtime_or_cleared = ("map_overtime" in previous.signals or "map_cleared" in previous.signals
+                                   or "map_overtime" in scene.signals or "map_cleared" in scene.signals)
+            if "portal_visible" in self.rewards:
+                self._best_ring_min_d = None
+            best_ref = (min(self._best_ring_min_d, self._prev_ring_min_d)
+                        if (self._best_ring_min_d is not None and self._prev_ring_min_d is not None)
+                        else self._best_ring_min_d if self._best_ring_min_d is not None else self._prev_ring_min_d)
+            if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and overtime_or_cleared and previous.action.kind == "click" and previous.action.label == "ring"
+                    and best_ref is not None and cur_ring_min_d is not None):
+                progress = best_ref - cur_ring_min_d
+                if progress >= 4.:
+                    self.rewards["approach"] = min(.35, .003 * progress)
+                    self.rewards.pop("stall", None)
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and captured - self.last_danger >= 2. and not self.rewards.keys()-{"map_overtime"}
                     and previous.offered > 1 and not self.moved and abs(scene.shift) < 2.):
@@ -1600,11 +1622,13 @@ class ScoreRun:
                 used = previous.mana - scene.mana
                 if .04 <= used <= .5:
                     self.rewards["mana"] = -.24 * used
-            first_prep = ((previous.skill_name == "Ice-Tipped_Arrows" and "ice_primed" not in previous.signals)
-                          or (previous.skill_name == "Barrage" and "barrage_primed" not in previous.signals))
-            escape_progress = (previous.skill_name == "Escape_Shot"
-                               and any(self.rewards.get(k, 0.) > 0. for k in
-                                       ("explore", "approach", "route_recovered", "regained", "recovered_distance")))
+            first_prep = not overtime_or_cleared and (
+                (previous.skill_name == "Ice-Tipped_Arrows" and "ice_primed" not in previous.signals)
+                or (previous.skill_name == "Barrage" and "barrage_primed" not in previous.signals))
+            escape_progress = not overtime_or_cleared and (
+                previous.skill_name == "Escape_Shot"
+                and any(self.rewards.get(k, 0.) > 0. for k in
+                        ("explore", "approach", "route_recovered", "regained", "recovered_distance")))
             if (not terminal and scene.screen == previous.screen == "field" and atlas and previous.offered > 1
                     and not previous.bars and not scene.bars and self.enemy == 0
                     and captured - self.last_danger >= 2.
@@ -1613,15 +1637,15 @@ class ScoreRun:
                     and not self.observed_hit and not self.killed
                     and not first_prep and not escape_progress
                     and any(k in ("mouse_left", "mouse_right") or k.startswith("skill_") for k in previous.action.keys)):
-                self.rewards["whiff"] = -.15
+                self.rewards["whiff"] = -.55
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and previous.action.kind == "click" and previous.action.label == "button"
                     and zone not in self.book.cleared
                     and "complete" not in previous.signals and "map_cleared" not in previous.signals
                     and "portal_visible" not in self.rewards):
                 mean = self.book.mean_duration()
-                if mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
-                    self.rewards["portal_waste"] = -.25
+                if "ring" in previous.targets or mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
+                    self.rewards["portal_waste"] = -.75
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and zone in self.book.cleared and "map_cleared" in previous.signals
                     and not previous.bars and not scene.bars and self.enemy == 0
@@ -1632,7 +1656,7 @@ class ScoreRun:
                 self.rewards["clear_linger"] = -.08
             if (not terminal and scene.screen == previous.screen == "field"
                     and "flask" in previous.action.keys and previous.life >= .95):
-                self.rewards["flask_waste"] = -.35
+                self.rewards["flask_waste"] = -.95
             if (not terminal and self._ready_since is not None and previous.action.kind=="click" and previous.offered>1
                     and not self.rewards and previous.zone==self.book.private_hub and self.book.supplied
                     and self.book.stages.isdisjoint(("inserted","activated")) and not self._device_receipt
@@ -1683,7 +1707,7 @@ class ScoreRun:
                           prior_steps=self.policy.learn_terminal() if deaths else 0,
                           decision_interval_ms=round((captured-previous.captured)*1000),
                           reassessed=bool(changed and captured-self.ack_time<previous.action.duration))
-                if self.policy.updates % 96 == 0 or terminal:
+                if self.policy.updates % 96 == 0 or terminal or recovered:
                     self.policy.save()
                     if self.book.play_seconds:
                         self.book.save()
@@ -1698,7 +1722,7 @@ class ScoreRun:
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
         elif (scene.screen in self.interface.screens and (scene.screen != "hideout" or "stale_portal" in scene.signals or "workbench_modal" in scene.signals)) or (
                 scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
-                and not scene.bars and "boss_visible" not in scene.signals and scene.targets):
+                and not scene.bars and "boss_visible" not in scene.signals):
             ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
             adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
         profile = scene.screen=="field" and isinstance(controls,dict)
@@ -1721,6 +1745,7 @@ class ScoreRun:
             signals+=("aimed_header",)
         if scene.focus and not aim_relation(action,(scene.focus,)):
             signals = tuple(s for s in signals if s not in ("frozen_focus","rare_focus"))
+        self._proposal_ring_min_d = cur_ring_min_d
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               self.policy.chosen_probability, len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(signals),
@@ -1733,6 +1758,8 @@ class ScoreRun:
         if proposal is not self.proposal or proposal is None:
             return
         self.proposal = None
+        ring_min_d = self._proposal_ring_min_d
+        self._proposal_ring_min_d = None
         age = at - proposal.captured
         timings = stages_ms or {}
         dispatch = timings.get("input", -1)
@@ -1746,6 +1773,9 @@ class ScoreRun:
         if not approved:
             self.rejected += 1
             return
+        self._prev_ring_min_d = ring_min_d
+        if ring_min_d is not None:
+            self._best_ring_min_d = ring_min_d if self._best_ring_min_d is None else min(self._best_ring_min_d, ring_min_d)
         self.approved += 1
         self.resolved = None
         self.ack_time = at
