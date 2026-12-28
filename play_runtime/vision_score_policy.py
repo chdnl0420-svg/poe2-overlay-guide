@@ -14,6 +14,14 @@ def _matrix(value, width):
     return x
 
 
+_HIDEOUT_INTERFACE_SIGNALS = frozenset((
+    "stale_portal", "atlas_checked", "bag_unmarked", "supplied",
+    "supply_check_device", "supply_seek_vendor", "supply_empty_tier",
+    "supply_empty_t1", "workbench_modal",
+))
+_STALE_HIDEOUT_SIGNALS = _HIDEOUT_INTERFACE_SIGNALS - {"bag_unmarked"}
+
+
 class InterfaceValue:
     screens = ("stash","atlas","waypoint","vendor","vendor_dialog","hideout","atlas_tree","town")
 
@@ -42,8 +50,9 @@ class InterfaceValue:
                 return screen, frozenset(("map_cleared",)), frozenset(labels)
             if "map_overtime" in signals:
                 return screen, frozenset(("map_overtime",)), frozenset(labels)
-        if screen == "hideout" and "stale_portal" in signals:
-            return screen, frozenset(("stale_portal",)), frozenset(labels)
+        if screen == "hideout":
+            allowed = _STALE_HIDEOUT_SIGNALS if "stale_portal" in signals else _HIDEOUT_INTERFACE_SIGNALS
+            return screen, frozenset(signals) & allowed, frozenset(labels)
         return screen, frozenset(signals), frozenset(labels)
 
     def observe(self,row):
@@ -331,7 +340,12 @@ class ScorePolicy:
             if not len(options):
                 break
             if state is x and action is a:
-                row = x, a, min(5., reward + amount), nx, options
+                if amount < 0:
+                    q_cur = float(self.values(x, [a])[0])
+                    total = max(-16., min(reward + amount, q_cur + amount))
+                    row = x, a, total, np.zeros_like(nx), options[:0]
+                else:
+                    row = x, a, min(5., reward + amount), nx, options
                 self.replay[-offset] = row
                 self._train([row])
                 return True

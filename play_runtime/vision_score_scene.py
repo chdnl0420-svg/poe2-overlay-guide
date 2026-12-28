@@ -410,7 +410,7 @@ def options(scene, bound):
         vendor_plate = (scene.inventory_closed and scene.screen == "hideout"
                         and t.name == "supply_vendor" and 65 <= x <= 890 and 45 <= y <= 435)
         inventory_close = scene.screen == "stash" and t.name == "close" and 929 <= x < 953 and 23 <= y < 54
-        field_ring = scene.screen == "field" and scene.inventory_closed and t.name == "ring"
+        field_ring = scene.screen == "field" and scene.inventory_closed and t.name in ("ring", "ladder")
         if not (field_ring or sidebar or landmark or vendor_plate or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "buy_t1": "transfer", "unread": "hover"}.get(t.name, "click")
@@ -433,6 +433,11 @@ def options(scene, bound):
                     choices.append(Option("play",("mouse_left",),(x,y)))
         projected = dict.fromkeys(aim_point(x,y) for x,y in targets)
         visible = tuple((x,y) for x,y in projected if 12 <= x <= 947 and 12 <= y <= 563)
+        if not visible and "boss_visible" in scene.signals:
+            visible = ((480,151),(550,175),(580,244),(550,315),
+                       (480,339),(440,285),(380,244),(410,175))
+            if isinstance(bound,dict) and bound.get("mouse_left")=="Freezing_Mark":
+                choices.extend(Option("play",("mouse_left",),p) for p in visible)
         skill_points = visible
         for key in _KEYS[4:]:
             if key not in bound:
@@ -934,6 +939,35 @@ def _clipped_portal_ellipses(frame, ellipses, blue, mask):
             rw, rh = max(float(bw) * 1.25, 56.), max(float(bh), 64.)
         clipped.append((int(rx), int(ry), float(rw), float(rh), 0.0))
     return tuple(clipped)
+
+
+def _portal_avoid_ellipses(frame, ellipses, blue, mask):
+    extra = list(_clipped_portal_ellipses(frame, ellipses, blue, mask))
+    if frame is None or mask is None or blue is None:
+        return tuple(extra)
+    known = ellipses + tuple(extra)
+    for bx, by, bw, bh, area in cv2.connectedComponentsWithStats(mask)[2][1:]:
+        bx, by, bw, bh, area = int(bx), int(by), int(bw), int(bh), int(area)
+        if not (8 <= bw <= 130 and 44 <= bh <= 175 and 350 <= area <= 16000):
+            continue
+        cx, cy = bx + bw // 2, by + bh // 2
+        if not (35 <= cx <= 925 and 25 <= cy <= 455 and bx + bw < 918):
+            continue
+        if _inside_portal_ellipse(cx, cy, known, pad=8.):
+            continue
+        blue_px = int(np.count_nonzero(blue[by:by + bh, bx:bx + bw]))
+        if blue_px < max(160, int(.25 * area)):
+            continue
+        fill = area / float(bw * bh)
+        if bw < 36 and bh >= 1.8 * bw:
+            cand = (cx, cy, max(float(bw), 24.), float(bh), 0.0)
+        elif bw >= 30 and area >= 650 and .12 <= fill <= .78:
+            cand = (cx, cy, float(bw), float(bh), 0.0)
+        else:
+            continue
+        extra.append(cand)
+        known = known + (cand,)
+    return tuple(extra)
 
 
 def _dark_portal_void(px, py, blue, frame):
@@ -1849,7 +1883,7 @@ class Reader:
                     seen_devices.append((x, y))
                     if ellipses is None:
                         ellipses, blue_mask, portal_mask = _portal_ellipses(frame)
-                        ellipses = ellipses + _clipped_portal_ellipses(frame, ellipses, blue_mask, portal_mask)
+                        ellipses = ellipses + _portal_avoid_ellipses(frame, ellipses, blue_mask, portal_mask)
                     pt = _safe_device_point(x, y, ellipses, blue_mask, frame=frame)
                     if pt is not None:
                         yield Target("device", pt)
@@ -1936,6 +1970,43 @@ class Reader:
             title=re.sub(r"^(상위|완벽한)\s+","",rows[0]["text"].strip())
             if classify_currency_name(title) not in (None,"scroll"):
                 targets.append(Target("loot",(x,y)))
+        area = frame[45:433, 65:880]
+        gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
+        ink = cv2.inRange(cv2.cvtColor(area, cv2.COLOR_BGR2HSV), (0, 0, 104), (180, 98, 255))
+        blobs = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 5), np.uint8))
+        stats = cv2.connectedComponentsWithStats(blobs)[2][1:]
+        small = [(int(l), int(t), int(w), int(h)) for l, t, w, h, n in stats
+                 if 4 <= l and l + w + 4 < area.shape[1] and 4 <= t and t + h + 4 < area.shape[0]
+                 and 6 <= w <= 19 and 7 <= h <= 13 and n > .45 * w * h]
+        boxes = [(int(l), int(t), int(w), int(h)) for l, t, w, h, n in stats
+                 if 4 <= l and l + w + 4 < area.shape[1] and 4 <= t and t + h + 4 < area.shape[0]
+                 and 16 <= w <= 40 and 7 <= h <= 13 and n > .45 * w * h]
+        for i, (l1, t1, w1, h1) in enumerate(small):
+            for l2, t2, w2, h2 in small[i + 1:]:
+                left, right = ((l1, t1, w1, h1), (l2, t2, w2, h2)) if l1 <= l2 else ((l2, t2, w2, h2), (l1, t1, w1, h1))
+                gap = right[0] - (left[0] + left[2])
+                span_w = right[0] + right[2] - left[0]
+                if 1 <= gap <= 8 and 16 <= span_w <= 42 and abs((left[1] + left[3] / 2.) - (right[1] + right[3] / 2.)) <= 3.:
+                    top = min(left[1], right[1])
+                    bottom = max(left[1] + left[3], right[1] + right[3])
+                    boxes.append((left[0], top, span_w, bottom - top))
+        cands = []
+        for l, t, w, h in boxes:
+            patch = gray[t - 3:t + h + 4, l - 4:l + w + 4]
+            if (patch < 60).mean() < .54 or (patch > 120).sum() < 16:
+                continue
+            x, y = l + w // 2 + 65, t + h // 2 + 45
+            if (x < 260 and y >= 330) or (x >= 725 and y < 290):
+                continue
+            if any(abs(x - lx) <= 24 and abs(y - ly) <= 12 for _, _, lx, ly in cands):
+                continue
+            cands.append(((x - 480) ** 2 + (y - 245) ** 2, -(w * h), x, y))
+        cands.sort()
+        for _, _, x, y in cands[:3]:
+            rows = self.region(frame, (x - 28, y - 10, x + 28, y + 10), 4.)
+            text = "".join("".join(r["text"].split()) for r in rows)
+            if re.fullmatch(r"\W*(?:투기장|아레나)\W*", text):
+                targets.append(Target("ladder", (x, y)))
         button = portal_button(frame)
         if button:
             targets.append(Target("button", button))

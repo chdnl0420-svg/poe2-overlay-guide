@@ -3980,3 +3980,243 @@ def test_l_bend_waypoint_switch_and_160_boundary_do_not_break_offset_cluster_or_
     wp_b = cost_b.waypoint((156, 0))
     assert np.hypot(wp_a[0] - wp_b[0], wp_a[1] - wp_b[1]) <= 8.0
     run.close()
+
+
+def test_unsupplied_repeat_device_and_atlas_checked_reopen_penalize_and_update_interface_value(tmp_path, monkeypatch):
+    from play_runtime.vision_score_policy import InterfaceValue
+    from play_runtime.vision_score_scene import features, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "unsupplied-device-and-tree")
+    hub = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.unfinished = run.book.overtime_return = "MapCaldera:1"
+    run.book.seen.add("MapCaldera:1")
+    run.book.play_seconds["MapCaldera:1"] = 120.
+    run.book.supplied = False
+    frame = np.zeros((576, 960, 3), np.uint8)
+
+    def choose_label(scene, label):
+        opts = options(scene, ())
+        idx = next(i for i, o in enumerate(opts) if o.label == label and o.duration == .58)
+        monkeypatch.setattr(run.policy, "choose", lambda *a, i=idx: i)
+
+    s_first_dev = Scene("hideout", (Target("device", (450, 220)),),
+                        signals=("bag_unmarked", "supply_check_device"), inventory_closed=True)
+    choose_label(s_first_dev, "device")
+    o1 = run.offer(frame, scene=s_first_dev, captured=1.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(o1, True, 1.03)
+    s_atlas_empty = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "bag_unmarked"))
+    choose_label(s_atlas_empty, "close")
+    o2 = run.offer(frame, scene=s_atlas_empty, captured=2.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("interface_waste", 0.) == 0.
+    run.ack(o2, True, 2.03)
+
+    s_vendor = Scene("hideout", (Target("device", (450, 220)), Target("supply_vendor", (500, 400))),
+                     signals=("bag_unmarked", "supply_seek_vendor", "stale_portal"), inventory_closed=True)
+    choose_label(s_vendor, "device")
+    o3 = run.offer(frame, scene=s_vendor, captured=3.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(o3, True, 3.03)
+    choose_label(s_vendor, "supply_vendor")
+    run.offer(frame, scene=s_vendor, captured=4.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("interface_waste", 0.) <= -0.25
+
+    run.book.supplied = True
+    s_sup = Scene("hideout", (Target("device", (450, 220)),), signals=("supplied",), inventory_closed=True)
+    choose_label(s_sup, "device")
+    o4 = run.offer(frame, scene=s_sup, captured=5.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(o4, True, 5.03)
+    run.offer(frame, scene=s_atlas_empty, captured=6.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("interface_waste", 0.) == 0.
+
+    k1 = InterfaceValue._state_key("hideout", ("stale_portal", "atlas_checked", "tab_map_closed"), ["device"])
+    k2 = InterfaceValue._state_key("hideout", ("stale_portal", "atlas_checked", "tab_map_visible"), ["device"])
+    k3 = InterfaceValue._state_key("hideout", ("stale_portal", "tab_map_visible"), ["device"])
+    assert k1 == k2 and k1 != k3
+
+    run.atlas_progress.checked = True
+    tree_plain = Scene("atlas_tree", (Target("close", (600, 16)),), signals=("atlas_close_ready",))
+    s_tree_open = Scene("hideout", (Target("device", (450, 220)),),
+                        signals=("atlas_check_available", "atlas_checked", "stale_portal"), inventory_closed=True)
+    def step_tree(t, sc, label):
+        opts = options(sc, ())
+        idx = next(i for i, o in enumerate(opts) if o.label == label)
+        monkeypatch.setattr(run.policy, "choose", lambda *a, i=idx: i)
+        off = run.offer(frame, scene=sc, captured=t, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        if off is not None:
+            run.ack(off, True, t + .03)
+    step_tree(10.0, s_tree_open, "open_atlas_tree")
+    step_tree(10.8, tree_plain, "close_atlas_tree")
+    step_tree(11.6, s_tree_open, "device")
+    step_tree(12.4, s_tree_open, "open_atlas_tree")
+    step_tree(13.2, tree_plain, "close_atlas_tree")
+    step_tree(14.0, s_tree_open, "device")
+    run.close()
+    rows = [json.loads(ln) for ln in run.log_path.read_bytes().splitlines()]
+    reopen_penalties = [
+        r for r in rows
+        if r.get("action") == "panel/open_atlas_tree" and r.get("scores", {}).get("repeat_view", 0.) <= -0.25
+    ]
+    assert reopen_penalties
+
+    non_stale_vendor = Scene(
+        "hideout",
+        (Target("device", (450, 220)), Target("supply_vendor", (500, 400))),
+        signals=("bag_unmarked", "supply_seek_vendor"),
+        inventory_closed=True,
+        offset=(0., 180.),
+    )
+    run2 = ScoreRun(tmp_path / "td_guard", FakeEncoder(), "td-guard")
+    hub2 = run2.book.zone = run2.book.private_hub = "HideoutShrine:1"
+    run2.book.kind = "hideout"
+    run2.book.supplied = False
+    opts_h = options(non_stale_vendor, ("move_up", "move_down", "move_left", "move_right"))
+    x_h, a_h = features(frame, non_stale_vendor, opts_h, [0.1] * 96, None)
+    dev_i = next(i for i, o in enumerate(opts_h) if o.label == "device" and o.duration == .58)
+    s_at = Scene("atlas", (Target("node", (420, 185)), Target("close", (600, 16))), signals=("atlas",))
+    opts_a = options(s_at, ())
+    x_a, a_a = features(frame, s_at, opts_a, [0.2] * 96, None)
+    for _ in range(40):
+        run2.policy.update(x_a, a_a[0], 3.5, None, None)
+    from play_runtime.vision_score_scene import PRE_BAR_ACTION_DIM
+    dur_col = PRE_BAR_ACTION_DIM - 4
+    run2.policy.weights[-1, dur_col] = 12.0
+    run2.policy.slow_weights[-1, dur_col] = 12.0
+    for _ in range(15):
+        run2.policy.update(x_h, a_h[dev_i], -6.5, None, None)
+    s_d_only = Scene("hideout", (Target("device", (450, 220)),),
+                     signals=("bag_unmarked", "supply_seek_vendor"), inventory_closed=True, offset=(0., 180.))
+    opts_d_only = options(s_d_only, ("move_up", "move_down", "move_left", "move_right"))
+    x_d_only, a_d_only = features(frame, s_d_only, opts_d_only, [0.1] * 96, None)
+    p_before = run2.policy.probabilities(x_d_only, a_d_only)
+    dev_p_before = sum(p_before[i] for i, o in enumerate(opts_d_only) if o.label == "device")
+    move_p_before = sum(p_before[i] for i, o in enumerate(opts_d_only) if o.kind == "play")
+    assert dev_p_before > .20
+    assert run2.policy.values(x_d_only, [a_d_only[next(i for i, o in enumerate(opts_d_only) if o.label == "device" and o.duration == .58)]])[0] < -1.0
+
+    run2.offer(frame, scene=Scene("atlas", (Target("close", (600, 16)),), signals=("atlas",)),
+               captured=1.0, zone=hub2, kind="hideout", atlas=False, deaths=0, bound=())
+    for step_t in (2.0, 4.0, 6.0):
+        monkeypatch.setattr(run2.policy, "choose", lambda *a, idx=dev_i: idx)
+        off_d = run2.offer(frame, scene=non_stale_vendor, captured=step_t, zone=hub2, kind="hideout",
+                           atlas=False, deaths=0, bound=("move_up", "move_down", "move_left", "move_right"))
+        run2.ack(off_d, True, step_t + .03)
+        monkeypatch.setattr(run2.policy, "choose", lambda *a: 0)
+        run2.offer(frame, scene=s_at, captured=step_t + 1.0, zone=hub2, kind="hideout",
+                   atlas=False, deaths=0, bound=())
+        assert run2.last_rewards.get("interface_waste", 0.) <= -0.25
+
+    p_after = run2.policy.probabilities(x_d_only, a_d_only)
+    dev_p_after = sum(p_after[i] for i, o in enumerate(opts_d_only) if o.label == "device")
+    move_p_after = sum(p_after[i] for i, o in enumerate(opts_d_only) if o.kind == "play")
+    assert dev_p_after < dev_p_before
+    assert move_p_after > move_p_before
+
+    monkeypatch.setattr(run2.policy, "choose", lambda *a: 0)
+    off_ctx = run2.offer(frame, scene=non_stale_vendor, captured=10.0, zone=hub2, kind="hideout",
+                         atlas=False, deaths=0, bound=("move_up", "move_down", "move_left", "move_right"))
+    assert off_ctx.context_weight > 0.
+    run2.close()
+
+
+def test_overtime_portal_cast_self_cancel_penalized_without_punishing_combat_dodge(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "portal-self-cancel")
+    zone = run.book.zone = run.book.unfinished = "MapOver:7"
+    run.book.kind = "combat"
+    run.book.seen.update(("MapPrev:1", zone))
+    run.book.cleared.add("MapPrev:1")
+    run.book.play_seconds.update({"MapPrev:1": 60., zone: 120.})
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("dodge", "move_up")
+
+    def step(t, sc, label_or_key):
+        opts = options(sc, bounds)
+        idx = next(i for i, o in enumerate(opts) if o.label == label_or_key or label_or_key in o.keys)
+        monkeypatch.setattr(run.policy, "choose", lambda *a, i=idx: i)
+        off = run.offer(frame, scene=sc, captured=t, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+        if off is not None:
+            run.ack(off, True, t + .03)
+        return off
+
+    safe_btn = Scene("field", (Target("button", (752, 523)),), life=1.0, signals=("map_overtime",), inventory_closed=True)
+    step(10.0, safe_btn, "button")
+    step(10.7, safe_btn, "dodge")
+    step(11.4, safe_btn, "move_up")
+    assert run.last_rewards.get("portal_waste", 0.) <= -0.25
+
+    ring_btn = Scene("field", (Target("button", (752, 523)), Target("ring", (500, 220))),
+                     life=1.0, signals=("map_overtime",), inventory_closed=True)
+    step(12.1, ring_btn, "move_up")
+    assert run.totals.get("portal_visible", 0.) > 0.
+    assert run.totals.get("portal_waste", 0.) + run.totals.get("portal_recovered", 0.) == pytest.approx(0.)
+
+    step(15.0, safe_btn, "button")
+    step(16.9, safe_btn, "move_up")
+    step(17.6, safe_btn, "move_up")
+    assert run.last_rewards.get("portal_waste", 0.) == 0.
+
+    danger_btn = Scene("field", (Target("button", (752, 523)),), life=1.0, bars=((460, 260, 50),),
+                       signals=("map_overtime",), inventory_closed=True)
+    step(20.0, safe_btn, "button")
+    step(21.0, danger_btn, "dodge")
+    step(22.0, danger_btn, "move_up")
+    assert run.last_rewards.get("portal_waste", 0.) == 0.
+    run.close()
+
+
+def test_boss_fallback_shots_skip_whiff_and_ladder_entry_rewards_boss_visible(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "boss-fallback-ladder")
+    zone = run.book.zone = run.book.unfinished = "MapCliffside:77"
+    run.book.kind = "combat"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    controls = {"move_up": "move_up", "mouse_right": "Ice_Shot", "skill_6": "Snipe"}
+
+    pre_arena = Scene("field", (Target("ladder", (420, 220)),), life=1.0, inventory_closed=True)
+    opts_pre = options(pre_arena, controls)
+    ladder_idx = next(i for i, o in enumerate(opts_pre) if o.label == "ladder" and o.duration == .58)
+    move_idx = next(i for i, o in enumerate(opts_pre) if o.keys == ("move_up",))
+    monkeypatch.setattr(run.policy, "choose", lambda *a: ladder_idx)
+    o_lad1 = run.offer(frame, scene=pre_arena, captured=1.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(o_lad1, True, 1.03)
+    o_lad2 = run.offer(frame, scene=pre_arena, captured=2.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("delay", 0.) < 0.
+    assert run.last_rewards.get("boss_entry", 0.) == 0.
+    run.ack(o_lad2, True, 2.03)
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a: move_idx)
+    o_walk = run.offer(frame, scene=pre_arena, captured=2.8, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(o_walk, True, 2.83)
+
+    boss_entered = Scene("field", (), life=1.0, signals=("boss_visible",), inventory_closed=True)
+    boss_opts = options(boss_entered, controls)
+    ice_idx = next(i for i, o in enumerate(boss_opts) if o.keys == ("mouse_right",))
+    monkeypatch.setattr(run.policy, "choose", lambda *a: ice_idx)
+    o_shot = run.offer(frame, scene=boss_entered, captured=3.5, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.totals.get("boss_entry", 0.) == pytest.approx(.8)
+    assert o_shot is not None and o_shot.action.keys == ("mouse_right",)
+    run.ack(o_shot, True, 3.53)
+
+    run.offer(frame, scene=boss_entered, captured=4.2, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.last_rewards.get("whiff", 0.) == 0.
+
+    o_lad_again = run.offer(frame, scene=pre_arena, captured=5.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    run.ack(o_lad_again, True, 5.03)
+    run.offer(frame, scene=boss_entered, captured=5.8, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.totals.get("boss_entry", 0.) == pytest.approx(.8)
+
+    from tests.test_v413_boss_bar_detection import _make_boss_bar_frame
+    boss_full = _make_boss_bar_frame(width=339, with_name=True)
+    boss_hurt = _make_boss_bar_frame(width=238, with_name=True)
+    run.focus = SimpleNamespace(boss_point=None, observe=lambda *a: (None, ("boss_visible",)))
+    o_dmg = run.offer(boss_full, scene=Scene("field", (), life=1.0, inventory_closed=True),
+                      captured=7.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    assert o_dmg is not None and o_dmg.action.keys == ("mouse_right",)
+    assert "confirmed_target" in o_dmg.signals
+    run.ack(o_dmg, True, 7.03)
+    run.attack_confirmed(7.03)
+    run._observe_enemy(boss_hurt, 7.4)
+    assert run.rewards.get("damage", 0.) > 0.
+    run.close()

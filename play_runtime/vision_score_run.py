@@ -138,6 +138,9 @@ class ScoreRun:
         self._last_opener=None
         self.activation = None
         self._activation_inserted = None
+        self._device_checked_unsupplied = None
+        self._portal_cancel_penalized = None
+        self._boss_entry_zones = set()
         self.destination = None
         self.insertion = None
         self.refill_seen = 0
@@ -462,12 +465,17 @@ class ScoreRun:
                 self.ui_actions.pop("portal_visible",None)
             else:
                 self.ui_actions["portal_visible"]=(offer,now,None)
+                self._portal_cancel_penalized = None
         if offer.screen=="vendor" and offer.action.kind=="transfer" and offer.action.label=="buy_t1":
             self.ui_actions["purchase"]=(offer,now,None)
         if offer.action.label == "ring" and offer.screen == "field":
             self.ui_actions["early_exit"] = (offer,now,None)
         if offer.action.label == "ring" and offer.screen == "hideout":
             self.ui_actions["entered"] = (offer,now,None)
+        if (offer.screen == "field" and offer.action.kind == "click" and offer.action.label == "ladder"
+                and offer.zone and offer.zone not in self._boss_entry_zones
+                and "boss_visible" not in getattr(offer, "signals", ())):
+            self.ui_actions["boss_entry"] = (offer, now, None)
         if offer.screen == "atlas" and offer.action.label in ("node","close","stone"):
             self.activation = None
             self._activation_inserted = None
@@ -654,9 +662,8 @@ class ScoreRun:
                     self._atlas_checked_view = self._view
                 if recheck or (previous and previous[0]==self._view and 0<now-previous[1]<=30.):
                     elapsed = max(0., now - stamp - self._visit_delay)
-                    if recheck and elapsed <= 0.:
-                        elapsed = min(3., max(0., now - stamp))
-                    scores["repeat_view"]=-.035*min(3., elapsed)
+                    penalty = -.035*min(3., elapsed)
+                    scores["repeat_view"] = min(-.35, penalty) if recheck else penalty
                     return
             self.ui_actions.pop("repeat_view",None)
 
@@ -1084,6 +1091,7 @@ class ScoreRun:
         self.ui_actions.pop("repeat_view",None)
         self._previous_ui = self._map_walls = self._timed_frame = None
         self.ui_actions.pop("portal_visible",None)
+        self._portal_cancel_penalized = None
         self.focus = EnemyFocus()
         self.ranger.observe_motion(None,self.last_frame)
         self.pending = self.proposal = None
@@ -1213,9 +1221,12 @@ class ScoreRun:
             self._survey_hold = None
             self._depleted_streak = 0
             self._activation_inserted = None
+            self._device_checked_unsupplied = None
+            self._portal_cancel_penalized = None
             self._route_balance = 0.
             self._route_zone = ""
             self._route_goal = None
+            self.ui_actions.pop("boss_entry", None)
         if (scene.screen == "atlas" and bool(zone) and zone == self.book.private_hub
                 and {"bag_unmarked","bag_tier_mismatch"}.intersection(scene.signals)
                 and not {"occupied", "bag_marked", "supplied"}.intersection(scene.signals)):
@@ -1454,6 +1465,7 @@ class ScoreRun:
         if deaths:
             self.ui_actions.pop("early_exit",None)
             self.ui_actions.pop("entered",None)
+            self.ui_actions.pop("boss_entry",None)
         opener=self.ui_actions.get("portal_visible")
         if opener:
             if (deaths or not zone or zone!=opener[0].zone or scene.screen!="field"
@@ -1491,6 +1503,8 @@ class ScoreRun:
                 link=self.ui_actions.get(stage)
                 if link and link[0].zone==zone and 0<captured-link[1]<=20. and link[1]<=self.selection[1]:
                     signals.add(stage+"_setup")
+        if self.book.supplied:
+            self._device_checked_unsupplied = None
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
         if self.book.supplied and self.book.stages.isdisjoint(("inserted", "activated")) and zone == self.book.private_hub and not deaths:
             self._uninserted_setup_bonus += sum(scores.get(k, 0.) for k in ("atlas", "selected"))
@@ -1508,6 +1522,17 @@ class ScoreRun:
                 scores.pop("supplied",None)
         if "new_portal" in signals and "portal_visible" not in scores:
             self.ui_actions.pop("portal_visible",None)
+        if "portal_visible" in scores and self._portal_cancel_penalized is not None:
+            scores["portal_recovered"] = .45
+            self._portal_cancel_penalized = None
+        entry_link = self.ui_actions.get("boss_entry")
+        if entry_link:
+            if (deaths or not zone or zone != entry_link[0].zone or zone in self._boss_entry_zones
+                    or scene.screen != "field" or scene.bars or captured - entry_link[1] > 3.5):
+                self.ui_actions.pop("boss_entry", None)
+            elif 0 < captured - entry_link[1] <= 3.5 and "boss_visible" in signals:
+                scores["boss_entry"] = .8
+                self._boss_entry_zones.add(zone)
         if "repeat_map" in scores and entry:
             self.ui_actions["repeat_map"]=self.ui_actions.pop("entered")
         if "overtime_return" in scores and transit:
@@ -1641,6 +1666,7 @@ class ScoreRun:
             self._route_balance = 0.
             self._route_zone = ""
             self._route_goal = None
+            self.ui_actions.pop("boss_entry", None)
         self._score_route(previous if atlas and not deaths else None,scene,zone,captured)
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
@@ -1689,6 +1715,22 @@ class ScoreRun:
                 mean = self.book.mean_duration()
                 if "ring" in previous.targets or mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
                     self.rewards["portal_waste"] = -.75
+            portal_opener = self.ui_actions.get("portal_visible")
+            if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and zone not in self.book.cleared and "map_cleared" not in previous.signals
+                    and "complete" not in previous.signals
+                    and portal_opener and portal_opener[0] is not previous
+                    and self._portal_cancel_penalized is not portal_opener[0]
+                    and portal_opener[0].zone == zone
+                    and 0 < captured - portal_opener[1] <= 1.7
+                    and not any(t.name == "ring" for t in scene.targets) and "portal_visible" not in self.rewards
+                    and previous.action.kind != "wait" and previous.action.label not in ("button", "ring")
+                    and not previous.bars and not scene.bars and self.enemy == 0
+                    and captured - self.last_danger >= 2.
+                    and "boss_visible" not in previous.signals and "boss_visible" not in scene.signals
+                    and not {"damage", "kill", "xp_progress", "life"}.intersection(self.rewards)):
+                self.rewards["portal_waste"] = -.45
+                self._portal_cancel_penalized = portal_opener[0]
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and zone in self.book.cleared and "map_cleared" in previous.signals
                     and not previous.bars and not scene.bars and self.enemy == 0
@@ -1707,6 +1749,16 @@ class ScoreRun:
                     and 0<captured-self.ack_time<=2.8 and self.ack_time>self._ready_since):
                 self.rewards["setup_lost"] = -(.35 + self._uninserted_setup_bonus)
                 self._uninserted_setup_bonus = 0.
+            if (not terminal and previous.zone == zone == self.book.private_hub and previous.screen == "hideout"
+                    and previous.action.kind == "click" and previous.action.label == "device" and previous.offered > 1
+                    and not self.book.supplied and "supply_check_device" not in previous.signals
+                    and ("bag_unmarked" in previous.signals or "supply_seek_vendor" in previous.signals)
+                    and self.book.stages.isdisjoint(("inserted", "activated"))
+                    and ("supply_seek_vendor" in previous.signals or self.supply_device_confirmed()
+                         or self.supply.device_at >= 0 or self._device_checked_unsupplied == zone)
+                    and scene.screen in ("hideout", "atlas") and not self.rewards
+                    and not any(k == "atlas" for _, k, _ in recovered)):
+                self.rewards["interface_waste"] = -.35
             if (not terminal and previous.screen in self.interface.screens and scene.screen in self.interface.screens
                     and not self.rewards and previous.offered > 1):
                 before = previous.screen, frozenset(previous.signals), sorted(previous.targets)
@@ -1732,9 +1784,14 @@ class ScoreRun:
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:
-                self.policy.update(previous.state, previous.vector, sum(self.rewards.values()),
-                                   None if terminal else state, None if terminal else vectors)
-                self.resolved = None if terminal else (previous, *self.policy.replay[-1][:2])
+                bootstrap_blocked = terminal or bool({"interface_waste", "repeat_view"}.intersection(self.rewards))
+                total_reward = sum(self.rewards.values())
+                if bootstrap_blocked and not terminal and total_reward < 0.:
+                    q_cur = float(self.policy.values(previous.state, [previous.vector])[0])
+                    total_reward = max(-16., min(total_reward, q_cur + total_reward))
+                self.policy.update(previous.state, previous.vector, total_reward,
+                                   None if bootstrap_blocked else state, None if bootstrap_blocked else vectors)
+                self.resolved = None if bootstrap_blocked else (previous, *self.policy.replay[-1][:2])
                 for stage,(offer,stamp,row) in self.ui_actions.items():
                     if offer is previous:
                         self.ui_actions[stage] = (offer,stamp,self.policy.replay[-1][:2])
@@ -1763,7 +1820,10 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
-        elif (scene.screen in self.interface.screens and (scene.screen != "hideout" or "stale_portal" in scene.signals or "workbench_modal" in scene.signals)) or (
+        elif (scene.screen in self.interface.screens and (
+                scene.screen != "hideout"
+                or not {"stale_portal", "workbench_modal", "bag_unmarked", "supply_seek_vendor",
+                        "supply_empty_tier", "supply_empty_t1", "atlas_checked"}.isdisjoint(scene.signals))) or (
                 scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
                 and not scene.bars and "boss_visible" not in scene.signals):
             ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
@@ -1780,6 +1840,9 @@ class ScoreRun:
             if aim_point(dx,dy)==action.point or aim_relation(action,((dx,dy-24,1),)):
                 boss_point = scene.boss_point
                 signals += ("confirmed_target",)
+        elif ("boss_visible" in signals and scene.boss_point is None and not scene.bars
+                and action.point and skill in ("weapon_q","Snipe","Ice_Shot","Freezing_Mark")):
+            signals += ("confirmed_target",)
         if scene.bars and action.point and scene.cursor and not scene.focus:
             near=[bar for bar in scene.bars if abs(scene.cursor[0]-bar[0])<14 and 8<=scene.cursor[1]-bar[1]<=42]
             if len(near)==1 and aim_relation(action,near):
@@ -1789,6 +1852,8 @@ class ScoreRun:
         if scene.focus and not aim_relation(action,(scene.focus,)):
             signals = tuple(s for s in signals if s not in ("frozen_focus","rare_focus"))
         self._proposal_ring_min_d = cur_ring_min_d
+        if not self.book.supplied and scene.screen == "atlas" and zone and zone == self.book.private_hub and not deaths:
+            self._device_checked_unsupplied = zone
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               self.policy.chosen_probability, len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(signals),

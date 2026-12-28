@@ -107,7 +107,9 @@ def test_mark_is_available_on_real_targets_and_never_aims_at_the_floor_or_ui():
         return [c for c in options(current,valid) if c.keys]
     bar=(520,180,60)
     assert any(c.keys==("mouse_left",) and c.point==(520,204) for c in available(Scene("field",bars=(bar,))))
-    assert not available(Scene("field",signals=("boss_visible",),motion=((550,150),),enemy=.7))
+    assert not available(Scene("field",motion=((550,150),),enemy=.7))
+    boss_opts = available(Scene("field",signals=("boss_visible",),motion=((550,150),),enemy=.7))
+    assert boss_opts and all(c.point != (550,150) for c in boss_opts)
     assert any(c.keys==("mouse_left",) and c.point==(760,84) for c in available(Scene("field",bars=((760,60,50),))))
     assert not any("mouse_right" in c.keys for c in options(Scene("field",motion=((550,150),)),("mouse_right",)))
 
@@ -188,7 +190,8 @@ def test_escape_shot_has_safe_evasion_choices_without_a_confirmed_enemy():
 def test_boss_header_alone_does_not_turn_old_cursor_into_a_target():
     s=Scene("field",life=1.,enemy=.85,signals=("boss_visible",),cursor=(555,198))
     keys={"mouse_right":"Ice_Shot","skill_6":"Snipe","skill_4":"weapon_q","move_up":""}
-    assert not any("mouse_right" in o.keys or "skill_6" in o.keys for o in options(s,keys))
+    boss_opts = [o for o in options(s,keys) if "mouse_right" in o.keys or "skill_6" in o.keys]
+    assert len({o.point for o in boss_opts}) == 8 and all(o.point != (555,198) for o in boss_opts)
     target=(565,180)
     seen=replace(s,boss_point=target)
     attack=next(o for o in options(seen,keys) if o.keys==("mouse_right",))

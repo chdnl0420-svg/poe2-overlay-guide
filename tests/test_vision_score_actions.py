@@ -1182,3 +1182,114 @@ def test_clipped_bottom_portal_avoids_dark_void_and_is_not_emitted_as_ring(monke
     noise_blue = np.zeros((576, 960), bool)
     noise_blue[405:408, 148:150] = True
     assert _dark_portal_void(162, 422, noise_blue, corner_noise_frame) is False
+
+
+def test_hideout_avoids_blade_and_broken_hole_portals_while_keeping_device_clickable(monkeypatch):
+    import cv2
+    from play_runtime.vision_score_scene import Reader, rings
+
+    frame = np.full((576, 960, 3), 55, np.uint8)
+    cv2.ellipse(frame, (247, 214), (24, 36), 0, 0, 360, (255, 220, 40), 7)
+    cv2.line(frame, (183, 120), (183, 212), (255, 220, 40), 14)
+    cv2.ellipse(frame, (345, 145), (30, 44), 0, 25, 320, (255, 220, 40), 9)
+    frame[138:152, 329:361] = 15
+    frame[141:149, 333:357] = 220
+    frame[178:192, 262:294] = 15
+    frame[181:189, 266:290] = 220
+
+    detected_rings = rings(frame)
+    assert len(detected_rings) == 1 and abs(detected_rings[0][0] - 247) <= 4
+
+    reader = Reader()
+    monkeypatch.setattr(reader, "region", lambda _f, box, _s: [{"text": "지도 장치"}]
+                        if (box[0] <= 345 <= box[2] and box[1] <= 145 <= box[3]) else [])
+    shifted = [t for t in reader._landmark_targets(frame) if t.name == "device"]
+    for t in shifted:
+        assert abs(t.point[0] - 345) >= 24 or abs(t.point[1] - 145) >= 36
+
+    monkeypatch.setattr(reader, "region", lambda _f, box, _s: [{"text": "지도 장치"}]
+                        if (box[0] <= 278 <= box[2] and box[1] <= 185 <= box[3]) else [])
+    center_devices = [t for t in reader._landmark_targets(frame) if t.name == "device"]
+    assert len(center_devices) == 1
+
+    from play_runtime.vision_score_scene import _portal_avoid_ellipses
+    decor_frame = np.full((576, 960, 3), 55, np.uint8)
+    cv2.rectangle(decor_frame, (360, 100), (550, 290), (255, 220, 40), 10)
+    b, _, r = cv2.split(decor_frame)
+    d_blue = (b.astype(np.int16) - r > 28) & (b > 183)
+    d_mask = d_blue.astype(np.uint8)
+    assert _portal_avoid_ellipses(decor_frame, (), d_blue, d_mask) == ()
+
+
+def test_boss_visible_unlocks_8way_attack_options_without_leaking_empty_field():
+    from play_runtime.vision_score_scene import options
+
+    controls = {
+        "move_up": "move_up",
+        "mouse_right": "Ice_Shot",
+        "skill_6": "Snipe",
+        "mouse_left": "Freezing_Mark",
+        "skill_7": "weapon_q",
+    }
+    empty_field = Scene("field", (), life=1.0)
+    empty_opts = options(empty_field, controls)
+    assert not any(
+        k in ("mouse_left", "mouse_right", "skill_6", "skill_7")
+        for o in empty_opts for k in o.keys
+    )
+
+    boss_field = Scene("field", (), life=1.0, signals=("boss_visible",))
+    boss_opts = options(boss_field, controls)
+    ice_pts = {o.point for o in boss_opts if "mouse_right" in o.keys}
+    snipe_pts = {o.point for o in boss_opts if "skill_6" in o.keys}
+    mark_pts = {o.point for o in boss_opts if "mouse_left" in o.keys}
+    wq_pts = {o.point for o in boss_opts if "skill_7" in o.keys}
+    assert len(ice_pts) == 8 and len(snipe_pts) == 8 and len(mark_pts) == 8 and len(wq_pts) == 8
+    assert all(12 <= px <= 947 and 12 <= py <= 563 for px, py in ice_pts)
+
+
+def test_field_detects_arena_and_ladder_labels_without_false_positives(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+
+    for label in ("투기장", "아레나"):
+        frame = np.full((576, 960, 3), 85, np.uint8)
+        frame[212:229, 403:437] = 15
+        frame[216:224, 408:432] = 220
+        frame[212:229, 803:837] = 15
+        frame[216:224, 808:832] = 220
+        reader = Reader()
+        monkeypatch.setattr(
+            reader, "region",
+            lambda _f, box, _s, lbl=label: (
+                [{"text": lbl}] if box[0] <= 420 <= box[2] and box[1] <= 220 <= box[3]
+                else [{"text": lbl}] if box[0] <= 820 <= box[2]
+                else []
+            ),
+        )
+        scene = reader.field(frame, True, False)
+        ladders = [t for t in scene.targets if t.name == "ladder"]
+        assert len(ladders) == 1
+        assert abs(ladders[0].point[0] - 420) <= 6 and abs(ladders[0].point[1] - 220) <= 6
+
+        monkeypatch.setattr(reader, "region", lambda _f, box, _s: [{"text": "거수 브라쿠스 처치"}])
+        assert [t for t in reader.field(frame, True, False).targets if t.name == "ladder"] == []
+
+    split_frame = np.full((576, 960, 3), 85, np.uint8)
+    split_frame[332:349, 760:802] = 15
+    split_frame[336:344, 765:774] = 220
+    split_frame[336:344, 779:796] = 220
+    for dy in (80, 140):
+        for dx in (90, 135):
+            split_frame[dy - 8:dy + 9, dx:dx + 34] = 15
+            split_frame[dy - 4:dy + 4, dx + 5:dx + 29] = 220
+    calls = []
+    reader2 = Reader()
+    def spy_region(_f, box, _s):
+        calls.append(box)
+        if box[0] <= 780 <= box[2] and box[1] <= 340 <= box[3]:
+            return [{"text": "투 기장"}]
+        return [{"text": "기타"}]
+    monkeypatch.setattr(reader2, "region", spy_region)
+    split_targets = [t for t in reader2.field(split_frame, True, False).targets if t.name == "ladder"]
+    assert len(calls) <= 3
+    assert any(abs(t.point[0] - 780) <= 10 and abs(t.point[1] - 340) <= 6 for t in split_targets)
