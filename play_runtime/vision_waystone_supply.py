@@ -712,6 +712,10 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             return tuple(dict.fromkeys((*extra,*base_targets)))
         slot = stash_tier_slot(reader.original,supply.tier,reader,cursor)
         count = slot[1] if slot else stash_t1_count(reader.original) if supply.tier == 1 else None
+        if (count is None and "bag_unmarked" in scene.signals and "stock" not in scene.signals
+                and not any(t.name in ("tab","unread","stone") for t in scene.targets)
+                and not _stash_contents(reader)):
+            count = 0
         if count is not None and count > 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=count,map_tab_active=True)
@@ -796,11 +800,15 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             observed_tier = fields.get("tier")
             if not observed_tier and supply.tier > 1:
                 observed = reader.item_tier(frame,hovered)
-                if type(observed) is int and 0 < observed < supply.tier and _vendor_quote(reader,frame,hovered,observed):
-                    observed_tier = observed
+                if type(observed) is int and 0 < observed < supply.tier:
+                    if (combined and observed == 1 and inspected and hovered == tuple(cursor)
+                            and _single_t1_offer(reader,frame,hovered,supply)):
+                        observed_tier = 1
+                    elif _vendor_quote(reader,frame,hovered,observed):
+                        observed_tier = observed
         totals = [int(m[1]) for line in header if (m:=re.fullmatch(
             r"(?:전체\s*경로석|all\s*waystones)\s*\(\s*1\s*/\s*1\s*\)\s*[:：]\s*(\d{1,2})(?:개)?",line,re.I))]
-        full_count = totals[0] if purchase and supply.tier > 1 and len(totals)==1 else None
+        full_count = (len(items) if combined and items else totals[0] if len(totals)==1 else None) if purchase and supply.tier > 1 else None
         lower = _lower_stock(supply,items,hovered,observed_tier,full_count,frame)
         targets = supply.observe("vendor",zone,captured,**fields)
         if supply.closing_shop:

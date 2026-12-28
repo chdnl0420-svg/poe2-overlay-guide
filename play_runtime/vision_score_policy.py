@@ -35,6 +35,12 @@ class InterfaceValue:
                     except (KeyError,TypeError,ValueError,AttributeError):
                         continue
 
+    @staticmethod
+    def _state_key(screen, signals, labels):
+        if screen == "field" and "map_cleared" in signals:
+            return screen, frozenset(("map_cleared",)), frozenset(labels)
+        return screen, frozenset(signals), frozenset(labels)
+
     def observe(self,row):
         field=row.get("screen")=="field"
         if field and (not row.get("labels") or row.get("bars") or "boss_visible" in row.get("signals",())):
@@ -43,7 +49,7 @@ class InterfaceValue:
                 or row.get("ack") is not True):
             return
         key = row["session"],row["captured"]
-        state = row["screen"],frozenset(row.get("signals",())),frozenset(row["labels"])
+        state = self._state_key(row["screen"], row.get("signals", ()), row["labels"])
         duration=row.get("duration")
         if field and (type(duration) not in (int,float) or not np.isfinite(duration) or duration<=0):
             return
@@ -71,7 +77,7 @@ class InterfaceValue:
         seen.add(token)
 
     def estimate(self,screen,signals,labels,names,life=None):
-        data = self.values.get((screen,frozenset(signals),frozenset(labels)))
+        data = self.values.get(self._state_key(screen, signals, labels))
         if not data:
             return ()
         samples = sum(n for n,_ in data.values())

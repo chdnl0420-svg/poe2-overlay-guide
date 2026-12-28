@@ -751,7 +751,7 @@ def test_late_visible_portal_only_rewards_approved_opener_once(tmp_path,monkeypa
     run.close()
     entries=[json.loads(line) for line in run.log_path.read_bytes().splitlines()]
     points=[(r["action"],r["captured"]) for r in entries if "portal_visible" in r["scores"]]
-    assert points==([("click/button",1.)] if case in ("timed","cleared","occluded","reclick","long","simultaneous") else [])
+    assert points==([("click/button",1.)] if case in ("timed","cleared","occluded","single_frame","reclick","long","simultaneous") else [])
     assert not run.book.returned and not run.book.cycles
 
 
@@ -3245,4 +3245,124 @@ def test_hideout_landmark_switch_rebases_target_best_and_ignores_unrelated_targe
     move(6., 80., signals=("supplied",), targets=(Target("waypoint", (300, 350)),))
     move(7., 20., signals=("supplied",), targets=(Target("device", (450, 220)),))
     assert run.totals["approach"] > before_return_approach
+    run.close()
+
+
+def test_field_frontier_continues_approach_and_route_when_goal_id_drops_to_none(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "frontier-none-keep")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 1)
+    frame = np.zeros((576, 960, 3), np.uint8)
+    zone = "MapCaldera:7"
+
+    def step(t, offset, remaining, goal_id=None):
+        sc = Scene("field", life=1., offset=offset, remaining=remaining, goal_id=goal_id, signals=("tab_map_visible",))
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+        run.ack(offer, True, t + .03)
+
+    step(1., (0., 200.), 200., goal_id=0)
+    assert run.landmark_key == f"{zone}/frontier/0"
+    step(2., (0., 240.), 240., goal_id=None)
+    assert run.last_rewards.get("route_loss", 0.) < 0.
+    step(3., (0., 195.), 195., goal_id=None)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    assert run.last_rewards.get("route_recovered", 0.) > 0.
+    before = run.totals["approach"]
+    step(4., (0., 160.), 160., goal_id=None)
+    assert run.totals["approach"] > before
+    run.close()
+
+
+def test_field_frontier_jump_over_65px_when_goal_id_none_rebases_without_free_approach_or_route(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "frontier-jump-rebase")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 1)
+    frame = np.zeros((576, 960, 3), np.uint8)
+    zone = "MapCaldera:7"
+
+    def step(t, offset, remaining, goal_id=None):
+        sc = Scene("field", life=1., offset=offset, remaining=remaining, goal_id=goal_id, signals=("tab_map_visible",))
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+        run.ack(offer, True, t + .03)
+
+    step(1., (120., 0.), 120., goal_id=0)
+    step(2., (140., 0.), 140., goal_id=None)
+    assert run.last_rewards.get("route_loss", 0.) < 0.
+    step(3., (-60., 0.), 60., goal_id=None)
+    assert not run.last_rewards.get("approach")
+    assert not run.last_rewards.get("route_recovered")
+    assert run.landmark.best == 60.
+    step(4., (-45., 0.), 45., goal_id=None)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    run.close()
+
+
+def test_boss_retry_gap_with_goal_id_none_still_resets_landmark_observation(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "boss-gap-still-none")
+    frame = np.zeros((576, 960, 3), np.uint8)
+    zone = "MapCaldera:7"
+    run.survey.boss_death_stamp = 100.
+    run._observe(frame, Scene("field", life=1., goal_id="boss_retry", offset=(200., 20.), remaining=200.), 10., zone, "combat", True, 0)
+    run.survey.boss_world = (40., 50.)
+    run._observe(frame, Scene("field", life=1., goal_id=None, offset=(30., 40.), remaining=40.), 11., zone, "combat", True, 0)
+    assert run.landmark_key == f"{zone}/boss_retry/100000"
+    assert run.landmark.previous is None
+    assert not run.rewards.get("approach")
+    run.close()
+
+
+def test_cleared_map_stops_explore_charges_clear_linger_and_credits_portal_on_first_ring_frame(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import features, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "cleared-return")
+    run.book.private_hub = "HideoutShrine:1"
+    zone = run.book.zone = run.book.unfinished = "MapCaldera:7"
+    run.book.kind = "combat"
+    run.book.seen.add(zone)
+    run.book.cleared.add(zone)
+    run.book.last_clear = zone
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_down", "move_left", "move_right")
+
+    monkeypatch.setattr(run.exploration, "observe", lambda *a, **kw: .09)
+    move_scene = Scene("field", (Target("button", (752, 523)),), life=1.)
+    move_opts = options(move_scene, bounds)
+    move_idx = next(i for i, o in enumerate(move_opts) if o.keys == ("move_right",))
+    monkeypatch.setattr(run.policy, "choose", lambda *a: move_idx)
+    p1 = run.offer(frame, scene=move_scene, captured=10., zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert "map_cleared" in p1.signals
+    run.ack(p1, True, 10.03)
+    run.exploration.shift = 12 + 0j
+    btn_opts = options(move_scene, bounds)
+    btn_idx = next(i for i, o in enumerate(btn_opts) if o.label == "button" and o.duration == .58)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: btn_idx)
+    p2 = run.offer(frame, scene=move_scene, captured=10.7, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert not run.last_rewards.get("explore")
+    assert run.last_rewards.get("clear_linger", 0.) < 0.
+    run.ack(p2, True, 10.73)
+
+    ring_scene = Scene("field", (Target("button", (752, 523)), Target("ring", (500, 220))), life=1.)
+    ring_opts = options(ring_scene, bounds)
+    ring_idx = next(i for i, o in enumerate(ring_opts) if o.label == "ring" and o.duration == .58)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: ring_idx)
+    p3 = run.offer(frame, scene=ring_scene, captured=11.4, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert run.last_rewards.get("portal_visible") == pytest.approx(.35)
+    assert "delay" not in run.last_rewards
+
+    inc_scene = Scene("field", (Target("ring", (500, 220)),), life=1.)
+    comp_scene = Scene("field", (Target("button", (752, 523)), Target("ring", (500, 220))), life=1., signals=("map_cleared",))
+    x_inc, a_inc = features(frame, inc_scene, options(inc_scene, bounds), [0.] * 96, None)
+    x_comp, a_comp = features(frame, comp_scene, ring_opts, [0.] * 96, None)
+    inc_i = next(i for i, o in enumerate(options(inc_scene, bounds)) if o.label == "ring" and o.duration == .58)
+    for _ in range(10):
+        run.policy.update(x_inc, a_inc[inc_i], -2.25, x_inc, a_inc)
+    probs = run.policy.probabilities(x_comp, a_comp)
+    assert probs[ring_idx] > .01
+
+    run.ack(p3, True, 11.43)
+    run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=12.5,
+              zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert run.last_rewards.get("return") == 2.
+    ring_move_idx = next(i for i, o in enumerate(ring_opts) if o.keys == ("move_right",))
+    adj = run.interface.estimate("field", comp_scene.signals, ("button", "ring"),
+                                 ((run._name(c), c.duration) for c in ring_opts))
+    assert adj and adj[0][ring_idx] > adj[0][ring_move_idx]
     run.close()

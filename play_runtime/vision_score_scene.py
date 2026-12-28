@@ -466,12 +466,13 @@ def options(scene, bound):
     return choices
 
 
-def _action_vector(frame, option):
+def _action_vector(frame, option, *, completed_map=False):
     x, y = option.point or (480, 264)
     patch = frame[y-9:y+10, x-10:x+11]
     return [*(float(option.kind == k) for k in _TYPES),
             *(float(k in option.keys or (k=="skill_1" and option.keys==("mouse_left",))) for k in _KEYS),
-            *(float(option.label == t or (option.label == "open_tab_map" and t == "tab")) for t in _TARGETS),
+            *(float((option.label == t and not (completed_map and t == "ring"))
+                    or (option.label == "open_tab_map" and t == "tab")) for t in _TARGETS),
             (x - 480) / 480., (y - 264) / 312., option.duration / 2.,
             *(patch.mean(axis=(0, 1)) / 510. if option.point else (0., 0., 0.))]
 
@@ -529,16 +530,25 @@ STATE_DIM = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS)
 def action_groups(vectors, state=None, *, collapse_move=None):
     base = len(_TYPES) + len(_KEYS) + len(_TARGETS)
     categorical = vectors[:, :base].copy()
-    if collapse_move is None and state is not None and len(state) >= 96 + len(_SCREENS) + len(_TARGETS):
+    if collapse_move is None and state is not None and len(state) >= 96 + len(_SCREENS) + len(_TARGETS) + 7:
         hideout_bit = 96 + _SCREENS.index("hideout")
+        field_bit = 96 + _SCREENS.index("field")
+        cleared_bit = 96 + len(_SCREENS) + len(_TARGETS) + 6
         has_target = bool((vectors[:, len(_TYPES) + len(_KEYS):base] > .5).any())
+        has_role_target = (vectors.shape[1] >= ROLE_ACTION_END
+                           and bool((vectors[:, ROLE_ACTION_START:ROLE_ACTION_END] > .5).any()))
         has_vendor = (vectors.shape[1] >= EXTRA_TARGETS_END
                       and bool((vectors[:, EXTRA_ACTION_START + _EXTRA_TARGETS.index("supply_vendor")] > .5).any()))
-        collapse_move = float(state[hideout_bit]) > .5 and (has_target or has_vendor)
+        collapse_move = (float(state[hideout_bit]) > .5
+                         or (float(state[field_bit]) > .5 and float(state[cleared_bit]) > .5)) and (
+                             has_target or has_role_target or has_vendor)
     if collapse_move:
         play_mask = categorical[:, _TYPES.index("play")] > .5
         key_start = len(_TYPES)
         categorical[play_mask, key_start:key_start + 4] = 0.
+    if vectors.shape[1] >= ROLE_ACTION_END:
+        return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END],
+                                vectors[:, ROLE_ACTION_START:ROLE_ACTION_END]))
     if vectors.shape[1] > EXTRA_ACTION_START:
         return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END]))
     return categorical
@@ -567,7 +577,7 @@ def features(frame, scene, choices, embedding, previous):
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
     flask_need = max(0., 1. - scene.life) if 0. < scene.life < .95 else 0.
     flask_full = float(scene.life >= .95)
-    actions = np.array([_action_vector(frame, opt)
+    actions = np.array([_action_vector(frame, opt, completed_map=completed_map)
                         + [float(bool(aim_relation(opt,scene.bars))),
                            *(float(opt.label == t) for t in _EXTRA_TARGETS),
                            float(aim_relation(opt,scene.bars) == "direct"),

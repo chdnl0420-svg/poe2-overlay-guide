@@ -450,7 +450,6 @@ class ScoreRun:
                 self.ui_actions.pop("portal_visible",None)
             else:
                 self.ui_actions["portal_visible"]=(offer,now,None)
-                self._portal_button_missing=False
         if offer.screen=="vendor" and offer.action.kind=="transfer" and offer.action.label=="buy_t1":
             self.ui_actions["purchase"]=(offer,now,None)
         if offer.action.label == "ring" and offer.screen == "field":
@@ -495,10 +494,16 @@ class ScoreRun:
     def _score_route(self, previous, scene, zone, now):
         balance,self._route_balance=self._route_balance,0.
         if (not previous or previous.zone!=zone or previous.screen!="field" or scene.screen!="field"
-                or previous.goal_id is None or previous.goal_id!=scene.goal_id or zone in self.book.cleared
+                or zone in self.book.cleared
                 or "tab_map_visible" not in previous.signals or "tab_map_visible" not in scene.signals
                 or previous.captured-self.last_danger<2. or not previous.captured<=self.ack_time<now
                 or now-previous.captured>2.8):
+            return
+        if ((previous.goal_id is not None and scene.goal_id is not None and previous.goal_id!=scene.goal_id)
+                or ((previous.goal_id == "boss_retry" or scene.goal_id == "boss_retry")
+                    and previous.goal_id != scene.goal_id)
+                or (self.landmark_key.startswith(zone + "/boss_retry/")
+                    and (previous.goal_id != "boss_retry" or scene.goal_id != "boss_retry"))):
             return
         if self.rewards.get("explore") and self.rewards.get("approach"):
             self.rewards.pop("loop",None)
@@ -1176,7 +1181,7 @@ class ScoreRun:
             if self.killed:
                 self.combat_reward("kill", 1., captured)
             self.track_hit(scene.bars,captured)
-            if movement:
+            if movement and (movement < 0 or zone not in self.book.cleared):
                 self.rewards["explore" if movement > 0 else "stall" if self.exploration.stalled else "loop"] += movement
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
@@ -1293,7 +1298,10 @@ class ScoreRun:
                     if scene.screen == "hideout" and zone == self.book.private_hub and scene.offset is not None else None)
         prev_hub_best = self._hub_target_best.get(self.landmark_key) if hub_dist is not None else None
         self._hub_allow_recovery = prev_hub_best is None or hub_dist <= prev_hub_best - 4.
-        if evading or (field and scene.goal_id is None and key!=zone):
+        boss_gap = field and key.startswith(zone + "/boss_retry/") and scene.goal_id != "boss_retry"
+        frontier_missing = (field and scene.goal_id is None and key.startswith(zone + "/frontier/")
+                            and (scene.offset is None or scene.remaining is None))
+        if evading or boss_gap or frontier_missing:
             progress=self.landmark.observe(None)
         else:
             progress=self.landmark.observe(scene.offset,scene.remaining)
@@ -1332,13 +1340,8 @@ class ScoreRun:
             if (deaths or not zone or zone!=opener[0].zone or scene.screen!="field"
                     or not 0<captured-opener[1]<=8.):
                 self.ui_actions.pop("portal_visible",None)
-            else:
-                if "button" not in visible:
-                    self._portal_button_missing=True
-                repeated="ring" in self.was_open and 0<dt<=2.8
-                restored=self._portal_button_missing and "button" in visible
-                if "ring" in visible and (repeated or restored):
-                    signals.add("new_portal")
+            elif "ring" in visible:
+                signals.add("new_portal")
         if (atlas and not deaths and self.pending and self.pending.zone == zone
                 and self.pending.screen == scene.screen == "field" and self.pending.action.label == "open_tab_map"
                 and "tab_map_closed" in self.pending.signals and "tab_map_visible" in signals):
@@ -1534,6 +1537,14 @@ class ScoreRun:
                 mean = self.book.mean_duration()
                 if mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
                     self.rewards["portal_waste"] = -.25
+            if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and zone in self.book.cleared and "map_cleared" in previous.signals
+                    and not previous.bars and not scene.bars and self.enemy == 0
+                    and captured - self.last_danger >= 2.
+                    and "boss_visible" not in previous.signals and "boss_visible" not in scene.signals
+                    and not (previous.action.kind == "click" and previous.action.label in ("button", "ring"))
+                    and not {"portal_visible", "return", "damage", "kill", "xp_progress"}.intersection(self.rewards)):
+                self.rewards["clear_linger"] = -.08
             if (not terminal and scene.screen == previous.screen == "field"
                     and "flask" in previous.action.keys and previous.life >= .95):
                 self.rewards["flask_waste"] = -.35
@@ -1600,8 +1611,10 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
-        elif scene.screen in self.interface.screens and scene.screen != "hideout":
-            ids = (self._name(c) for c in choices)
+        elif (scene.screen in self.interface.screens and scene.screen != "hideout") or (
+                scene.screen == "field" and "map_cleared" in scene.signals and not scene.bars
+                and "boss_visible" not in scene.signals and scene.targets):
+            ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
             adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
         profile = scene.screen=="field" and isinstance(controls,dict)
         index = self.policy.choose(state, vectors, *adjustment)

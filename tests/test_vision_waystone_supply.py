@@ -815,3 +815,43 @@ def test_single_frame_empty_device_and_stash_immediately_switch_to_vendor_supply
     assert Target("supply_vendor", (681, 71)) in hideout_obs.targets
 
 
+def test_tier2_ordinary_empty_stash_and_combined_doryani_downgrade_to_t1(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import Scene, Target
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    reader = SimpleNamespace(frame=f, original=f, item_tier=lambda *a: 1, region=lambda *a: [])
+    supply = WaystoneSupply(tmp_path)
+    supply.tier = 2
+
+    monkeypatch.setattr(mod, "stash_tier_slot", lambda *a: None)
+    monkeypatch.setattr(mod, "_stash_contents", lambda *a: ())
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 40, ()))
+    monkeypatch.setattr(mod, "_combined_shop", lambda *a: True)
+    monkeypatch.setattr(mod, "_vendor_stock", lambda *a, **kw: (POINT,))
+    monkeypatch.setattr(mod, "_vendor_quote", lambda *a: {})
+    monkeypatch.setattr(mod, "_single_t1_offer", lambda *a: dict(tier=1, level=65, quantity=1, price_gold=5000, item_point=POINT))
+    monkeypatch.setattr(mod, "_bag_gold", lambda *a: 15000)
+
+    guild = Scene("stash", (Target("close", (294, 35)),), signals=("non_personal_stash",))
+    mod.observe_supply_scene(supply, reader, f, guild, None, "", True, ZONE, 1.0)
+    assert supply.stash_at < 0
+
+    atlas = Scene("atlas", (Target("close", (600, 20)), Target("node", (376, 192))), signals=("selected", "slot_empty", "bag_unmarked"))
+    mod.observe_supply_scene(supply, reader, f, atlas, None, "", True, ZONE, 2.0)
+    assert supply.device_at == 2.0
+
+    stash = Scene("stash", (Target("close", (294, 35)),), signals=("personal", "bag_unmarked"))
+    stash_obs = mod.observe_supply_scene(supply, reader, f, stash, (294, 35), "", True, ZONE, 3.0)
+    assert supply.stash_at == 3.0
+    assert "supply_empty_tier" in stash_obs.signals
+
+    supply.shop_at = 4.0
+    first_shop = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), None, "", True, ZONE, 4.1)
+    assert Target("unread", POINT) in first_shop.targets
+    hovered_shop = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), POINT, "", True, ZONE, 4.3)
+    assert "supply_lower_tier_1" in hovered_shop.signals
+
+
