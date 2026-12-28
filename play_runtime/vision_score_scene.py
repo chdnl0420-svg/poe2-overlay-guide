@@ -729,7 +729,7 @@ def _close_button(frame, bounds, max_y=None):
 
 
 _WORKBENCH_TITLES = frozenset({
-    "분해작업대", "부해작업대", "제련장인의작업대", "재련작업대",
+    "분해작업대", "부해작업대", "문해작업대", "제련장인의작업대", "재련작업대",
     "salvagebench", "artificersbench", "artificerbench", "reforgingbench",
 })
 _WORKBENCH_READER = None
@@ -737,14 +737,36 @@ _WORKBENCH_LOCK = threading.Lock()
 
 
 def _is_workbench_title(rows):
-    joined = "".join(re.findall(r"[가-힣a-z0-9]", "".join(r.get("text", "") for r in rows).lower()))
-    if joined in _WORKBENCH_TITLES:
-        return True
+    kept = []
     for r in rows:
         part = "".join(re.findall(r"[가-힣a-z0-9]", r.get("text", "").lower()))
-        if part in _WORKBENCH_TITLES or (len(part) >= 5 and part.endswith("작업대")):
-            return True
+        if r.get("w", 0) >= 14 and len(part) > 1:
+            kept.append((r, part))
+    if len(kept) == 1:
+        row, part = kept[0]
+        if row.get("w", 0) < 34 or not 9 <= row.get("h", 0) <= 21:
+            return False
+        return part in _WORKBENCH_TITLES or (len(part) >= 5 and part.endswith("작업대"))
+    if len(kept) == 2:
+        (r1, p1), (r2, p2) = sorted(kept, key=lambda item: item[0].get("x", 0))
+        cy1 = r1.get("y", 0) + r1.get("h", 0) / 2.
+        cy2 = r2.get("y", 0) + r2.get("h", 0) / 2.
+        if (abs(cy1 - cy2) <= 6. and 9 <= r1.get("h", 0) <= 21 and 9 <= r2.get("h", 0) <= 21
+                and r1.get("w", 0) + r2.get("w", 0) >= 34):
+            return p1 + p2 in _WORKBENCH_TITLES
     return False
+
+
+def _has_workbench_chrome(frame, cx, cy):
+    h = frame.shape[0]
+    x0, x1 = max(0, cx - 190), max(0, cx - 16)
+    y0, y1 = max(0, cy - 10), min(h, cy + 10)
+    by0, by1 = min(h, cy + 18), min(h, cy + 60)
+    if x1 - x0 < 60 or y1 - y0 < 8 or by1 - by0 < 20:
+        return False
+    hdr = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    body = cv2.cvtColor(frame[by0:by1, x0:x1], cv2.COLOR_BGR2GRAY)
+    return float(np.percentile(hdr, 90)) >= 95. and float(np.median(body)) < 60. and float((body < 60).mean()) >= .65
 
 
 def workbench_modal_close(frame, reader=None):
@@ -762,7 +784,7 @@ def workbench_modal_close(frame, reader=None):
             continue
         cx, cy = round(320 + float(centroids[i][0])), round(80 + float(centroids[i][1]))
         pt = _close_button(frame, (max(8, cx - 6), max(80, cy - 6), min(952, cx + 7), min(400, cy + 7)), max_y=400)
-        if pt is not None:
+        if pt is not None and _has_workbench_chrome(frame, pt[0], pt[1]):
             candidates.append(pt)
     if not candidates:
         return None
@@ -1624,9 +1646,24 @@ class Reader:
         gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
         ink = cv2.inRange(cv2.cvtColor(area, cv2.COLOR_BGR2HSV), (0,0,104), (180,98,255))
         blobs = cv2.morphologyEx(ink,cv2.MORPH_CLOSE,np.ones((3,5),np.uint8))
-        for l,t,w,h,n in cv2.connectedComponentsWithStats(blobs)[2][1:]:
-            if not (4 <= l <= 830 and t >= 4 and 20 <= w <= 35 and 7 <= h <= 12 and n > .48*w*h):
-                continue
+        stats = cv2.connectedComponentsWithStats(blobs)[2][1:]
+        small = [(int(l), int(t), int(w), int(h)) for l, t, w, h, n in stats
+                 if 4 <= l <= 830 and t >= 4 and 10 <= w <= 19 and 7 <= h <= 12 and n > .48*w*h]
+        candidates = [(int(l), int(t), int(w), int(h), False) for l, t, w, h, n in stats
+                      if 4 <= l <= 830 and t >= 4 and 20 <= w <= 35 and 7 <= h <= 12 and n > .48*w*h]
+        for i, (l1, t1, w1, h1) in enumerate(small):
+            for j, (l2, t2, w2, h2) in enumerate(small):
+                if j <= i:
+                    continue
+                left, right = ((l1, t1, w1, h1), (l2, t2, w2, h2)) if l1 <= l2 else ((l2, t2, w2, h2), (l1, t1, w1, h1))
+                gap = right[0] - (left[0] + left[2])
+                span_w = right[0] + right[2] - left[0]
+                if 1 <= gap <= 10 and 20 <= span_w <= 38 and abs((left[1] + left[3] / 2.) - (right[1] + right[3] / 2.)) <= 3.:
+                    top = min(left[1], right[1])
+                    bottom = max(left[1] + left[3], right[1] + right[3])
+                    candidates.append((left[0], top, span_w, bottom - top, True))
+        seen_devices = []
+        for l, t, w, h, split_pair in candidates:
             patch = gray[t-3:t+h+4,l-4:l+w+4]
             if (patch < 60).mean() < .54 or (patch > 120).sum() < 16:
                 continue
@@ -1635,9 +1672,15 @@ class Reader:
                 continue
             rows = self.region(frame,(x-25,y-10,x+25,y+10),4.)
             text = "".join("".join(r["text"].split()) for r in rows)
-            if re.fullmatch(r"\W*지도장치\W*", text):
-                yield Target("device",(x,y))
-            elif w <= 26 and not any(bad in text for bad in ("길드", "기드", "골드", "유물")):
+            if re.fullmatch(r"\W*지도장[치차]\W*", text):
+                if "차" in text and not re.fullmatch(
+                        r"\W*지도장치\W*",
+                        "".join("".join(r["text"].split()) for r in self.region(frame, (x-25, y-10, x+25, y+10), 3.))):
+                    continue
+                if all(abs(x - dx) > 24 or abs(y - dy) > 12 for dx, dy in seen_devices):
+                    seen_devices.append((x, y))
+                    yield Target("device", (x, y))
+            elif not split_pair and w <= 26 and not any(bad in text for bad in ("길드", "기드", "골드", "유물")):
                 if not re.fullmatch(r"\W*보관함\W*", text):
                     rows = self.region(frame, (max(0, x - 32), y - 10, x + 32, y + 10), 2.)
                     text = "".join("".join(r["text"].split()) for r in rows)

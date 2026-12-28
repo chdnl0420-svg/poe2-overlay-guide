@@ -533,12 +533,14 @@ def test_tab_observation_is_not_a_click_target_and_needs_center_and_icon():
 
 def _draw_workbench_modal(frame, x, y, w=264, h=110):
     import cv2
+    sx, sy = frame.shape[1] / 960., frame.shape[0] / 576.
+    hdr_h = max(24, round(32 * sy))
     frame[y:y + h, x:x + w] = 28
-    frame[y:y + 32, x:x + w] = (68, 108, 130)
-    frame[y + 32, x:x + w] = (95, 135, 155)
+    frame[y:y + hdr_h, x:x + w] = (68, 108, 130)
+    frame[y + hdr_h, x:x + w] = (95, 135, 155)
     frame[y + h - 1, x:x + w] = (145, 165, 175)
-    cx, cy = x + w - 20, y + 16
-    cv2.circle(frame, (cx, cy), 8, (40, 40, 185), -1)
+    cx, cy = x + w - max(16, round(20 * sx)), y + hdr_h // 2
+    cv2.circle(frame, (cx, cy), max(6, round(8 * sx)), (40, 40, 185), -1)
     return cx, cy
 
 
@@ -554,7 +556,8 @@ def test_workbench_modal_not_blocked_as_pause_menu_and_exposes_close_target(monk
 
     class _StubReader(Reader):
         def read_text(self, image, scale=1., detail=False):
-            return [{"text": "분해 작업대", "x": 80, "y": 8, "w": 64, "h": 14}]
+            sx = max(1., image.shape[1] / 258.)
+            return [{"text": "분해 작업대", "x": 80, "y": 8, "w": round(64 * sx), "h": round(14 * sx)}]
 
     stub = _StubReader()
     monkeypatch.setattr(vss, "_WORKBENCH_READER", stub, raising=False)
@@ -647,3 +650,81 @@ def test_workbench_modal_not_blocked_as_pause_menu_and_exposes_close_target(monk
     left_scene = stub.read(left_modal, "hideout", "", None, False, False, private_hub=True)
     assert left_scene is not None and [t.name for t in left_scene.targets] == ["close"]
     assert max(abs(left_scene.targets[0].point[0] - lcx), abs(left_scene.targets[0].point[1] - lcy)) <= 2
+
+    minimap_pin = np.full((576, 960, 3), 75, np.uint8)
+    cv2.circle(minimap_pin, (515, 320), 6, (30, 30, 185), -1)
+    class _PinReader(Reader):
+        def read_text(self, image, scale=1., detail=False):
+            return [{"text": "분해 작업대", "x": 120, "y": 10, "w": 20, "h": 6}]
+    pin_stub = _PinReader()
+    pin_stub.bind(minimap_pin, minimap_pin, None)
+    assert vss.workbench_modal_close(minimap_pin, pin_stub) is None
+
+    pin_with_dark_bg = np.zeros((576, 960, 3), np.uint8)
+    pin_with_dark_bg[290:380, 300:540] = 24
+    pin_with_dark_bg[308:328, 300:540] = (68, 108, 130)
+    cv2.circle(pin_with_dark_bg, (515, 320), 6, (30, 30, 185), -1)
+    assert vss.workbench_modal_close(pin_with_dark_bg, pin_stub) is None
+
+    crowd_modal = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(crowd_modal, 325, 187)
+    class _CrowdPinReader(Reader):
+        def read_text(self, image, scale=1., detail=False):
+            return [
+                {"text": "분해 작업대", "x": 80, "y": 4, "w": 42, "h": 11},
+                {"text": "유물 사물함", "x": 126, "y": 16, "w": 40, "h": 10},
+            ]
+    crowd_stub = _CrowdPinReader()
+    crowd_stub.bind(crowd_modal, crowd_modal, None)
+    assert vss.workbench_modal_close(crowd_modal, crowd_stub) is None
+
+    noisy_modal = np.zeros((576, 960, 3), np.uint8)
+    nx, ny = _draw_workbench_modal(noisy_modal, 348, 188)
+    class _NoisyTitleReader(Reader):
+        def read_text(self, image, scale=1., detail=False):
+            return [{"text": "7", "x": 85, "y": 10, "w": 7, "h": 11},
+                    {"text": "문해 작업대", "x": 130, "y": 5, "w": 56, "h": 18}]
+    noisy_stub = _NoisyTitleReader()
+    monkeypatch.setattr(vss, "_WORKBENCH_READER", noisy_stub, raising=False)
+    assert vss.workbench_modal_close(noisy_modal, noisy_stub) == (nx, ny)
+    assert not demo._pause_menu(noisy_modal)
+
+    class _SplitTitleReader(Reader):
+        def read_text(self, image, scale=1., detail=False):
+            return [{"text": "7", "x": 40, "y": 10, "w": 7, "h": 11},
+                    {"text": "제련 장인의", "x": 90, "y": 8, "w": 42, "h": 14},
+                    {"text": "작업대", "x": 135, "y": 9, "w": 26, "h": 13}]
+    split_title_stub = _SplitTitleReader()
+    assert vss.workbench_modal_close(noisy_modal, split_title_stub) == (nx, ny)
+
+
+def test_landmark_targets_recovers_space_split_device_nameplate(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+
+    frame = np.full((576, 960, 3), 21, np.uint8)
+    frame[46:54, 314:327:2] = 190
+    frame[46:54, 331:344:2] = 190
+    reader = Reader()
+    monkeypatch.setattr(reader, "read_text", lambda image, scale=1.: [{"text": "지도 장치" if scale == 3. else "지도 장차"}])
+    targets = list(reader._landmark_targets(frame))
+    assert len(targets) == 1 and targets[0].name == "device"
+    assert abs(targets[0].point[0] - 329) <= 2 and abs(targets[0].point[1] - 50) <= 2
+
+
+def test_landmark_targets_finds_split_device_despite_preceding_noise_blob(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+
+    frame = np.full((576, 960, 3), 21, np.uint8)
+    frame[46:54, 294:307:2] = 190
+    frame[46:54, 314:327:2] = 190
+    frame[46:54, 333:346:2] = 190
+    reader = Reader()
+    def mock_region(_f, box, scale):
+        cx = (box[0] + box[2]) / 2.
+        if abs(cx - 330) <= 4:
+            return [{"text": "지도 장치"}]
+        return [{"text": "수니지도"}]
+    monkeypatch.setattr(reader, "region", mock_region)
+    targets = list(reader._landmark_targets(frame))
+    assert [t.name for t in targets] == ["device"]
+    assert abs(targets[0].point[0] - 330) <= 2 and abs(targets[0].point[1] - 50) <= 2
