@@ -23,7 +23,7 @@ from .vision_expedition import DEATH_PENALTY, Expedition, Exploration, Landmark,
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
 from .vision_survey import Survey,wall_observation,remaining_surface,registration
 from .vision_score_scene import _overlay_crop
-from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM,
+from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, EXTRA_TARGETS_END,
                                  TARGET_SLICE, Option, Reader, action_groups, features, options, experience_edge, aim_relation)
 
 
@@ -89,7 +89,7 @@ class ScoreRun:
         self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups, targets=TARGET_SLICE,
                                   previous_dim=PRE_MAP_STATE_DIM,
-                                  previous_action_dim=(PRE_BAR_ACTION_DIM, PRE_BAR_ACTION_DIM + 1))
+                                  previous_action_dim=(PRE_BAR_ACTION_DIM, PRE_BAR_ACTION_DIM + 1, EXTRA_TARGETS_END))
         self.book = Expedition(folder)
         self.landmark = Landmark()
         self.landmark_key = ""
@@ -235,12 +235,23 @@ class ScoreRun:
                 x,y,width=aimed[0]
                 self.target_trace=(complex(x,y),width,width,self.shot.captured)
 
+    def _shot_windows(self):
+        duration = getattr(self.shot.action, "duration", .58)
+        snipe = getattr(self.shot, "skill_name", "") == "Snipe"
+        long_skill = snipe or duration > .75
+        trace_window = max(.75, 1.5 if snipe else 0., duration + .75 if long_skill else .75)
+        attack_window = max(2.2, duration + 1.2)
+        return trace_window, attack_window
+
     def track_hit(self,bars,now):
         trace,self.target_trace=self.target_trace,None
-        if not trace or self.observed_hit or self.zone!=self.shot.zone or now-self.last_attack>2.2:
+        if not trace or self.observed_hit or self.zone!=self.shot.zone:
+            return
+        trace_window, attack_window = self._shot_windows()
+        if now-self.last_attack>attack_window:
             return
         last,initial,previous,at=trace
-        if not 0<now-at<=.75:
+        if not 0<now-at<=trace_window:
             return
         radius=min(65,16+(now-at)*100)
         expected=last-self.exploration.shift
@@ -258,7 +269,7 @@ class ScoreRun:
             self.target_trace=(pos,initial,width,now)
 
     def combat_reward(self, kind, amount, now):
-        if not self.shot or self.shot.zone != self.zone or not 0 < now - self.last_attack <= 2.2:
+        if not self.shot or self.shot.zone != self.zone or not 0 < now - self.last_attack <= self._shot_windows()[1]:
             return
         if kind == "damage" and self.observed_hit is not None:
             if self._scored_shot is self.shot:
@@ -357,7 +368,8 @@ class ScoreRun:
             return min(0.,change)
         if change<0 or scene.life<self._healed_to-.035:
             self.vitality.debt=0.
-            self._heal_limit=self._healed_to
+            if self._healing:
+                self._heal_limit=self._healed_to
             return min(0.,change)
         gain=min(scene.life,self._heal_limit)-self._healed_to
         if self._need_baseline:
@@ -404,6 +416,9 @@ class ScoreRun:
         elif "repeat_view" in self.ui_actions and offer.action.kind!="wait":
             if self._view and offer.screen==self._view[0] and offer.action.label in ("close","close_atlas_tree"):
                 self._close_at=now
+            elif self._view and offer.screen=="stash" and "inventory_only" in offer.signals and offer.action.label=="close":
+                if self._close_at is None:
+                    self._close_at=now
             else:
                 if offer.action.kind=="hover" or (offer.screen=="atlas" and offer.action.label=="node"):
                     self._visits.pop(offer.screen,None)
@@ -563,9 +578,18 @@ class ScoreRun:
             self.ui_actions.pop("repeat_view",None)
             return
         if scene.screen!="hideout":
-            view=(scene.screen,frozenset(scene.signals),tuple(sorted(t.name for t in scene.targets)),
+            if scene.screen=="stash" and "inventory_only" in scene.signals:
+                return
+            view=(scene.screen,frozenset(scene.signals),frozenset(t.name for t in scene.targets),
                   self.atlas_progress.points)
             if self._view and view!=self._view:
+                if (self._view[0] == view[0] == "atlas"
+                        and "selected" not in self._view[1] and "selected" not in view[1]
+                        and self._view[1] == view[1] and self._view[3] == view[3]
+                        and "close" in self._view[2] and "node" not in self._view[2]
+                        and view[2] == self._view[2] | {"node"}):
+                    self._view = view
+                    return
                 self._visits.pop(self._view[0],None)
                 self._visits.pop(scene.screen,None)
                 self.ui_actions.pop("repeat_view",None)
@@ -907,7 +931,7 @@ class ScoreRun:
             encoded=task.result()
             zones=masks.result() if masks is not None else None
         if scene is not None and scene.screen=="field":
-            scene=replace(scene,zones=zones)
+            scene=replace(scene,zones=zones,frame=frame)
         return scene,encoded
 
     def _restore_log_memory(self):
@@ -1069,6 +1093,8 @@ class ScoreRun:
             self.focus = EnemyFocus()
         if zone != self.zone:
             self._visits.clear()
+            if kind == "hideout":
+                self._landmark_rebased.discard(zone)
             self.exploration = Exploration()
             self.vitality = Vitality()
             self.zone = zone
@@ -1203,6 +1229,9 @@ class ScoreRun:
             self.vitality.observe(None)
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
+        if (scene.screen == "hideout" and self.atlas_progress.checked
+                and "atlas_check_available" in scene.signals and "atlas_checked" not in scene.signals):
+            scene = replace(scene, signals=scene.signals + ("atlas_checked",))
         signals = set(scene.signals)
         refill=self.ui_actions.get("supplied")
         if refill:
@@ -1233,7 +1262,7 @@ class ScoreRun:
             self.landmark = Landmark()
             self.landmark_key = key
             self.landmark.best = self.book.closest.get(key)
-            if key in self._landmark_rebased:
+            if key in self._landmark_rebased and not key.endswith(("/supply", "/vendor", "/entry")):
                 self.landmark._anchored = True
             else:
                 self._landmark_rebased.add(key)
@@ -1415,6 +1444,11 @@ class ScoreRun:
             return None
         controls = bound() if callable(bound) else bound
         scene,controls = self.ranger.prepare(scene,controls,captured)
+        if scene.screen == "field":
+            if not scene.life_lost and self._life_lost > 0.:
+                scene = replace(scene, life_lost=self._life_lost)
+            if scene.frame is None:
+                scene = replace(scene, frame=frame)
         choices = options(scene,controls)
         embedding = self.encoder.encode(frame) if encoded is None else encoded
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
@@ -1495,12 +1529,12 @@ class ScoreRun:
         adjustment = ()
         if scene.screen == "field" and scene.bars and self.combat.samples:
             names = [self._name(c) for c in choices]
-            aligned = vectors[:, PRE_BAR_ACTION_DIM]
-            adjustment = (self.combat.values(names, aligned=aligned),)
+            aligned = [aim_relation(c, scene.bars) for c in choices]
+            adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
         elif (scene.screen in self.interface.screens or
               (scene.screen=="field" and scene.targets and not scene.bars and "boss_visible" not in scene.signals)):
             ids = ((self._name(c),c.duration) if scene.screen=="field" else self._name(c) for c in choices)
-            adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids)
+            adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
         profile = scene.screen=="field" and isinstance(controls,dict)
         index = self.policy.choose(state, vectors, *adjustment)
         action = choices[index]

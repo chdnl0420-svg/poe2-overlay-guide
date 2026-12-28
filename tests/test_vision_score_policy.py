@@ -332,8 +332,8 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     )
 
     assert PRE_BAR_ACTION_DIM == 42
-    assert STATE_DIM == 186
-    assert ACTION_DIM == 49
+    assert STATE_DIM == 191
+    assert ACTION_DIM == 50
 
     frame = np.zeros((576, 960, 3), np.uint8)
     hub = Scene(
@@ -344,7 +344,7 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     )
     hub_opts = options(hub, ())
     state, mat = features(frame, hub, hub_opts, [.05] * 96, None)
-    assert mat.shape[1] == 49
+    assert mat.shape[1] == 50
     open_idx = next(i for i, o in enumerate(hub_opts) if o.label == "open_atlas_tree")
     vendor_idx = next(i for i, o in enumerate(hub_opts) if o.label == "supply_vendor" and o.duration == .58)
     device_idx = next(i for i, o in enumerate(hub_opts) if o.label == "device" and o.duration == .58)
@@ -376,7 +376,7 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     buy_idx = next(i for i, o in enumerate(vendor_opts) if o.label == "buy_t1")
     assert vendor_mat[buy_idx, 47] == 1.
 
-    for legacy_dim in (42, 43):
+    for legacy_dim in (42, 43, 49):
         root = tmp_path / f"legacy_{legacy_dim}"
         rl_dir = root / "score_rl"
         legacy = ScorePolicy(rl_dir, STATE_DIM, legacy_dim, seed=21)
@@ -388,12 +388,12 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
         resumed = ScoreRun(root, SimpleNamespace(), f"resume_{legacy_dim}")
         try:
             assert resumed.policy.updates == legacy.updates
-            assert not resumed.policy.weights[:, 43:49].any()
+            assert not resumed.policy.weights[:, legacy_dim:50].any()
             neutral_mat = mat.copy()
-            neutral_mat[:, 43:49] = 0.
+            neutral_mat[:, legacy_dim:50] = 0.
             np.testing.assert_allclose(resumed.policy.values(state, neutral_mat), expected_vals, atol=1e-6)
-            assert resumed.policy.replay[-1][1].shape == (49,)
-            assert resumed.policy.replay[-1][4].shape == (len(hub_opts), 49)
+            assert resumed.policy.replay[-1][1].shape == (50,)
+            assert resumed.policy.replay[-1][4].shape == (len(hub_opts), 50)
         finally:
             resumed.close()
 
@@ -423,4 +423,93 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
         assert sign * (after_hub[vendor_idx] - before_hub[vendor_idx]) > .05
         assert abs(float(pol.values(state, mat)[device_idx]) - before_device_val) < 1e-6
         assert sign * (after_vendor[buy_idx] - .5) > .15
+
+
+def test_direct_and_projected_aim_and_flask_context_and_186_upgrade_compatibility(tmp_path):
+    from play_runtime.vision_score_policy import CombatValue, InterfaceValue
+    from play_runtime.vision_score_scene import (
+        ACTION_DIM,
+        EXTRA_ACTION_START,
+        PRE_BAR_ACTION_DIM,
+        PRE_MAP_STATE_DIM,
+        STATE_DIM,
+        Scene,
+        action_groups,
+        aim_relation,
+        features,
+        options,
+    )
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    direct_scene = Scene("field", life=.6, life_lost=.4, signals=("flask_liquid",), bars=((440, 210, 50),))
+    proj_scene = Scene("field", life=.6, life_lost=.4, signals=("flask_liquid",), bars=((820, 210, 50),))
+    d_opts = options(direct_scene, ("mouse_right",))
+    p_opts = options(proj_scene, ("mouse_right",))
+    d_vec = features(frame, direct_scene, d_opts, [.05] * 96, None)[1][
+        next(i for i, o in enumerate(d_opts) if aim_relation(o, direct_scene.bars) == "direct")
+    ]
+    p_vec = features(frame, proj_scene, p_opts, [.05] * 96, None)[1][
+        next(i for i, o in enumerate(p_opts) if aim_relation(o, proj_scene.bars) == "projected")
+    ]
+    assert ACTION_DIM == 50
+    assert d_vec[PRE_BAR_ACTION_DIM] == 1. and p_vec[PRE_BAR_ACTION_DIM] == 1.
+    assert d_vec[-1] != p_vec[-1]
+
+    s_liquid, _ = features(frame, Scene("field", life=.6, life_lost=.4, signals=("flask_liquid",), offset=(32, -16)), d_opts, [.05] * 96, None)
+    s_empty, _ = features(frame, Scene("field", life=.6, life_lost=.4, signals=("flask_empty",), offset=(32, -16)), d_opts, [.05] * 96, None)
+    s_no_loss, _ = features(frame, Scene("field", life=.6, life_lost=0., signals=("flask_liquid",), offset=(32, -16)), d_opts, [.05] * 96, None)
+    assert STATE_DIM == 191
+    assert not np.array_equal(s_liquid, s_empty)
+    assert not np.array_equal(s_liquid, s_no_loss)
+    np.testing.assert_array_equal(s_liquid[-3:], s_empty[-3:])
+
+    combat_val = CombatValue(None)
+    for idx in range(12):
+        combat_val.observe(dict(source="score_policy", event="result", ack=True, session="s", captured=float(idx),
+                                screen="field", bars=[[440, 210, 50]], action="mouse_right",
+                                aim_relation="direct", scores={"damage": 0.5}))
+        combat_val.observe(dict(source="score_policy", event="result", ack=True, session="s", captured=float(100 + idx),
+                                screen="field", bars=[[820, 210, 50]], action="mouse_right",
+                                aim_relation="projected", scores={"damage": 0.0}))
+        combat_val.observe(dict(source="score_policy", event="result", ack=True, session="s", captured=float(200 + idx),
+                                screen="field", bars=[[440, 210, 50]], action="flask", life=0.96, scores={}))
+        combat_val.observe(dict(source="score_policy", event="result", ack=True, session="s", captured=float(300 + idx),
+                                screen="field", bars=[[440, 210, 50]], action="flask", life=0.45, scores={"life": 0.5}))
+    vals_aim = combat_val.values(["mouse_right", "mouse_right"], aligned=["direct", "projected"])
+    assert vals_aim[0] > vals_aim[1]
+    vals_full = combat_val.values(["flask"], life=0.96)[0]
+    vals_need = combat_val.values(["flask"], life=0.45)[0]
+    assert vals_need > vals_full
+
+    iv = InterfaceValue(None)
+    for idx, (hp, sc_map) in enumerate(((0.95, {}), (0.45, {"life": 0.4}))):
+        row = dict(source="score_policy", event="decision", ack=True, session="s", captured=float(idx + 1),
+                   screen="field", signals=["flask_liquid"], labels=["button"], bars=[], duration=.58, action="flask", life=hp, scores={})
+        iv.observe(row)
+        iv.observe(dict(row, event="result", scores=sc_map))
+    v_full, _ = iv.estimate("field", ["flask_liquid"], ["button"], [("flask", .58)], life=0.95)
+    v_need, _ = iv.estimate("field", ["flask_liquid"], ["button"], [("flask", .58)], life=0.45)
+    assert v_need[0] > v_full[0]
+
+    old_dir = tmp_path / "upgrade_186"
+    old_pol = ScorePolicy(old_dir, 186, 49, seed=7)
+    old_x = np.r_[s_liquid[:183], s_liquid[-3:]]
+    old_a = np.r_[d_vec[:49]]
+    old_pol.update(old_x, old_a, .8, old_x, old_a[None, :])
+    old_pol.save()
+    upgraded = ScorePolicy(
+        old_dir, STATE_DIM, ACTION_DIM, group_by=action_groups,
+        previous_dim=PRE_MAP_STATE_DIM,
+        previous_action_dim=(PRE_BAR_ACTION_DIM, PRE_BAR_ACTION_DIM + 1, 49),
+    )
+    assert upgraded.updates == 1
+    assert upgraded.replay[0][0].shape == (STATE_DIM,)
+    assert upgraded.replay[0][1].shape == (ACTION_DIM,)
+    np.testing.assert_array_equal(upgraded.replay[0][0][-3:], old_x[-3:])
+    padded_x = np.r_[old_x[:183], np.zeros(STATE_DIM - 186, np.float32), old_x[-3:]]
+    padded_a = np.pad(old_a, (0, ACTION_DIM - 49))
+    np.testing.assert_allclose(upgraded.values(padded_x, padded_a[None, :]), old_pol.values(old_x, old_a[None, :]), atol=1e-6)
+
+    explicit = ScorePolicy(old_dir, STATE_DIM, ACTION_DIM, previous_state_dim=186, previous_action_dim=49)
+    assert explicit.updates == 1
 

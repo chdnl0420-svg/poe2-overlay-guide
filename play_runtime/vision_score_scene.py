@@ -39,6 +39,8 @@ class Scene:
     cursor: tuple | None = None
     boss_point: tuple | None = None
     vortex: tuple | None = None
+    life_lost: float = 0.
+    frame: object = field(default=None,repr=False,compare=False)
 
 
 @dataclass(frozen=True)
@@ -459,15 +461,25 @@ def options(scene, bound):
                 if "flask_empty" not in scene.signals:
                     choices.append(Option("play", (key,)))
             else:
-                choices.extend(Option("play", (key,), p) for p in visible if p[0] < 590)
-    if scene.screen=="field" and scene.zones is not None:
+                choices.extend(Option("play", (key,), p) for p in visible if p[0] < 595)
+    if scene.screen=="field" and (scene.zones is not None or scene.frame is not None):
         zones=scene.zones
+        frame_view=scene.frame
         blocked=set()
         for x,y in {c.point for c in choices if c.kind=="play" and c.point}:
-            masks=[zones.forbidden,zones.waypoint_mask]
-            if x/960>=.62 and zones.attack_mask is not None:
-                masks.append(zones.attack_mask)
-            if any(m[y-12:y+13,x-12:x+13].any() for m in masks):
+            if not (12<=x<=960-13 and 12<=y<=576-13):
+                blocked.add((x,y))
+                continue
+            if zones is not None:
+                masks=[zones.forbidden,zones.waypoint_mask]
+                if (x>=595 or x/960>=.62) and zones.attack_mask is not None:
+                    masks.append(zones.attack_mask)
+                if any(m[y-12:y+13,x-12:x+13].any() for m in masks):
+                    blocked.add((x,y))
+                    continue
+            if frame_view is not None and (
+                    vision_io_core.ground_label_at(frame_view,(x,y))
+                    or vision_io_core.waypoint_destination(frame_view,(x,y))):
                 blocked.add((x,y))
         choices=[c for c in choices if c.kind!="play" or c.point not in blocked]
     return choices
@@ -515,11 +527,15 @@ def tracked_point(action, before, after, scene):
 
 PRE_BAR_ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
 EXTRA_ACTION_START = PRE_BAR_ACTION_DIM + 1
-ACTION_DIM = EXTRA_ACTION_START + len(_EXTRA_TARGETS)
-TARGET_SLICE = np.r_[len(_TYPES)+len(_KEYS):len(_TYPES)+len(_KEYS)+len(_TARGETS), EXTRA_ACTION_START:ACTION_DIM]
+EXTRA_TARGETS_END = EXTRA_ACTION_START + len(_EXTRA_TARGETS)
+ACTION_DIM = EXTRA_TARGETS_END + 1
+TARGET_SLICE = np.r_[len(_TYPES)+len(_KEYS):len(_TYPES)+len(_KEYS)+len(_TARGETS), EXTRA_ACTION_START:EXTRA_TARGETS_END]
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
 _SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied")
-STATE_DIM = PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS) + 3
+_HUB_SIGNALS = ("atlas_check_available", "atlas_checked")
+_FLASK_SIGNALS = ("flask_liquid", "flask_empty")
+STATE_DIM = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS)
+             + len(_HUB_SIGNALS) + len(_FLASK_SIGNALS) + 1 + 3)
 
 
 def action_groups(vectors):
@@ -528,12 +544,14 @@ def action_groups(vectors):
     movement = categorical[:, len(_TYPES):len(_TYPES)+4]
     movement[:] = movement.max(axis=1, keepdims=True)
     if vectors.shape[1] > EXTRA_ACTION_START:
-        return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:ACTION_DIM]))
+        return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END]))
     return categorical
 
 
 def features(frame, scene, choices, embedding, previous):
     names = {t.name for t in scene.targets}
+    recoverable = (min(max(0., 1. - scene.life), max(0., float(scene.life_lost)))
+                   if scene.screen == "field" and 0. < scene.life <= 1. else 0.)
     state = np.array([*embedding, *(float(name == scene.screen) for name in _SCREENS),
                       *(float(name in names) for name in _TARGETS),
                       scene.life, scene.mana, scene.enemy, min(1., scene.stalled / 3.),
@@ -542,11 +560,15 @@ def features(frame, scene, choices, embedding, previous):
                       *(previous[:PRE_BAR_ACTION_DIM] if previous is not None else np.zeros(PRE_BAR_ACTION_DIM)),
                       *(float(flag in scene.signals) for flag in _SUPPLY_SIGNALS),
                       *(float(flag in scene.signals) for flag in COMBAT_SIGNALS),
+                      *(float(flag in scene.signals) for flag in _HUB_SIGNALS),
+                      *(float(flag in scene.signals) for flag in _FLASK_SIGNALS),
+                      recoverable,
                       float(scene.offset is not None),
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
     actions = np.array([_action_vector(frame, opt)
                         + [float(bool(aim_relation(opt,scene.bars))),
-                           *(float(opt.label == t) for t in _EXTRA_TARGETS)]
+                           *(float(opt.label == t) for t in _EXTRA_TARGETS),
+                           float(aim_relation(opt,scene.bars) == "direct")]
                         for opt in choices], np.float32)
     return state, actions
 

@@ -2713,3 +2713,185 @@ def test_damage_and_kill_rewards_require_independent_progress_not_just_click_or_
     assert not run.resolve_combat(0., .14, 3.2, 1)
     assert not run.resolve_combat(0., .14, 3.5, 0)
     run.close()
+
+
+def test_hideout_goal_reactivation_rebases_stale_saved_distance(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import portal_group_offset
+    frame = np.zeros((576, 960, 3), np.uint8)
+    hub = "HideoutShrine:1"
+    run = ScoreRun(tmp_path, FakeEncoder(), "rebase-hub")
+    run.book.zone = run.book.private_hub = hub
+    run.book.closest[hub + "/supply"] = 10.63
+    run.book.save()
+    run.close()
+
+    resumed = ScoreRun(tmp_path, FakeEncoder(), "rebase-hub-2")
+    resumed.reader.bind(frame, frame)
+    monkeypatch.setattr(resumed.policy, "choose", lambda *args: 1)
+
+    def step(t, scene, bound=("move_down",)):
+        offer = resumed.offer(
+            frame, scene=scene, captured=t, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound
+        )
+        resumed.ack(offer, True, t + .03)
+        return offer
+
+    step(1., Scene("hideout", (Target("device", (460, 220)),), signals=("bag_unmarked",), supply_offset=(0, 175), inventory_closed=True))
+    step(2., Scene("atlas", (Target("close", (600, 16)),), signals=("atlas",)), bound=())
+    step(3., Scene("hideout", (Target("device", (460, 220)),), signals=("bag_unmarked",), supply_offset=(0, 175), inventory_closed=True))
+    step(4., Scene("hideout", (Target("device", (460, 220)),), signals=("bag_unmarked",), supply_offset=(0, 130), inventory_closed=True))
+    step(5., Scene("hideout", (Target("device", (460, 220)),), signals=("bag_unmarked",), supply_offset=(0, 100), inventory_closed=True))
+    assert resumed.totals["approach"] > 0.
+    resumed.close()
+
+
+def test_device_repeat_view_survives_node_fade_in_and_inventory_only_close(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "device-repeat")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    floor = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    atlas_two = Scene("atlas", (Target("node", (350, 200)), Target("node", (420, 210)), Target("close", (600, 15))), signals=("atlas",))
+    atlas_five = Scene("atlas", tuple(Target("node", (320 + i * 20, 200)) for i in range(5)) + (Target("close", (600, 15)),), signals=("atlas",))
+    inv_only = Scene("stash", (Target("close", (940, 35)),), signals=("inventory_only",))
+
+    def step(t, scene, label=None):
+        from play_runtime.vision_score_scene import options
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .03)
+
+    step(1., floor, "device")
+    step(2., atlas_two)
+    step(2.8, atlas_five, "close")
+    step(3.3, inv_only)
+    step(4., floor)
+    assert not run.totals["repeat_view"]
+
+    step(6., floor, "device")
+    step(7., atlas_two)
+    step(7.8, atlas_five, "close")
+    step(8.3, inv_only)
+    step(9., floor)
+    assert not run.totals["repeat_view"]
+
+    step(11., floor, "device")
+    step(12., atlas_two)
+    step(12.8, atlas_five, "close")
+    step(13.3, inv_only, "close")
+    step(14., floor)
+    assert run.totals["repeat_view"] < 0.
+    run.close()
+
+
+def test_atlas_checked_state_distinguishes_policy_context_without_dropping_option(tmp_path, monkeypatch):
+    from play_runtime import vision_session
+    from play_runtime.vision_score_scene import options, features
+    from play_runtime.vision_score_policy import InterfaceValue
+    frame = np.zeros((576, 960, 3), np.uint8)
+    run = ScoreRun(tmp_path, FakeEncoder(), "atlas-checked")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    base_floor = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_check_available",), inventory_closed=True)
+
+    before_scene = vision_session._attach_hideout_atlas_check(base_floor, run.atlas_progress)
+    monkeypatch.setattr(run.policy, "choose", lambda *args: 1)
+    first_offer = run.offer(frame, scene=before_scene, captured=1., zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    assert first_offer.action.label == "open_atlas_tree"
+    run.ack(first_offer, True, 1.03)
+    assert run.atlas_progress.checked is True
+
+    after_scene = vision_session._attach_hideout_atlas_check(base_floor, run.atlas_progress)
+    assert "atlas_check_available" in after_scene.signals
+    assert "atlas_checked" in after_scene.signals
+    assert any(o.label == "open_atlas_tree" for o in options(after_scene, ()))
+    x_before, _ = features(frame, before_scene, options(before_scene, ()), [.02] * 96, None)
+    x_after, _ = features(frame, after_scene, options(after_scene, ()), [.02] * 96, None)
+    assert not np.array_equal(x_before, x_after)
+
+    mem = InterfaceValue(None)
+    for t_idx, (sc, reward) in enumerate(((before_scene, 1.0), (after_scene, -0.2))):
+        row = dict(source="score_policy", event="decision", ack=True, session="s", captured=float(t_idx + 1),
+                   screen="hideout", signals=list(sc.signals), labels=["device"], action="panel/open_atlas_tree", scores={})
+        mem.observe(row)
+        mem.observe(dict(row, event="result", scores={"atlas_point" if reward > 0 else "repeat_view": reward}))
+    v_before, _ = mem.estimate("hideout", before_scene.signals, ["device"], ["panel/open_atlas_tree"])
+    v_after, _ = mem.estimate("hideout", after_scene.signals, ["device"], ["panel/open_atlas_tree"])
+    assert v_before[0] > 0. and v_after[0] < 0.
+    run.close()
+
+
+def test_long_cast_snipe_hit_is_credited_once_beyond_075s_window(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "snipe-hit")
+    bars = ((447, 329, 61),)
+    controls = {"skill_6": "Snipe"}
+    scene = Scene("field", life=1., bars=bars)
+    pool = options(scene, controls)
+    idx = next(i for i, c in enumerate(pool) if c.keys == ("skill_6",) and c.duration == 1.45)
+    monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+    frame = np.full((576, 960, 3), 25, np.uint8)
+    shot = run.offer(frame, scene=scene, captured=1., zone="MapSnipe:1", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert shot.skill_name == "Snipe"
+    run.ack(shot, True, 1.16)
+    monkeypatch.setattr(run.policy, "choose", lambda *args: 0)
+    run.offer(frame, scene=Scene("field", life=1., bars=((446, 336, 20),)), captured=2.25, zone="MapSnipe:1", kind="combat", atlas=True, deaths=0, bound=controls)
+    run.offer(frame, scene=Scene("field", life=1., bars=((443, 341, 20),)), captured=2.70, zone="MapSnipe:1", kind="combat", atlas=True, deaths=0, bound=controls)
+    first_total = run.totals["damage"]
+    assert 0.3 < first_total < 0.5
+    run.offer(frame, scene=Scene("field", life=1., bars=((443, 341, 8),)), captured=2.95, zone="MapSnipe:1", kind="combat", atlas=True, deaths=0, bound=controls)
+    assert run.totals["damage"] == pytest.approx(first_total)
+    run.close()
+
+
+def test_flask_hit_immediately_after_use_still_credits_confirmed_net_recovery(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "flask-net-heal")
+    frame = np.zeros((576, 960, 3), np.uint8)
+
+    def step(t, hp, use=False):
+        sc = Scene("field", life=hp, signals=("life_confirmed", "flask_liquid"))
+        idx = next(i for i, c in enumerate(options(sc, ("flask",))) if c.keys == ("flask",)) if use else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=sc, captured=t, zone="MapHeal:1", kind="combat", atlas=True, deaths=0, bound=("flask",))
+        if offer:
+            run.ack(offer, True, t + .035)
+
+    step(1., 1.)
+    step(2., .50, True)
+    step(2.2, .35)
+    step(2.9, .75)
+    step(3.5, .90)
+    run.close()
+    gains = [r for r in map(json.loads, run.log_path.read_bytes().splitlines()) if r["scores"].get("life", 0) > 0]
+    assert all(r["action"] == "flask" and r["captured"] == 2. for r in gains)
+    assert sum(r["scores"]["life"] for r in gains) == pytest.approx(.40)
+
+
+def test_device_repeat_view_survives_empty_close_to_node_fade_in(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "atlas-fade-in")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.stages.add("atlas")
+    frame = np.zeros((576, 960, 3), np.uint8)
+    floor = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    atlas_close_only = Scene("atlas", (Target("close", (600, 15)),), signals=("atlas",))
+    atlas_with_node = Scene("atlas", (Target("node", (350, 200)), Target("close", (600, 15))), signals=("atlas",))
+
+    def step(t, scene, label=None):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .03)
+
+    for start in (1., 6.):
+        step(start, floor, "device")
+        step(start + 1., atlas_close_only)
+        step(start + 1.8, atlas_with_node, "close")
+        step(start + 2.8, floor)
+    assert run.totals["repeat_view"] < 0.
+    run.close()

@@ -47,7 +47,11 @@ class InterfaceValue:
         duration=row.get("duration")
         if field and (type(duration) not in (int,float) or not np.isfinite(duration) or duration<=0):
             return
-        action = (row["action"],duration) if field else row["action"]
+        life = row.get("life")
+        if field and row["action"] == "flask" and isinstance(life, (int, float)) and np.isfinite(life):
+            action = (row["action"], duration, life >= .92)
+        else:
+            action = (row["action"],duration) if field else row["action"]
         event = row["event"]
         if event=="decision":
             if len(self.pending)>=64:
@@ -66,13 +70,18 @@ class InterfaceValue:
         values[action] = count+int(not seen),total+score
         seen.add(token)
 
-    def estimate(self,screen,signals,labels,names):
+    def estimate(self,screen,signals,labels,names,life=None):
         data = self.values.get((screen,frozenset(signals),frozenset(labels)))
         if not data:
             return ()
         samples = sum(n for n,_ in data.values())
         mean = {name:score/(n+2.) for name,(n,score) in data.items()}
-        values = np.array([mean.get(k,0.) for k in names],np.float32)
+        def lookup(key):
+            if (screen == "field" and isinstance(key, tuple) and len(key) == 2 and key[0] == "flask"
+                    and life is not None and np.isfinite(life)):
+                return mean.get((key[0], key[1], life >= .92), 0.)
+            return mean.get(key, 0.)
+        values = np.array([lookup(k) for k in names],np.float32)
         return np.clip(values,-1.,1.), .5*samples/(samples+8.)
 
 
@@ -110,7 +119,13 @@ class CombatValue:
                 or row.get("event") not in ("result", "delayed_result", "terminal_correction")):
             return
         key = row["session"], row["captured"]
-        group = self.group(row["action"]),bool(row.get("aim_relation") or row.get("aim_on_bar"))
+        name = self.group(row["action"])
+        if name == "flask":
+            life = row.get("life")
+            tag = ("full" if life >= .92 else "need") if isinstance(life, (int, float)) and np.isfinite(life) else False
+        else:
+            tag = row.get("aim_relation") or ("direct" if row.get("aim_on_bar") else "")
+        group = name, tag
         reward = sum(row["scores"].values())
         if not np.isfinite(reward):
             return
@@ -131,17 +146,33 @@ class CombatValue:
         self.results[key] = group, reward
         self.sums[group] += np.tanh(5 * reward)
 
-    def values(self, names, aligned=None):
+    def values(self, names, aligned=None, life=None):
         mean = sum(self.sums.values()) / max(1, self.samples)
-        groups = [(self.group(name),bool(aligned[i]) if aligned is not None else False)
-                  for i,name in enumerate(names)]
-        return np.array([(self.sums[g] - self.counts[g] * mean) / (self.counts[g] + 8.)
-                         for g in groups], np.float32)
+        def score(name, align):
+            base = self.group(name)
+            if base == "flask":
+                if life is not None and np.isfinite(life):
+                    group = (base, "full" if life >= .92 else "need")
+                    return (self.sums[group] - self.counts[group] * mean) / (self.counts[group] + 8.)
+                total_s = sum(self.sums[(base, tag)] for tag in ("full", "need", False))
+                total_c = sum(self.counts[(base, tag)] for tag in ("full", "need", False))
+                return (total_s - total_c * mean) / (total_c + 8.)
+            if isinstance(align, (bool, np.bool_)):
+                if align:
+                    total_s = sum(self.sums[(base, tag)] for tag in ("direct", "projected"))
+                    total_c = sum(self.counts[(base, tag)] for tag in ("direct", "projected"))
+                    return (total_s - total_c * mean) / (total_c + 8.)
+                group = (base, "")
+                return (self.sums[group] - self.counts[group] * mean) / (self.counts[group] + 8.)
+            group = (base, align or "")
+            return (self.sums[group] - self.counts[group] * mean) / (self.counts[group] + 8.)
+        return np.array([score(name, aligned[i] if aligned is not None else False)
+                         for i, name in enumerate(names)], np.float32)
 
 
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
-                 previous_action_dim=None, targets=None):
+                 previous_state_dim=None, previous_action_dim=None, targets=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
@@ -156,7 +187,8 @@ class ScorePolicy:
         self.updates = 0
         self.replay = deque(maxlen=2048)
         if self.path.exists():
-            self._restore(previous_dim,previous_action_dim)
+            allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
+            self._restore(allowed_dims, previous_action_dim)
         self.trace_start=self.updates
 
     @staticmethod
@@ -308,9 +340,16 @@ class ScorePolicy:
     def _restore(self, previous_dim, previous_action_dim):
         with np.load(self.path, allow_pickle=False) as data:
             width = data["arr_0"].shape[0]
-            add_context = (previous_dim is not None and
-                           width in (previous_dim + 3,previous_dim + 8) and width < self.state_dim)
-            if (not add_context and width not in (self.state_dim,previous_dim)) or width > self.state_dim:
+            allowed_states = set()
+            if isinstance(previous_dim, (tuple, list, set)):
+                allowed_states.update(previous_dim)
+            elif previous_dim is not None:
+                allowed_states.add(previous_dim)
+            add_context = width < self.state_dim and (
+                any(width in (d + 3, d + 8, d + 17) for d in allowed_states)
+                or (width in allowed_states and width >= 172)
+            )
+            if (not add_context and width != self.state_dim and width not in allowed_states) or width > self.state_dim:
                 raise ValueError("incompatible policy")
             action_width = data["arr_1"].shape[1]
             allowed_actions = {self.action_dim}

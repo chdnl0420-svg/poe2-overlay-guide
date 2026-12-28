@@ -5005,6 +5005,15 @@ def _clear_aim(bot, frame, point, *, allow_ground_label=False):
             code=name,
             category="guard",
         )
+    attack_mask = getattr(zones, "attack_mask", None)
+    if x >= 595 and attack_mask is not None and getattr(attack_mask, "shape", None) == frame.shape[:2]:
+        patch = attack_mask[y-12:y+13, x-12:x+13]
+        _require(
+            patch.shape == (25, 25) and not patch.any(),
+            "상호작용 보호 구역 조준이 차단되었습니다.",
+            code="aim_forbidden_zone",
+            category="guard",
+        )
     if not allow_ground_label:
         _require(
             bot.ground_label_at(frame, point) is False,
@@ -5328,8 +5337,8 @@ def _verify_aimed_attack(offer, rect, raw):
         return
     _require(bool(offer.bars),"공격 대상 위치를 다시 확인합니다.",code="aim_changed",category="guard")
     prior = [bar for bar in offer.bars if aim_relation(offer.action,(bar,))]
-    current = [bar for bar in overhead_bars(raw) if aim_relation(offer.action,(bar,))]
-    _require(len(prior)==len(current)==1 and math.dist(prior[0][:2],current[0][:2]) <= 32,
+    current = [bar for bar in overhead_bars(raw) if len(prior) == 1 and math.dist(prior[0][:2], bar[:2]) <= 32]
+    _require(len(prior)==len(current)==1,
              "조준한 적을 다시 확인합니다.",code="aim_changed",category="guard")
 
 
@@ -5458,6 +5467,13 @@ def _score_aim_safe(bot,frame,point,right,panel_veto,*,pool=None,check=None):
     finally:
         if task and not task.done():
             wait((task,))
+
+
+def _attach_hideout_atlas_check(observed, progress):
+    from dataclasses import replace
+    flags = ("atlas_check_available", "atlas_checked") if getattr(progress, "checked", False) else ("atlas_check_available",)
+    extra = tuple(flag for flag in flags if flag not in observed.signals)
+    return replace(observed, signals=observed.signals + extra) if extra else observed
 
 
 def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto, *, fresh=False):
@@ -7229,7 +7245,7 @@ def _play(
                                     and not detail and not score_run.supply.pending
                                     and score_run.activation is None and atlas_binding(config_text)):
                                 progress.panel(score_run.reader,pixels,observed,cursor,detail)
-                                observed = replace(observed, signals=observed.signals+("atlas_check_available",))
+                                observed = _attach_hideout_atlas_check(observed, progress)
                         if private and pre_kind=="hideout" and (score_run.needs_supply or score_run.supply.pending
                                                                or score_run.supply.closing_shop):
                             from .vision_waystone_supply import observe_supply_scene

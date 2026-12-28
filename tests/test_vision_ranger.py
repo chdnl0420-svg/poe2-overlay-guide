@@ -189,6 +189,56 @@ def test_aim_must_land_and_the_visible_bar_must_still_be_present(monkeypatch):
             session._verify_aimed_attack(shot,rect,None)
 
 
+def test_verify_aimed_attack_follows_single_moved_enemy_within_32px_and_options_match_safety(monkeypatch):
+    from play_runtime import vision_score_scene, vision_io_core
+    rect = (0, 0, 960, 576)
+    direct_action = Option("play", ("mouse_right",), (480, 240))
+    direct_shot = SimpleNamespace(action=direct_action, bars=((480, 216, 45),), skill_name="Ice_Shot")
+    monkeypatch.setattr(session, "_cursor_position", lambda: (480, 240))
+    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda frame: ((498, 216, 45),))
+    session._verify_aimed_attack(direct_shot, rect, None)
+
+    projected_bar = (695, 210, 44)
+    projected_opt = next(
+        c for c in options(Scene("field", bars=(projected_bar,)), {"skill_6": "Snipe"})
+        if c.keys == ("skill_6",)
+    )
+    projected_shot = SimpleNamespace(action=projected_opt, bars=(projected_bar,), skill_name="Snipe")
+    monkeypatch.setattr(session, "_cursor_position", lambda: projected_opt.point)
+    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda frame: ((695, 218, 44),))
+    session._verify_aimed_attack(projected_shot, rect, None)
+
+    monkeypatch.setattr(vision_score_scene, "overhead_bars", lambda frame: ((480, 216, 44), (495, 220, 44)))
+    with pytest.raises(session._Stop):
+        session._verify_aimed_attack(direct_shot, rect, None)
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    mask = np.zeros((576, 960), np.uint8)
+    zones = SimpleNamespace(forbidden=mask, waypoint_mask=mask, attack_mask=mask)
+    monkeypatch.setattr(vision_io_core, "ground_label_at", lambda f, pt: pt == (480, 204))
+    monkeypatch.setattr(vision_io_core, "waypoint_destination", lambda f, pt: pt == (520, 204))
+    scene = Scene("field", bars=((480, 180, 40), (520, 180, 40), (592, 180, 40)), zones=zones, frame=frame)
+    pool = options(scene, {"mouse_right": "Ice_Shot", "skill_8": "Fire_Arrow", "mouse_left": "Freezing_Mark"})
+    assert not any(c.point in ((480, 204), (520, 204)) for c in pool)
+    assert any(c.keys == ("skill_8",) and c.point == (592, 204) for c in pool)
+
+
+def test_clear_aim_handles_right_boundary_attack_mask_without_numpy_global():
+    frame = np.zeros((576, 960, 3), np.uint8)
+    empty = np.zeros((576, 960), np.uint8)
+    atk = np.zeros((576, 960), np.uint8)
+    bot = SimpleNamespace(
+        build_interaction_zones_bgr=lambda f: SimpleNamespace(forbidden=empty, waypoint_mask=empty, attack_mask=atk),
+        ground_label_at=lambda f, pt: False,
+        waypoint_destination=lambda f, pt: False,
+    )
+    assert session._score_aim_safe(bot, frame, (595, 240), False, None) == (True, "")
+    atk[240, 595] = 255
+    with pytest.raises(session._Stop) as exc:
+        session._clear_aim(bot, frame, (595, 240))
+    assert exc.value.code == "aim_forbidden_zone"
+
+
 def test_channel_can_shorten_renewal_lease_but_never_extend_it():
     hold=dict(attack="channel:R",direction="left",owner="a"*32,seq=1,leaseMs=95)
     assert session._valid_vision_hold_params(hold)
