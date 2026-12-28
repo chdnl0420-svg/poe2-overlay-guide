@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -115,6 +116,8 @@ class ScoreRun:
         self.last_action = ""
         self._previous_ui = None
         self._start_landmark = self._ready_since = self._hub_delay = self._hub_distance = None
+        self._frontier_clusters = []
+        self._active_cluster = None
         self._atlas_since = None
         self._atlas_checked_view = None
         self._uninserted_setup_bonus = 0.
@@ -494,6 +497,7 @@ class ScoreRun:
     def _score_route(self, previous, scene, zone, now):
         balance,self._route_balance=self._route_balance,0.
         if (not previous or previous.zone!=zone or previous.screen!="field" or scene.screen!="field"
+                or (self._start_landmark and self._start_landmark != self.landmark_key)
                 or zone in self.book.cleared
                 or "tab_map_visible" not in previous.signals or "tab_map_visible" not in scene.signals
                 or previous.captured-self.last_danger<2. or not previous.captured<=self.ack_time<now
@@ -1067,6 +1071,50 @@ class ScoreRun:
         self.enemy_seen = -10.
         self.was_open.clear()
 
+    def _make_landmark(self, key):
+        lm = Landmark()
+        lm.best = self.book.closest.get(key)
+        if key in self._landmark_rebased and not key.endswith(("/supply", "/vendor", "/entry")) and key != self.book.private_hub:
+            lm._anchored = True
+        else:
+            self._landmark_rebased.add(key)
+        return lm
+
+    @staticmethod
+    def _same_corridor(cluster, offset, remaining):
+        if cluster["last"] is None:
+            return False
+        if (math.dist(cluster["last"], offset) <= 65
+                and (cluster["last_rem"] is None or remaining is None or abs(remaining - cluster["last_rem"]) <= 85)):
+            return True
+        ref = cluster["best_offset"] if cluster["best_offset"] is not None else cluster["last"]
+        na, nb = math.hypot(*offset), math.hypot(*ref)
+        return na > 48. and nb > 48. and (offset[0] * ref[0] + offset[1] * ref[1]) >= .85 * na * nb
+
+    def _select_frontier_cluster(self, zone, goal_id, offset, remaining):
+        if goal_id is not None:
+            key = f"{zone}/frontier/{goal_id}"
+            found = next((c for c in self._frontier_clusters if c["key"] == key), None)
+            if found is None:
+                found = {"key": key, "landmark": self._make_landmark(key),
+                         "best_offset": offset, "last": offset, "last_rem": remaining}
+                self._frontier_clusters.append(found)
+            return found
+        if (self._active_cluster in self._frontier_clusters
+                and (self._same_corridor(self._active_cluster, offset, remaining) or math.hypot(*offset) <= 48.)):
+            return self._active_cluster
+        found = next((c for c in reversed(self._frontier_clusters) if self._same_corridor(c, offset, remaining)), None)
+        if found is not None:
+            return found
+        sector = int(round(math.atan2(offset[1], offset[0]) / (math.pi / 4))) % 8 if math.hypot(*offset) > 0. else 0
+        key = f"{zone}/frontier/open/{sector}"
+        found = next((c for c in self._frontier_clusters if c["key"] == key), None)
+        if found is None:
+            found = {"key": key, "landmark": self._make_landmark(key),
+                     "best_offset": offset, "last": offset, "last_rem": remaining}
+            self._frontier_clusters.append(found)
+        return found
+
     def _observe_enemy(self, frame, now, bar=...):
         if bar is ...:
             bar = health_bar(frame)
@@ -1119,6 +1167,8 @@ class ScoreRun:
             self.vitality = Vitality()
             self.zone = zone
             self.reader.frontier = None
+            self._frontier_clusters = []
+            self._active_cluster = None
             self.last_enemy = None
             self.last_attack = -10.
             self.xp_floor = self.xp_confirm = None
@@ -1265,12 +1315,17 @@ class ScoreRun:
                     signals.add("supplied")
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
         evading = field and captured-self.last_danger<2.
+        cluster = None
         if field and scene.goal_id == "boss_retry":
             key = f"{zone}/boss_retry/{round(self.survey.boss_death_stamp * 1000)}"
-        elif field and scene.goal_id is not None:
-            key=f"{zone}/frontier/{scene.goal_id}"
+        elif field and (scene.goal_id is not None or (
+                scene.offset is not None
+                and not (self.survey.boss_world is not None and self.landmark_key.startswith(zone + "/boss_retry/")))):
+            cluster = self._select_frontier_cluster(zone, scene.goal_id, scene.offset, scene.remaining)
+            key = cluster["key"]
         elif field and self.landmark_key.startswith(zone+"/frontier/"):
-            key=self.landmark_key
+            cluster = self._active_cluster
+            key = self.landmark_key
         elif field and self.survey.boss_world is not None and self.landmark_key.startswith(zone + "/boss_retry/"):
             key = self.landmark_key
         if self._hub_distance and (zone!=self.book.private_hub or deaths or
@@ -1281,13 +1336,14 @@ class ScoreRun:
             self._hub_target_best.pop(key, None)
             if not self.landmark_key or self.landmark_key.split("/")[0]!=zone:
                 self.policy.begin_area()
-            self.landmark = Landmark()
-            self.landmark_key = key
-            self.landmark.best = self.book.closest.get(key)
-            if key in self._landmark_rebased and not key.endswith(("/supply", "/vendor", "/entry")) and key != self.book.private_hub:
-                self.landmark._anchored = True
+            if cluster is not None:
+                self.landmark = cluster["landmark"]
+                if cluster is not self._active_cluster:
+                    self.landmark.observe(None)
             else:
-                self._landmark_rebased.add(key)
+                self.landmark = self._make_landmark(key)
+            self.landmark_key = key
+        self._active_cluster = cluster
         if field and self.pending and self.pending.zone == zone and self.pending.screen == scene.screen:
             old = self.landmark.previous
             if ((old and scene.offset and 5 <= np.linalg.norm(np.subtract(old,scene.offset)) < 64)
@@ -1300,11 +1356,16 @@ class ScoreRun:
         self._hub_allow_recovery = prev_hub_best is None or hub_dist <= prev_hub_best - 4.
         boss_gap = field and key.startswith(zone + "/boss_retry/") and scene.goal_id != "boss_retry"
         frontier_missing = (field and scene.goal_id is None and key.startswith(zone + "/frontier/")
-                            and (scene.offset is None or scene.remaining is None))
+                            and scene.offset is None)
         if evading or boss_gap or frontier_missing:
             progress=self.landmark.observe(None)
         else:
             progress=self.landmark.observe(scene.offset,scene.remaining)
+            if cluster is not None and scene.offset is not None:
+                cluster["last"] = scene.offset
+                cluster["last_rem"] = scene.remaining
+                if progress > 0 or cluster["best_offset"] is None:
+                    cluster["best_offset"] = scene.offset
         if (progress and zone and self.pending and self.pending.zone == zone
                 and scene.screen == self.pending.screen
                 and (field or (scene.screen == "hideout" and self._hub_allow_recovery) or scene.screen == "town")):
@@ -1409,6 +1470,8 @@ class ScoreRun:
             self.ui_actions["return"]=self.ui_actions.pop("early_exit")
         if atlas and scene.screen=="field" and zone in self.book.cleared:
             scene=replace(scene,signals=scene.signals+("map_cleared",),offset=None,remaining=None,goal_id=None)
+        elif atlas and scene.screen=="field" and self.book.is_overtime(zone) and "map_overtime" not in scene.signals:
+            scene=replace(scene,signals=scene.signals+("map_overtime",))
         if deaths:
             self.ui_actions.pop("revive",None)
             self.revive_due=False
@@ -1612,8 +1675,8 @@ class ScoreRun:
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
         elif (scene.screen in self.interface.screens and scene.screen != "hideout") or (
-                scene.screen == "field" and "map_cleared" in scene.signals and not scene.bars
-                and "boss_visible" not in scene.signals and scene.targets):
+                scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
+                and not scene.bars and "boss_visible" not in scene.signals and scene.targets):
             ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
             adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
         profile = scene.screen=="field" and isinstance(controls,dict)

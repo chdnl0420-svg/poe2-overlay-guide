@@ -228,6 +228,13 @@ class Expedition:
         values = complete or (baseline if len(baseline)>=2 else [])
         return sum(values)/len(values) if values else None
 
+    def is_overtime(self, zone=None):
+        zone = self.zone if zone is None else zone
+        if not zone or zone != self.unfinished or zone in self.cleared:
+            return False
+        mean = self.mean_duration()
+        return mean is not None and self.play_seconds.get(zone, 0.) > mean
+
     def record_time(self, zone, elapsed):
         if (not zone or zone!=self.unfinished or zone in self.cleared or zone not in self.play_seconds
                 or not 0<elapsed<=2.8):

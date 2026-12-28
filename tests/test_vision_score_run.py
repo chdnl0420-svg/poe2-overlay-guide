@@ -3366,3 +3366,131 @@ def test_cleared_map_stops_explore_charges_clear_linger_and_credits_portal_on_fi
                                  ((run._name(c), c.duration) for c in ring_opts))
     assert adj and adj[0][ring_idx] > adj[0][ring_move_idx]
     run.close()
+
+
+def test_open_frontier_ignores_stale_zone_closest_and_rebases_on_65px_jump(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "open-frontier-floor")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 1)
+    frame = np.zeros((576, 960, 3), np.uint8)
+    zone = "MapCaldera:1442393770"
+    run.book.closest[zone] = 56.95
+    run.book.closest[f"{zone}/frontier/open/4"] = 56.95
+    run._landmark_rebased.add(zone)
+
+    def step(t, offset, remaining):
+        sc = Scene("field", life=1., offset=offset, remaining=remaining, goal_id=None, signals=("tab_map_visible",))
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_left",))
+        run.ack(offer, True, t + .03)
+
+    step(1., (-401., 17.), 401.)
+    assert run.landmark_key.startswith(f"{zone}/frontier/open")
+    assert run.landmark.best == 401.
+    step(2., (-350., 17.), 350.)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    step(3., (-430., 17.), 430.)
+    assert not run.last_rewards.get("approach")
+    step(4., (-370., 17.), 370.)
+    assert not run.last_rewards.get("approach")
+    step(5., (-340., 17.), 340.)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    step(6., (420., 0.), 420.)
+    assert not run.last_rewards.get("approach")
+    assert run.landmark.best == 420.
+    step(7., (390., 0.), 390.)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    step(8., (-400., 17.), 400.)
+    assert not run.last_rewards.get("approach")
+    step(9., (-370., 17.), 370.)
+    assert not run.last_rewards.get("approach")
+    run.close()
+
+
+def test_open_frontier_long_evading_retreat_and_opposite_corridor_travel_never_proliferate_or_farm(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "open-frontier-finite")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 1)
+    frame = np.zeros((576, 960, 3), np.uint8)
+    zone = "MapCaldera:999"
+    run.book.closest[zone] = 56.95
+
+    def step(t, offset, remaining=None):
+        sc = Scene("field", life=1., offset=offset, remaining=remaining, goal_id=None, signals=("tab_map_visible",))
+        offer = run.offer(frame, scene=sc, captured=t, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_left",))
+        run.ack(offer, True, t + .03)
+
+    step(1., (-200., 0.), 200.)
+    step(2., (-150., 0.), 150.)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    west_key = run.landmark_key
+    run.last_danger = 2.8
+    step(3., (-370., 0.), 370.)
+    assert not run.last_rewards.get("approach")
+    run.last_danger = -10.
+    step(6., (-320., 0.), 320.)
+    assert run.landmark_key == west_key
+    assert not run.last_rewards.get("approach")
+    step(6.5, (-155., 0.), 155.)
+    assert not run.last_rewards.get("approach")
+    step(7., (-140., 0.), 140.)
+    assert run.last_rewards.get("approach", 0.) > 0.
+
+    step(8., (230., 0.), 230.)
+    assert not run.last_rewards.get("approach")
+    step(9., (35., 0.), 35.)
+    assert not run.last_rewards.get("approach")
+    step(10., (-395., 0.), 395.)
+    assert run.landmark_key == west_key
+    assert not run.last_rewards.get("approach")
+    step(11., (-345., 0.), 345.)
+    assert not run.last_rewards.get("approach")
+    step(12., (0., 220.), 220.)
+    assert not run.last_rewards.get("approach")
+    step(13., (0., 170.), 170.)
+    assert run.last_rewards.get("approach", 0.) > 0.
+    assert len(run._frontier_clusters) <= 8
+    run.close()
+
+
+def test_overtime_map_isolates_early_exit_poison_and_converges_to_return_while_preserving_normal_early_exit(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import features, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "overtime-return-conv")
+    run.book.private_hub = "HideoutShrine:1"
+    run.book.cleared.update(("MapPrev:1", "MapPrev:2"))
+    run.book.seen.update(("MapPrev:1", "MapPrev:2", "MapOver:1", "MapNorm:1"))
+    run.book.play_seconds.update({"MapPrev:1": 100., "MapPrev:2": 100., "MapOver:1": 105., "MapNorm:1": 50.})
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_down", "move_left", "move_right")
+    ring_scene = Scene("field", (Target("button", (752, 523)), Target("ring", (500, 220))), life=1.)
+    ring_opts = options(ring_scene, bounds)
+    ring_idx = next(i for i, o in enumerate(ring_opts) if o.label == "ring" and o.duration == .58)
+    move_idx = next(i for i, o in enumerate(ring_opts) if o.keys == ("move_right",))
+
+    run.book.zone = run.book.unfinished = "MapNorm:1"
+    run.book.kind = "combat"
+    monkeypatch.setattr(run.policy, "choose", lambda *a: ring_idx)
+    norm_offer = run.offer(frame, scene=ring_scene, captured=1., zone="MapNorm:1", kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert "map_overtime" not in norm_offer.signals
+    x_inc, a_inc = features(frame, ring_scene, ring_opts, [0.] * 96, None)
+    for _ in range(10):
+        run.policy.update(x_inc, a_inc[ring_idx], -2.25, x_inc, a_inc)
+    run.ack(norm_offer, True, 1.03)
+    run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=2., zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert run.last_rewards.get("early_exit") == -2.25
+
+    run.book.zone = run.book.unfinished = "MapOver:1"
+    run.book.kind = "combat"
+    over_offer = run.offer(frame, scene=ring_scene, captured=10., zone="MapOver:1", kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert "map_overtime" in over_offer.signals
+    over_scene = Scene("field", ring_scene.targets, life=1., signals=("map_overtime",))
+    x_over, a_over = features(frame, over_scene, ring_opts, [0.] * 96, None)
+    assert not np.array_equal(a_inc[ring_idx], a_over[ring_idx])
+    probs = run.policy.probabilities(x_over, a_over)
+    assert probs[ring_idx] > .01
+
+    run.ack(over_offer, True, 10.03)
+    run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=11., zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert run.last_rewards.get("overtime_return") == pytest.approx(.3)
+    assert "early_exit" not in run.last_rewards
+    adj = run.interface.estimate("field", ("map_overtime",), ("button", "ring"), ((run._name(c), c.duration) for c in ring_opts))
+    assert adj and adj[0][ring_idx] > adj[0][move_idx]
+    run.close()

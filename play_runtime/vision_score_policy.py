@@ -37,8 +37,11 @@ class InterfaceValue:
 
     @staticmethod
     def _state_key(screen, signals, labels):
-        if screen == "field" and "map_cleared" in signals:
-            return screen, frozenset(("map_cleared",)), frozenset(labels)
+        if screen == "field":
+            if "map_cleared" in signals:
+                return screen, frozenset(("map_cleared",)), frozenset(labels)
+            if "map_overtime" in signals:
+                return screen, frozenset(("map_overtime",)), frozenset(labels)
         return screen, frozenset(signals), frozenset(labels)
 
     def observe(self,row):
