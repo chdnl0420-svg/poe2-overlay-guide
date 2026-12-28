@@ -973,7 +973,37 @@ class Reader:
             self.ocr.close()
             self.ocr = None
 
-    def _covered_atlas_tree(self, frame):
+    def _covered_atlas_tree(self, frame, *, rows_4x=None, close=None):
+        if close is not None:
+            from .vision_atlas_progress import _VETO, _passive_or_refund_header
+
+            raw_rows = list(rows_4x) if rows_4x is not None else self.region(frame, (420, 1, 540, 36), 4.)
+            normalized = [("".join(r["text"].lower().split()), r) for r in raw_rows]
+            if any(
+                _passive_or_refund_header(r)
+                or _VETO.search(t) is not None
+                or any(token in t for token in ("패시브", "캐릭터", "반환", "passive", "refund"))
+                for t, r in normalized
+            ):
+                return None
+            matches = [
+                r
+                for t, r in normalized
+                if re.sub(r"^[^가-힣]+", "", t) in ("틀라스스킬", "라스스킬", "스스킬")
+                and 20 <= r["x"] <= 95
+                and 6 <= r["y"] <= 24
+            ]
+            if len(matches) != 1:
+                return None
+            r = matches[0]
+            x0 = max(220, 420 + r["x"] - 190)
+            x1 = min(505, 420 + r["x"] + 2)
+            if x1 <= x0:
+                return None
+            tooltip = frame[28:172, x0:x1]
+            if tooltip.size == 0 or (cv2.cvtColor(tooltip, cv2.COLOR_BGR2GRAY) < 45).mean() < .65:
+                return None
+            return Scene("atlas_tree", (Target("close", close),), signals=("atlas_close_ready", "covered_title"))
         rows = self.region(frame, (410, 1, 540, 36), 3.)
         normalized = [("".join(r["text"].lower().split()), r) for r in rows]
         if any(token in t for t, _ in normalized for token in ("패시브", "캐릭터", "반환", "passive", "refund")):
@@ -1104,8 +1134,8 @@ class Reader:
             from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
             top_chrome = _detect_atlas_top_chrome(frame, 576, 960)
             if top_chrome:
-                title = "".join("".join(row["text"].split()).lower()
-                                for row in self.region(frame, (420,1,540,36), 4.))
+                title_rows = self.region(frame, (420,1,540,36), 4.)
+                title = "".join("".join(row["text"].split()).lower() for row in title_rows)
                 if title in ("순간이동", "waypoint", "teleport"):
                     return self.waypoint(frame, cursor)
                 if title=="아틀라스스킬" and kind=="hideout" and private_hub:
@@ -1115,9 +1145,9 @@ class Reader:
                 if title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
                     obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                     return self.atlas(frame, obs, cursor)
-                if (kind == "hideout" and private_hub
-                        and _close_button(frame, (585, 5, 632, 43)) is None):
-                    covered = self._covered_atlas_tree(frame)
+                if kind == "hideout" and private_hub:
+                    close = _close_button(frame, (585, 5, 632, 43))
+                    covered = self._covered_atlas_tree(frame, rows_4x=title_rows, close=close)
                     if covered is not None:
                         return covered
             if kind == "hideout" and private_hub:

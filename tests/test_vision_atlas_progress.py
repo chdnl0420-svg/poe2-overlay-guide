@@ -424,3 +424,65 @@ def test_covered_atlas_tree_title_and_close_button_stay_observable_without_false
 
     reader.close()
 
+
+def test_left_covered_atlas_tree_title_with_close_button_recovers_without_extra_ocr_or_passive_false_positives(monkeypatch):
+    from play_runtime import vision_score_scene as vision, vision_atlas_mapping as mapping
+
+    frame = np.full((576, 960, 3), 92, np.uint8)
+    frame[28:172, 290:472] = 18
+    reader = vision.Reader()
+    reader.bind(frame, frame, 1.)
+    monkeypatch.setattr(mapping, "_detect_atlas_top_chrome", lambda *args: True)
+    monkeypatch.setattr(mapping, "_detect_inventory_panel_header", lambda *a, **k: False)
+    monkeypatch.setattr(vision, "_close_button", lambda _f, box=None: (600, 16) if box == (585, 5, 632, 43) else None)
+
+    rows_4x = [row("'라스 스킬", 48, 12, 54, 12)]
+    ocr_calls = []
+
+    def region(_f, box, scale):
+        ocr_calls.append((box, scale))
+        if box == (420, 1, 540, 36) and scale == 4.:
+            return list(rows_4x)
+        return []
+
+    monkeypatch.setattr(reader, "region", region)
+    observed = reader.read(frame, "hideout", "", None, False, False, private_hub=True)
+    assert observed is not None
+    assert observed.screen == "atlas_tree"
+    assert observed.targets == (vision.Target("close", (600, 16)),)
+    assert set(observed.signals) == {"atlas_close_ready", "covered_title"}
+    assert ocr_calls.count(((420, 1, 540, 36), 4.)) == 1
+    assert ((410, 1, 540, 36), 3.) not in ocr_calls
+
+    choice_labels = {(c.kind, c.label) for c in vision.options(observed, ())}
+    assert choice_labels == {("wait", ""), ("click", "close"), ("panel", "close_atlas_tree")}
+    assert reader.static_hub_screen(frame, "hideout", private_hub=True, raw=frame) == "atlas_tree"
+
+    for suffix in ("틀라스 스킬", "'라스 스킬", "스 스킬"):
+        rows_4x[:] = [row(suffix, 48, 12, 54, 12)]
+        sc = reader.read(frame, "hideout", "", None, False, False, private_hub=True)
+        assert sc is not None and sc.screen == "atlas_tree" and sc.targets == (vision.Target("close", (600, 16)),)
+
+    bright = frame.copy()
+    bright[28:172, 290:472] = 95
+    rows_4x[:] = [row("'라스 스킬", 48, 12, 54, 12)]
+    assert reader.read(bright, "hideout", "", None, False, False, private_hub=True) is None
+
+    for bad_rows in (
+        [row("패시브 스킬", 48, 12, 60, 12)],
+        [row("'시브 스킬", 48, 12, 54, 12)],
+        [row("스킬", 48, 12, 34, 12)],
+        [row("아틀라스 반환", 48, 12, 62, 12)],
+        [row("'라스 스킬", 48, 12, 54, 12), row("패시브", 20, 12, 24, 12)],
+        [row("'라스 스킬", 48, 12, 54, 12), row("반환", 20, 12, 20, 12)],
+        [row("'라스 스킬", 10, 12, 54, 12)],
+        [row("'라스 스킬", 48, 30, 54, 12)],
+        [row("'라스 스킬", 48, 12, 54, 12), row("틀라스 스킬", 48, 12, 58, 12)],
+    ):
+        rows_4x[:] = bad_rows
+        assert reader.read(frame, "hideout", "", None, False, False, private_hub=True) is None
+        assert reader.static_hub_screen(frame, "hideout", private_hub=True, raw=frame) is None
+
+    reader.close()
+
+

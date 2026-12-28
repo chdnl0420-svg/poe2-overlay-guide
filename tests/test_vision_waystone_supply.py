@@ -116,7 +116,8 @@ def test_verified_shortage_keeps_other_observed_interactions_in_private_hub(tmp_
     floor = Scene("hideout",(Target("device",(410,315)),Target("stash",(308,278))),inventory_closed=True)
     def inspect(scene,t,private=True):
         return mod.observe_supply_scene(supply,reader,f,scene,None,"",private,ZONE,t)
-    assert inspect(stash,1.).targets == stash.targets
+    first_stash = inspect(stash,1.)
+    assert first_stash.targets == stash.targets and "supply_empty_t1" in first_stash.signals
     assert "supply_empty_t1" in inspect(stash,2.).signals
     assert inspect(floor,3.).targets == floor.targets
     assert "supply_check_device" in inspect(floor,3.5).signals
@@ -143,9 +144,10 @@ def test_chat_veto_is_only_resolved_by_an_identified_personal_map_tab_and_stash_
     monkeypatch.setattr(mod,"_bag_stock",lambda *a:(0,41,()))
     def see(t,obs=stash):
         return mod.observe_supply_scene(s,reader,f,obs,None,"채팅 입력창",True,ZONE,t)
-    assert see(1.).targets == (close,)
-    verified=see(2.)
+    verified=see(1.)
     assert "supply_empty_tier" in verified.signals and verified.targets==(close,)
+    second=see(2.)
+    assert "supply_empty_tier" in second.signals and second.targets==(close,)
     assert see(3.,Scene("hideout",inventory_closed=True)) is None
     assert see(4.,Scene("vendor")) is None
     f[420:422,10:346]=157
@@ -781,5 +783,35 @@ def test_single_t1_bag_waystone_caches_tile_stamp_and_preserves_stash_close_on_c
     assert mod._bag_stock(reader, frame, point, 1, supply)[:2] == (1, 59)
     supply.tier = 2
     assert not supply.bag_readings
+
+
+def test_single_frame_empty_device_and_stash_immediately_switch_to_vendor_supply(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod, vision_score_scene as sc
+    from play_runtime.vision_score_scene import Scene, Target
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    reader = SimpleNamespace(frame=f, original=f, region=lambda *a: [])
+    supply = WaystoneSupply(tmp_path)
+    monkeypatch.setattr(mod, "stash_t1_count", lambda _: 0)
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 42, ()))
+    monkeypatch.setattr(mod, "doryani_target", lambda *a: (681, 71))
+    monkeypatch.setattr(sc, "landmark_offset", lambda *a: (120, -40))
+
+    atlas = Scene("atlas", (Target("close", (600, 20)), Target("node", (376, 192))), signals=("selected", "slot_empty", "bag_unmarked"))
+    stash = Scene("stash", (Target("close", (294, 35)),), signals=("personal", "bag_unmarked"))
+    floor = Scene("hideout", (Target("device", (410, 315)), Target("stash", (308, 278))), inventory_closed=True)
+
+    mod.observe_supply_scene(supply, reader, f, atlas, None, "", True, ZONE, 1.0)
+    assert supply.device_at == 1.0
+
+    stash_obs = mod.observe_supply_scene(supply, reader, f, stash, (294, 35), "", True, ZONE, 2.0)
+    assert supply.stash_at == 2.0
+    assert "supply_empty_t1" in stash_obs.signals
+
+    hideout_obs = mod.observe_supply_scene(supply, reader, f, floor, None, "", True, ZONE, 2.5)
+    assert "supply_seek_vendor" in hideout_obs.signals
+    assert Target("supply_vendor", (681, 71)) in hideout_obs.targets
 
 

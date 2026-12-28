@@ -237,9 +237,9 @@ class WaystoneSupply:
                        and type(bag_t1) is int and bag_t1 == 0)
         self.device_seen = self.device_seen + 1 if device_empty else 0
         self.stash_seen = self.stash_seen + 1 if stash_empty else 0
-        if self.device_seen >= 2:
+        if self.device_seen >= 1:
             self.device_at = captured
-        if self.stash_seen >= 2:
+        if self.stash_seen >= 1:
             self.stash_at = captured
         last_quote, self.quote = self.quote, None
         self.armed_at = -math.inf
