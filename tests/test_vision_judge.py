@@ -254,6 +254,72 @@ def test_review_clock_uses_receipt_day_without_moving_the_request_charge(batch,m
     assert state["review_outcomes"]=={tomorrow.isoformat():{"saved":{"model_unknown":1,"last_response_at":at}}}
 
 
+@pytest.mark.parametrize("kind",["attack","strafing","stationary","wrong_way","unconfirmed","no_drop","switched","contradiction","seen","no_cursor","pending_attack","support","resume_approved","repeated_pair","stale_pending"])
+def test_saved_compact_bar_measures_the_same_target_and_verified_strafing(batch,monkeypatch,kind):
+    from play_runtime import vision_io_core
+    root,folder,request=batch
+    before,after=["frames/frame_%08d.jpg"%i for i in (0,1)]
+    for name,w in [(before,126),(after,126 if kind=="no_drop" else 99)]:
+        frame=cv2.imread(str(folder/name))
+        frame[9:24,395:565]=20
+        frame[11,395:565]=190
+        frame[13:24,395:395+w]=(15,20,150)
+        start=466 if kind=="switched" and name==after else 430
+        frame[16:21,start:start+40]=208
+        assert cv2.imwrite(str(folder/name),frame,[cv2.IMWRITE_JPEG_QUALITY,96])
+    keys=["mouse_right"] if kind=="attack" else ["move_left","mouse_right"]
+    row=dict(frame=before,after=after,segment=1,t=1.,actions=keys,cursor=[.5,.35],right_slot=None)
+    if kind=="no_cursor":
+        row["cursor"]=None
+    if kind=="support":
+        from play_runtime import skill_bar
+        row["right_slot"]=5
+        monkeypatch.setattr(skill_bar,"identify",lambda *_:"Barrage")
+    rows=[row]
+    if kind=="repeated_pair":
+        rows.append(dict(row,t=8.,cursor=None))
+    (folder/"manifest.jsonl").write_text("\n".join(map(json.dumps,rows)))
+    if kind in ("seen","pending_attack","stale_pending"):
+        images=[judge._jpeg(judge._image(folder,name)[1]) for name in (before,after)]
+        digest=hashlib.sha256(judge._category(row).encode()+b"".join(images)).hexdigest()
+        ledger=dict(days={},done={},seen={digest:True})
+        if kind in ("pending_attack","stale_pending"):
+            attack=hashlib.sha256(b"attack"+b"".join(images)).hexdigest()
+            ledger=dict(days={},done={},seen={},votes={attack:[-.5,None]})
+            if kind=="stale_pending":
+                ledger["reward_guard"]=dict(v=1,last_t=1.,last_emitted_t=1.)
+        (root/"vision_judge.json").write_text(json.dumps(ledger))
+    dx=0 if kind=="stationary" else -12 if kind=="wrong_way" else 12
+    monkeypatch.setattr(vision_io_core,"estimate_background_shift_vec",lambda a,b:(dx,0,abs(dx)))
+    verdict={"unconfirmed":"unknown","contradiction":"failure"}.get(kind,"success")
+    request.return_value=(verdict,2,"none")
+    if kind=="repeated_pair":
+        request.side_effect=[("success",2,"none"),("success",2,"walk")]
+    if kind=="resume_approved":
+        marker=root/"vision_judge.enabled"
+        def pause(*args):
+            marker.unlink()
+            return request.return_value
+        request.side_effect=pause
+        assert run(root)["accepted"]==0
+        marker.touch()
+    counts=run(root)
+    if kind in ("seen","pending_attack","stale_pending"):
+        assert not request.called
+        if kind=="stale_pending":
+            assert not counts["pending"]
+        assert counts["accepted"]==0
+        return
+    assert request.call_count==1
+    if kind in ("attack","strafing","resume_approved","repeated_pair"):
+        assert counts["accepted"]==1
+        assert "before 126 px, after 99 px" in request.call_args.args[1]
+        saved=json.loads((root/"vision_feedback/api_sample/manifest.jsonl").read_bytes())
+        assert saved["actions"]==keys and 0<saved["reward"]<=1
+    else:
+        assert not counts["accepted"] and not (root/"vision_feedback").exists()
+
+
 def test_evasion_votes(batch):
     root, folder, request = batch
     path = folder / "manifest.jsonl"

@@ -171,6 +171,9 @@ def _masked_image(frame, read_bar=None):
             or ((gray < 26).mean(axis=1) > .93).sum() >= 14):
         raise ValueError
     bar = (read_bar or _bar)(frame)
+    if bar is None and read_bar is None:
+        from .vision_score_run import compact_health_bar
+        bar = compact_health_bar(frame)
     masked = np.zeros_like(frame)
     masked[96:448, 448:704] = frame[96:448, 448:704]
     if bar:
@@ -246,8 +249,18 @@ def _bar(frame):
     bars = [(x, y, w, h) for x, y, w, h, area in stats
             if y >= 17 and w >= 77 and 3 <= h <= 23 and area >= .8*w*h]
     if not bars:
-        boss_bars = [(x, y, w, h) for x, y, w, h, area in stats
-                     if 8 <= y < 17 and x < 80 and w >= 20 and 10 <= h <= 20 and area >= .8*w*h]
+        # Both wide boss frames have a fixed rim. Their red fill can shrink on all four edges.
+        top,edge,below,base,bottom = frame[[7,8,9,27,28],323:637].mean(axis=(1,2))
+        framed = edge-top>22 and edge-below>14 and base-bottom>12
+        boss_bars = []
+        for x,y,w,h,area in stats:
+            if not (8<=y<17 and x<80 and w>=20 and 10<=h<=20):
+                continue
+            origin = 19 if x<30 else 39
+            if framed and abs(x-origin)<=2 and 10<=y<=13 and 24<=y+h<=30 and area>=.70*w*h:
+                boss_bars.append((origin,11,x+w-origin,15))
+            elif area>=.8*w*h:
+                boss_bars.append((x,y,w,h))
         if not boss_bars:
             return None
         if len(boss_bars) != 1:
@@ -268,6 +281,29 @@ def _bar(frame):
     if not 50 <= name.sum() <= 1100 or x >= 200:
         raise ValueError("unknown target")
     return (int(x), int(y), int(h)), name, int(w)
+
+
+def _review_category(row, category, before, after, a, b):
+    if (not category.endswith(" while attacking") or not row.get("cursor") or not a or not b
+            or a[0] != b[0] or a[1].shape != b[1].shape or a[2]-b[2] < 4
+            or np.count_nonzero(a[1] ^ b[1]) > .05 * min(a[1].sum(), b[1].sum())):
+        return category
+    keys = row["actions"]
+    offense = "attack" if "mouse_right" in keys or "attack" in keys else "skill"
+    slot = row.get("right_slot") if "mouse_right" in keys else None
+    if offense == "skill":
+        slot = next(int(k[6:]) for k in keys if k.startswith("skill_"))
+    if slot is not None:
+        from . import skill_bar
+        if skill_bar.identify(before, slot) not in ("Snipe", "Ice_Shot"):
+            return category
+    from .vision_io_core import estimate_background_shift_vec
+    x = int("move_left" in keys) - int("move_right" in keys)
+    y = int("move_up" in keys) - int("move_down" in keys)
+    dx,dy,length = estimate_background_shift_vec(before,after)
+    if length >= 2. and dx*x+dy*y > .5*length*math.hypot(x,y):
+        return offense
+    return category
 
 
 def _credited_actions(category, row):
@@ -499,7 +535,8 @@ def _process(root, cancel, counts, budget):
             row = json.loads(line, object_pairs_hook=_unique)
             before, first, a = _image(folder, row["frame"])
             category = _category(row, before)
-            _, second, b = _image(folder, row["after"])
+            after, second, b = _image(folder, row["after"])
+            review_as = _review_category(row, category, before, after, a, b)
             if np.array_equal(first, second):
                 raise ValueError
         except OSError:
@@ -521,19 +558,32 @@ def _process(root, cancel, counts, budget):
             done[token] = True
             continue
         images = [_jpeg(first), _jpeg(second)]
-        digest = hashlib.sha256(category.encode() + b"".join(images)).hexdigest()
-        if stale:
-            if digest not in votes or digest in seen or digest in errors:
-                continue
-            counts["pending"] += 1
+        source_digest = hashlib.sha256(category.encode() + b"".join(images)).hexdigest()
+        digest = source_digest
+        if review_as != category:
+            alternate = hashlib.sha256(review_as.encode() + b"".join(images)).hexdigest()
+            vote = votes.get(alternate)
+            resume = isinstance(vote,list) and len(vote)==3 and vote[2]==token
+            if resume or not any(source_digest in group for group in (seen,errors,votes)):
+                category,digest = review_as,alternate
+        combined = digest != source_digest
+        if stale and (digest not in votes or digest in seen or digest in errors):
+            continue
         if digest in seen:
-            done[token] = True
+            done[token] = seen[source_digest] = True
             counts["pending"] -= 1
             continue
         if digest in errors:
             continue
         if digest in votes:
             cached = votes[digest]
+            # A pending stationary attack and a moving attack can have identical masked images.
+            if isinstance(cached, list) and len(cached) == 3:
+                if not combined or cached[2] != token:
+                    continue
+                cached = cached[:2]
+            elif combined:
+                continue
             reward, evasion = cached if isinstance(cached, list) else (cached, None)
             if category in _OPPORTUNITIES and (reward is None or reward >= 0):
                 del votes[digest]
@@ -543,7 +593,8 @@ def _process(root, cancel, counts, budget):
                 del votes[digest]
                 counts["accepted"] += 1
             done[token] = seen[digest] = True
-            counts["pending"] -= 1
+            if not stale:
+                counts["pending"] -= 1
             save()
             continue
         if state.get("retry", 0) > time.time() or datetime.date.today().isoformat() != day:
@@ -565,7 +616,7 @@ def _process(root, cancel, counts, budget):
             break
         # Reserve before sending, including timeouts and interrupted requests.
         days[day] = budget["spent"] = used + 1
-        errors[digest] = True
+        errors[digest] = errors[source_digest] = True
         save()
         if not _enabled(root, cancel) or os.path.lexists(root / "vision_stopped.json"):
             break
@@ -600,9 +651,12 @@ def _process(root, cancel, counts, budget):
             save()
             break
         del errors[digest]
+        if combined:
+            errors.pop(source_digest,None)
+            seen[source_digest]=True
         state.update(failures=0, retry=0)
         counts["judged"] += 1
-        if category in _OPPORTUNITIES and outcome == "success":
+        if (category in _OPPORTUNITIES and outcome == "success") or (combined and outcome == "failure"):
             outcome = "unknown"
         if category in ("attack", "skill") and outcome == "success":
             if (not a or not b or a[0] != b[0]
@@ -629,7 +683,7 @@ def _process(root, cancel, counts, budget):
             _note_response(state, received, "saved", "model_unknown" if vote[0]=="unknown" else "validation_rejected")
         else:
             _note_response(state, received, "saved", "score_ready")
-            votes[digest] = [reward, evasion]
+            votes[digest] = [reward, evasion, token] if combined else [reward, evasion]
             save()
             if not _enabled(root, cancel):
                 break

@@ -34,6 +34,10 @@ def health_bar(frame):
         wide = None
     if wide is not None:
         return wide
+    return compact_health_bar(frame)
+
+
+def compact_health_bar(frame):
     pixels = frame[13:24, 395:565].astype(np.int16)
     blue, green, red = pixels.transpose(2, 0, 1)
     text = (pixels.min(axis=2) >= 84) & (pixels.max(axis=2) - pixels.min(axis=2) < 72)
@@ -109,11 +113,12 @@ class ScoreRun:
         self.last_rewards = {}
         self.last_action = ""
         self._previous_ui = None
-        self._start_landmark = self._ready_since = self._hub_delay = None
+        self._start_landmark = self._ready_since = self._hub_delay = self._hub_distance = None
         self._timed_frame = None
         self.captures = {}
         self.last_enemy = None
         self.last_danger = -100.
+        self._route_balance=0.
         self.moved = False
         self.start_position = 0j
         self.approved = self.rejected = 0
@@ -354,6 +359,12 @@ class ScoreRun:
             self._heal_limit=self._healed_to
             return min(0.,change)
         gain=min(scene.life,self._heal_limit)-self._healed_to
+        if self._need_baseline:
+            if "life_confirmed" in scene.signals and gain>0:
+                self._healed_to=scene.life
+                self._need_baseline=False
+                self._healing=True
+            return 0.
         if gain>=.08:
             self._healing=True
         if "life_confirmed" not in scene.signals:
@@ -361,9 +372,10 @@ class ScoreRun:
         end=scene.life==1.
         if end:
             self.ui_actions.pop("recovery",None)
-        minimum=.08 if self._healed_to==offer.life else 0. if end else .035
+        minimum=.08 if self._first_gain else 0. if end else .035
         if not self._healing or gain<=0 or gain<minimum:
             return 0.
+        self._first_gain=False
         self._healed_to+=gain
         if offer is self.pending:
             return gain
@@ -379,8 +391,9 @@ class ScoreRun:
                 self.ui_actions["recovery"]=(offer,now,None)
                 self._healed_to=offer.life
                 self.vitality.debt=0.
-                verified={"life_confirmed","flask_liquid"}.issubset(offer.signals)
-                self._heal_limit=min(1.,offer.life+(self._life_lost if verified else 0.))
+                self._need_baseline="life_confirmed" not in offer.signals
+                self._first_gain=True
+                self._heal_limit=min(1.,offer.life+(self._life_lost if "flask_liquid" in offer.signals else 0.))
                 self._healing=False
         if (offer.zone and offer.zone==self.book.private_hub and offer.screen=="hideout"
                 and offer.action.kind in ("click","panel")):
@@ -458,6 +471,37 @@ class ScoreRun:
                 self.destination = None
         return self.book.private_hub == zone
 
+    def _score_route(self, previous, scene, zone, now):
+        balance,self._route_balance=self._route_balance,0.
+        if (not previous or previous.zone!=zone or previous.screen!="field" or scene.screen!="field"
+                or previous.goal_id is None or previous.goal_id!=scene.goal_id or zone in self.book.cleared
+                or "tab_map_visible" not in previous.signals or "tab_map_visible" not in scene.signals
+                or previous.captured-self.last_danger<2. or not previous.captured<=self.ack_time<now
+                or now-previous.captured>2.8):
+            return
+        if self.rewards.get("explore") and self.rewards.get("approach"):
+            self.rewards.pop("loop",None)
+        if previous.remaining is None or scene.remaining is None or not previous.state[-3] or scene.offset is None:
+            return
+        delta=scene.remaining-previous.remaining
+        displacement=np.linalg.norm(np.rint(previous.state[-2:]*160.)-scene.offset)
+        if abs(delta)>85. or displacement>65.:
+            return
+        self._route_balance=balance
+        if displacement<3. or abs(delta)<4.:
+            return
+        if delta<0:
+            if self.rewards.get("explore"):
+                self.rewards.pop("loop",None)
+            refund=min(balance,-delta*.14/85.)
+            if refund>0:
+                self.rewards["route_recovered"]=refund
+                self._route_balance-=refund
+        elif not self.rewards.keys()-{"map_overtime"}:
+            loss=min(delta*.14/85.,.065*(now-self.ack_time))
+            self.rewards["route_loss"]=-loss
+            self._route_balance+=loss
+
     def _score_hub_motion(self,previous,scene,zone,now):
         prior,self._hub_delay=self._hub_delay,None
         if (not zone or zone!=previous.zone or zone!=self.book.private_hub
@@ -469,6 +513,8 @@ class ScoreRun:
         start=np.rint(previous.state[-2:]*160.)
         shift=np.linalg.norm(start-scene.offset)
         if shift>=65. or (previous.action.kind!="play" and shift>=4.) or "repeat_view" in self.ui_actions:
+            if shift>=4.:
+                self._hub_distance=None
             return
         balance,since=0.,now
         if prior:
@@ -485,6 +531,26 @@ class ScoreRun:
             balance=min(.3,balance-self.rewards.get("delay",0.))
         if balance>0:
             self._hub_delay=self.landmark_key,scene.offset,since,balance
+        if self.landmark_key==zone:
+            return
+        # Charge only the observed setback beyond the time cost already assessed.
+        cost,started=0.,now
+        if self._hub_distance:
+            key,end,at,paid=self._hub_distance
+            if key==self.landmark_key and 0<now-at<=30. and np.linalg.norm(start-end)<4.:
+                cost,started=paid,at
+        amount=min(.3,abs(progress)/120.)
+        if progress<=-4.:
+            loss=amount+self.rewards.get("delay",0.)
+            if loss>0:
+                self.rewards["detour"]=-loss
+                cost=min(1.,cost+loss)
+        elif progress>=4.:
+            recovered=min(cost,amount-self.rewards.get("approach",0.)-self.rewards.get("regained",0.))
+            if recovered>0:
+                self.rewards["recovered_distance"]=recovered
+                cost-=recovered
+        self._hub_distance=(self.landmark_key,scene.offset,started,cost) if cost>0 else None
 
     def _score_visit(self, scene, zone, now, deaths, scores):
         visit=self.ui_actions.get("repeat_view")
@@ -908,7 +974,8 @@ class ScoreRun:
         self.interrupt()
 
     def interrupt(self):
-        self._hub_delay=None
+        self._hub_delay=self._hub_distance=None
+        self._route_balance=0.
         self.ui_actions.pop("recovery",None)
         self.ui_actions.pop("repeat_view",None)
         self._previous_ui = self._map_walls = self._timed_frame = None
@@ -1131,6 +1198,9 @@ class ScoreRun:
             key=self.landmark_key
         elif field and self.survey.boss_world is not None and self.landmark_key.startswith(zone + "/boss_retry/"):
             key = self.landmark_key
+        if self._hub_distance and (zone!=self.book.private_hub or deaths or
+                (scene.screen=="hideout" and (key!=self._hub_distance[0] or "tab_map_visible" not in scene.signals))):
+            self._hub_distance=None
         if key != self.landmark_key:
             if not self.landmark_key or self.landmark_key.split("/")[0]!=zone:
                 self.policy.begin_area()
@@ -1331,6 +1401,7 @@ class ScoreRun:
         if holding:
             return None
         self.cut_short = False
+        self._score_route(previous if atlas and not deaths else None,scene,zone,captured)
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
             if (not terminal and scene.screen == previous.screen == "field" and atlas

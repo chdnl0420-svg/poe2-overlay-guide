@@ -42,6 +42,24 @@ class TestV413BossBarDetection(unittest.TestCase):
         self.assertEqual(hb90[2], 339)
         self.assertEqual(hb65[2], 238)
 
+    def test_framed_boss_meter_ignores_left_edge_jitter_but_not_a_missing_title(self):
+        for start in (19,39):
+            hdr=[]
+            for dx,top in ((0,11),(1,12),(-1,10)):
+                frame=_make_boss_bar_frame(0)
+                frame[8,320:640]=78
+                frame[27,320:640]=62
+                frame[top:26,269+start+dx:269+start+210]=(24,28,150)
+                frame[15:21,440:520:2]=(72,132,205)
+                hdr.append(_bar(frame))
+            for anchor,name,width in hdr:
+                self.assertEqual(anchor,(start,11,15))
+                self.assertEqual(width,210)
+                np.testing.assert_array_equal(name,hdr[0][1])
+            frame[15:21,440:520:2]=(24,28,150)
+            with self.assertRaises(ValueError):
+                _bar(frame)
+
     def test_negative_frames_never_trigger_false_positive_boss_bar(self) -> None:
         empty = np.full((576, 960, 3), 24, np.uint8)
         self.assertIsNone(health_bar(empty))
@@ -98,6 +116,25 @@ class TestV413BossBarDetection(unittest.TestCase):
                 run.ack(d1, True, 10.1)
                 run.attack_confirmed(10.1)
                 run._observe_enemy(f65, 10.5)
+                self.assertNotIn("confirmed_target",d1.signals)
+                self.assertFalse(run.rewards["damage"])
+
+                # The bar alone is insufficient. Replay the same drop with a localized body.
+                from play_runtime.vision_score_scene import options
+                from dataclasses import replace
+                run.interrupt()
+                point=(525,168)
+                run.focus=SimpleNamespace(boss_point=point,observe=lambda *a:(None,("boss_visible",)))
+                controls=dict.fromkeys(bound,"")
+                controls["mouse_right"]="Ice_Shot"
+                choices=options(replace(scene,boss_point=point),controls)
+                aim=next(i for i,c in enumerate(choices) if c.keys==("mouse_right",))
+                run.policy.rng=SimpleNamespace(choice=lambda count,p:aim)
+                hit=run.offer(f90,scene=scene,captured=12.,zone="MapCaldera:50",
+                              kind="combat",atlas=True,deaths=0,bound=controls)
+                self.assertIn("confirmed_target",hit.signals)
+                run.ack(hit,True,12.1)
+                run._observe_enemy(f65,12.5)
                 self.assertGreater(run.rewards["damage"], 0.0)
             finally:
                 run.close()

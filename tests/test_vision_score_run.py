@@ -622,6 +622,34 @@ def test_healing_requires_prior_loss_and_survives_only_short_verified_gaps(tmp_p
     assert sum(r["scores"]["life"] for r in gains)==pytest.approx(expected)
 
 
+@pytest.mark.parametrize("case",["delayed","small_onset","only_one","unknown_charge","hurt","late","no_loss","weak"])
+def test_missed_life_digit_requires_two_later_readings_and_only_verified_gain(tmp_path,monkeypatch,case):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"readback")
+    frame=np.full((576,960,3),26,np.uint8)
+    def sample(t,life,use=False,numeric=True):
+        labels=("life_confirmed",) if numeric else ()
+        scene=Scene("field",life=life,signals=labels+(("flask_liquid",) if case!="unknown_charge" else ()))
+        index=next(i for i,c in enumerate(options(scene,("flask",))) if c.keys==("flask",)) if use else 0
+        monkeypatch.setattr(run.policy,"choose",lambda *args:index)
+        p=run.offer(frame,scene=scene,zone="MapA:1",kind="combat",atlas=True,deaths=0,
+                    captured=t,bound=("flask",))
+        run.ack(p,True,t+(.275 if use else .03))
+    if case!="no_loss":
+        sample(1.,1.)
+        sample(2.,.666)
+    sample(3.,.342,True,False)
+    base=.39 if case=="small_onset" else .5
+    sample(3.92,base)
+    sample(5.04,.37 if case=="hurt" else base,False,False)
+    final={"small_onset":.5,"weak":.54}.get(case,.648)
+    sample(8.22 if case=="late" else 6.12,final,False,case!="only_one")
+    run.close()
+    gains=[r for r in map(json.loads,run.log_path.read_bytes().splitlines()) if r["scores"].get("life",0)>0]
+    assert all(r["captured"]==3. and r["action"]=="flask" for r in gains)
+    assert sum(r["scores"]["life"] for r in gains)==pytest.approx({"delayed":.148,"small_onset":.11}.get(case,0.))
+
+
 @pytest.mark.parametrize("hurt",[False,True,"two_hits","after_expiry"])
 def test_partial_recovery_expiry_cannot_credit_the_next_action(tmp_path,monkeypatch,hurt):
     from play_runtime.vision_score_scene import options
@@ -1004,6 +1032,60 @@ def test_hub_motion_only_refunds_recorded_time_cost_near_same_landmark(tmp_path,
     assert run.totals["regained"]==pytest.approx({"roundtrip":-loss,"idle":-2*loss}.get(case,0.))
     assert run.totals["regained"]+run.totals["delay"]<=1e-8
     assert not run.totals["approach"]
+    run.close()
+
+
+@pytest.mark.parametrize("case",["roundtrip","panel","jump","map_lost","expired","rebase","different","focus","baseline","timer","late"])
+def test_verified_hub_distance_recovery_is_limited_to_paid_reversals(tmp_path,monkeypatch,case):
+    run=ScoreRun(tmp_path,FakeEncoder(),"hub-distance")
+    hub=run.book.private_hub=run.book.zone="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.closest[hub+"/supply"]=88.
+    f=np.zeros((576,960,3),np.uint8)
+    def step(t,y,stage="supply",tab=True):
+        flags=("tab_map_visible",) if tab else ()
+        if stage=="supply":
+            flags+=("bag_unmarked",)
+        if stage=="shop":
+            flags+=("supply_seek_vendor",)
+        obj=Scene("hideout",signals=flags,inventory_closed=True,offset=(0,y),supply_offset=(0,y))
+        monkeypatch.setattr(run.policy,"choose",lambda *args:1)
+        p=run.offer(f,scene=obj,captured=t,zone=hub,kind="hideout",atlas=False,deaths=0,bound=("move_up","move_down"))
+        run.ack(p,True,t+.035)
+        return p
+    stage="normal" if case=="baseline" else "supply"
+    step(1.,90,stage)
+    end=166 if case=="jump" else 114
+    step(2.,end,stage)
+    if case in ("jump","baseline"):
+        assert not run.totals["detour"]
+        run.close()
+        return
+    assert sum(run.last_rewards.values())==pytest.approx(-.2)
+    assert -.2<=run.last_rewards["detour"]<0
+    if case=="focus":
+        run.recover(hub,2.13,"focus_lost")
+        step(2.5,end)
+    if case in ("panel","expired","rebase"):
+        monkeypatch.setattr(run.policy,"choose",lambda *args:0)
+        pane=Scene("atlas_tree",(Target("close",(580,28)),))
+        p=run.offer(f,scene=pane,captured=2.85,zone=hub,kind="hideout",atlas=False,deaths=0,bound=())
+        run.ack(p,True,2.9)
+        step(35. if case=="expired" else 4.,end+16 if case=="rebase" else end)
+    if case=="timer":
+        step(3.,end)
+    at={"roundtrip":4.,"map_lost":4.,"different":4.,"expired":36.}.get(case,5.)
+    step(at,90,"shop" if case=="different" else stage,case!="map_lost")
+    if case in ("map_lost","different"):
+        assert run._hub_distance is None
+        step(5.,end)
+        step(6.,90)
+    if case in ("roundtrip","panel","timer"):
+        assert run.totals["recovered_distance"]>0
+    else:
+        assert not run.totals["recovered_distance"]
+    assert run.totals["recovered_distance"]+run.totals["detour"]<=1e-8
+    assert sum(run.totals.values())<=1e-8
     run.close()
 
 
@@ -2272,6 +2354,63 @@ def test_new_observations_prompt_a_fresh_choice_without_prescribing_attack(tmp_p
     hit=step(run,1.92,Scene("field",life=.70,bars=monster.bars))
     assert hit is not None and hit.action.kind=="wait"
     assert run.last_rewards["life"]<0
+    run.close()
+
+
+@pytest.mark.parametrize("mode",["steady","combat","changed","lag","rejoin","no_map","unconfirmed"])
+def test_field_route_settles_only_verified_time_and_never_pays_for_cycles(tmp_path,monkeypatch,mode):
+    run=ScoreRun(tmp_path,FakeEncoder(),"route")
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    frame=np.zeros((576,960,3),np.uint8)
+    def take(at,x,distance,goal=1,bars=()):
+        flags=() if mode=="no_map" else ("tab_map_visible",)
+        s=Scene("field",life=1.,offset=(x,-168),remaining=distance,goal_id=goal,signals=flags,bars=bars)
+        p=run.offer(frame,scene=s,zone="MapCliff:1",kind="combat",atlas=True,deaths=0,
+                    captured=at,bound=("move_up",))
+        run.ack(p,True,at+.03)
+    take(1.,163,240.)
+    if mode=="rejoin":
+        run.interrupt()
+    t=5. if mode=="lag" else 2.
+    take(t,163 if mode=="unconfirmed" else 218,297.,goal=2 if mode=="changed" else 1,
+         bars=((342,230,49),) if mode=="combat" else ())
+    if mode=="steady":
+        assert -.14<=run.last_rewards["route_loss"]<0
+        take(t+1,163,240.)
+        assert run.last_rewards["route_recovered"]>0
+        assert sum(run.totals.values())<=1e-6
+        take(t+2,150,225.)
+        assert not run.last_rewards.get("route_recovered") and run.last_rewards["approach"]>0
+    else:
+        assert not run.totals["route_loss"]
+    run.close()
+
+
+@pytest.mark.parametrize("cost,progress,penalty",[(240.,0.,False),(None,.05,False),(None,0.,True),(321.,0.,True)])
+def test_repeat_cost_requires_no_verified_recovery_during_the_same_hold(tmp_path,monkeypatch,cost,progress,penalty):
+    run=ScoreRun(tmp_path,FakeEncoder(),"crossing")
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    def take(t,x,remaining):
+        scene=Scene("field",life=1.,signals=("tab_map_visible",),goal_id=1,offset=(x,-168),remaining=remaining)
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=scene,zone="MapCliff:1",kind="combat",
+                         atlas=True,deaths=0,captured=t,bound=("move_up",))
+    run.ack(take(1.,218,297.),True,1.05)
+    run.rewards.update({"loop":-.14,"explore":.09})
+    if progress:
+        run.rewards["approach"]=progress
+    take(2.,163,cost)
+    assert ("loop" in run.last_rewards)==penalty and run.last_rewards["explore"]==.09
+    run.close()
+
+
+def test_route_change_preceding_acknowledgment_never_earns_credit(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"late-signal")
+    run.ack_time=3.
+    scene=Scene("field",life=1.,goal_id=2,offset=(150,0),remaining=200.,signals=("tab_map_visible",))
+    old=SimpleNamespace(zone="MapA:7",screen="field",goal_id=2,captured=1.,
+                        state=np.array([1.,.75,0.]),remaining=170.,signals=scene.signals)
+    run._score_route(old,scene,"MapA:7",2.)
+    assert not run.rewards and not run._route_balance
     run.close()
 
 
