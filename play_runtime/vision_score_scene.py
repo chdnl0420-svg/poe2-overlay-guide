@@ -878,6 +878,7 @@ class Reader:
         self.supply_sample=self.supply_baseline=None
         self.return_label = ""
         self.missing_mark = False
+        self._tooltip_seen = None
         self.empty_frame = None
 
     def observe_marks(self,frame,points):
@@ -1323,31 +1324,53 @@ class Reader:
                     break
         return Scene("stash",tuple(targets),signals=("personal","bag_unmarked"))
 
-    def item_tier(self, frame, cursor):
-        x,y = cursor
-        center = min(max(x,137),frame.shape[1]-137)
-        band = frame[8:y-8,center-68:center+68].max(axis=2).astype(np.float32)
-        candidates = np.flatnonzero((band.mean(axis=1)>45) & (band.std(axis=1)<16))
-        ranked=[]
+    def _tooltip_box(self, frame, cursor):
+        x, y = cursor
+        if y <= 24 or frame.shape[1] < 274:
+            return None
+        center = min(max(x, 137), frame.shape[1] - 137)
+        band = frame[8:y-8, center-68:center+68].max(axis=2).astype(np.float32)
+        candidates = np.flatnonzero((band.mean(axis=1) > 45) & (band.std(axis=1) < 16))
+        ranked = []
         for line in candidates:
-            if line+17 >= len(band):
+            if line + 17 >= len(band):
                 continue
             body = band[line+4:line+19]
-            ink = np.count_nonzero(body>105)
-            if ink < 16 or (body<65).mean() < .38:
+            ink = np.count_nonzero(body > 105)
+            if ink < 16 or (body < 65).mean() < .38:
                 continue
-            contrast = band[line].mean()-np.median(body)
-            if contrast>0:
-                ranked.append((ink*contrast,int(line)))
+            contrast = band[line].mean() - np.median(body)
+            if contrast > 0:
+                ranked.append((ink * contrast, int(line)))
         if not ranked:
-            return 0
-        top = max(ranked)[1]+8
-        header_box = (center-137,top-3,center+137,min(top+46,y))
+            return None
+        top = max(ranked)[1] + 8
+        return (center - 137, top - 3, center + 137, min(top + 46, y))
+
+    def _tooltip_scan(self, frame, cursor):
+        header_box = self._tooltip_box(frame, cursor)
+        if not header_box:
+            self._tooltip_seen = False
+            return None
         rows = self.region(frame, header_box, 4.)
         title_pattern = re.compile(r"(?:경로석\s*(?:\(|\d+\s*등급)|waystone\s*(?:\(|tier\s*\d+))", re.I)
         titles = [r for r in rows if title_pattern.search(r["text"]) or _tooltip_tier_hint(r["text"]) is not None]
-        if len(titles)!=1:
+        has_waystone = bool(titles) or any("경로석" in r["text"] or "waystone" in r["text"].lower() for r in rows)
+        self._tooltip_seen = (len(titles) == 0 and any(r["text"].strip() for r in rows) and not has_waystone)
+        return header_box, rows, titles, title_pattern
+
+    def _has_non_waystone_tooltip(self, frame, cursor):
+        self._tooltip_scan(frame, cursor)
+        return bool(self._tooltip_seen)
+
+    def item_tier(self, frame, cursor):
+        scan = self._tooltip_scan(frame, cursor)
+        if not scan:
             return 0
+        header_box, rows, titles, title_pattern = scan
+        if len(titles) != 1:
+            return 0
+        x, y = cursor
         lines = [row["text"] for row in rows]
         tier = waystone_tier(lines)
         if tier > 1:
@@ -1378,8 +1401,8 @@ class Reader:
                 if (len(row) == 1 and waystone_tier(row + native_levels) == 1
                         and waystone_tier(lines + native + row) == 1):
                     return 1
-        cx=center-137+header["x"]+round(header["w"]/2)
-        cy=top-3+header["y"]+round(header["h"]/2)
+        cx=header_box[0]+header["x"]+round(header["w"]/2)
+        cy=header_box[1]+header["y"]+round(header["h"]/2)
         raw=self.original
         sx,sy=raw.shape[1]/960.,raw.shape[0]/576.
         if cy+30>=y or cx<77 or cx+77>=960:
@@ -1392,9 +1415,9 @@ class Reader:
     def _matches_desired_tier(self, tier):
         return type(self.desired_tier) is int and 1 <= self.desired_tier <= 16 and tier == self.desired_tier
 
-    def _bag_candidates(self, frame, points, cursor):
+    def _bag_candidates(self, frame, points, cursor, layout_key=None):
         points = tuple(dict.fromkeys(points))
-        layout = self.desired_tier, points
+        layout = (self.desired_tier, points) if layout_key is None else (self.desired_tier, layout_key)
         if layout != self._bag_tier_layout:
             self._bag_tiers.clear()
             self._bag_tier_layout = layout
@@ -1405,12 +1428,14 @@ class Reader:
             mark = tile.tobytes()
             known = self._bag_tiers.get((x,y))
             if cursor and abs(cursor[0]-x)<8 and abs(cursor[1]-y)<8:
+                self._tooltip_seen = None
                 tier = self.item_tier(frame,(x,y))
                 if self._matches_desired_tier(tier):
                     self._bag_tiers.pop((x,y),None)
                     targets.append(Target("stone",(x,y)))
                     continue
-                if tier:
+                if tier or self._tooltip_seen is True or (
+                        self._tooltip_seen is None and self._has_non_waystone_tooltip(frame,(x,y))):
                     self._bag_tiers[(x,y)] = now, mark
                     continue
                 self._bag_tiers.pop((x,y),None)
@@ -1481,17 +1506,22 @@ class Reader:
                     signals.append("slot_empty")
                 stamps = stamped_cells(self.original) if self.frame is frame else ()
                 self.observe_marks(frame,stamps)
-                points = list(stamps or ())
-                for candidate in map(_pixel,obs.unidentified_slots):
-                    x,y = candidate
-                    if (650 <= x < 906 and 316 <= y < 463
-                            and all(abs(x-u)>=8 or abs(y-v)>=8 for u,v in points)):
-                        points.append(candidate)
-                points = tuple((x,y) for x,y in points if 650 <= x < 906 and 316 <= y < 463)
-                bag = self._bag_candidates(frame,points,cursor)
-                targets.extend(bag)
-                if stamps and points and not bag and set(stamps).issubset(points):
-                    signals.append("bag_tier_mismatch")
+                stamp_points = tuple((x,y) for x,y in (stamps or ()) if 650 <= x < 906 and 316 <= y < 463)
+                slot_points = tuple((x,y) for x,y in map(_pixel,obs.unidentified_slots)
+                                    if 650 <= x < 906 and 316 <= y < 463)
+                bag = self._bag_candidates(frame,stamp_points,cursor,stamp_points) if stamp_points else []
+                if bag:
+                    targets.extend(bag)
+                else:
+                    fallback = list(stamp_points)
+                    for x, y in slot_points:
+                        if all(abs(x-u)>=8 or abs(y-v)>=8 for u,v in fallback):
+                            fallback.append((x, y))
+                    fallback = tuple(fallback)
+                    bag = self._bag_candidates(frame,fallback,cursor,stamp_points if stamp_points else None)
+                    targets.extend(bag)
+                    if stamps and fallback and not bag and set(stamps).issubset(fallback):
+                        signals.append("bag_tier_mismatch")
         else:
             targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes
                            if n.reachable and not n.completed and .12 < n.y < .79)

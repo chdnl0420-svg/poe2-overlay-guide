@@ -268,3 +268,71 @@ def test_departure_discards_old_availability_without_losing_pending_receipt(tmp_
     assert run.supply.stash_at < 0 and run.supply.device_at < 0 and run.supply.quote is None
     assert run.supply.pending and run.supply.path.exists()
     run.close()
+
+
+def test_atlas_uses_only_stamped_cells_when_available_ignoring_gear_slots(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch, desired=1)
+    monkeypatch.setattr(mod, "stamped_cells", lambda *_: ((668, 357),))
+    obs.unidentified_slots = tuple(
+        (0.74 + 0.025 * c, 0.58 + 0.05 * row) for row in range(3) for c in range(5)
+    )[:14]
+    idle = r.atlas(f, obs, None)
+    assert [(t.name, t.point) for t in idle.targets if t.name in ("unread", "stone")] == [
+        ("unread", (668, 357))
+    ]
+    monkeypatch.setattr(r, "item_tier", lambda *_: 1)
+    hovered = r.atlas(f, obs, (668, 357))
+    assert [(t.name, t.point) for t in hovered.targets if t.name in ("unread", "stone")] == [
+        ("stone", (668, 357))
+    ]
+
+
+def test_atlas_falls_back_to_unidentified_slots_when_stamps_empty_or_all_wrong_tier(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch, desired=1)
+    monkeypatch.setattr(mod, "stamped_cells", lambda *_: ())
+    obs.unidentified_slots = ((0.72, 0.68),)
+    assert mod.Target("unread", (691, 392)) in r.atlas(f, obs, None).targets
+
+    r2, f2, obs2 = atlas_reader(monkeypatch, desired=1)
+    cells = ((678, 390), (701, 390))
+    monkeypatch.setattr(mod, "stamped_cells", lambda *_: cells)
+    obs2.unidentified_slots = ((0.81, 0.65),)
+    monkeypatch.setattr(r2, "item_tier", lambda *_: 3)
+    first = r2.atlas(f2, obs2, cells[0])
+    assert [t.point for t in first.targets if t.name == "unread"] == [cells[1]]
+    second = r2.atlas(f2, obs2, cells[1])
+    assert "bag_tier_mismatch" not in second.signals
+    assert [t.point for t in second.targets if t.name == "unread"] == [
+        (round(0.81 * 960), round(0.65 * 576))
+    ]
+
+
+def test_atlas_fallback_caches_confirmed_non_waystone_tooltip_only_when_tooltip_box_visible(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch, desired=1)
+    monkeypatch.setattr(mod, "stamped_cells", lambda *_: ())
+    obs.unidentified_slots = ((0.72, 0.68),)
+    monkeypatch.setattr(r, "region", lambda *a: [{"text": "두꺼운 톱날 양손 검", "x": 10, "y": 5, "w": 80, "h": 14}])
+    r.atlas(f, obs, (691, 392))
+    assert mod.Target("unread", (691, 392)) in r.atlas(f, obs, None).targets
+
+    f[180:182, 590:790] = (100, 120, 155)
+    f[188:197, 653:732:2] = 171
+    hovered = r.atlas(f, obs, (691, 392))
+    assert not any(t.point == (691, 392) for t in hovered.targets)
+    later = r.atlas(f, obs, None)
+    assert not any(t.point == (691, 392) for t in later.targets)
+
+    f[390, 691] = (200, 210, 220)
+    changed = r.atlas(f, obs, None)
+    assert mod.Target("unread", (691, 392)) in changed.targets
+
+
+def test_atlas_fallback_does_not_cache_waystone_tooltip_missing_level_as_non_waystone(monkeypatch):
+    r, f, obs = atlas_reader(monkeypatch, desired=1)
+    monkeypatch.setattr(mod, "stamped_cells", lambda *_: ())
+    obs.unidentified_slots = ((0.72, 0.68),)
+    f[180:182, 590:790] = (100, 120, 155)
+    f[188:197, 653:732:2] = 171
+    monkeypatch.setattr(r, "region", lambda *a: [{"text": "경로석 (1등급)", "x": 10, "y": 5, "w": 80, "h": 14}])
+    r.atlas(f, obs, (691, 392))
+    assert mod.Target("unread", (691, 392)) in r.atlas(f, obs, None).targets
