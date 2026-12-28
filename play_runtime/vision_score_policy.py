@@ -318,8 +318,6 @@ class ScorePolicy:
                 allowed_actions.update(previous_action_dim)
             elif previous_action_dim is not None:
                 allowed_actions.add(previous_action_dim)
-                if previous_action_dim + 1 < self.action_dim:
-                    allowed_actions.add(previous_action_dim + 1)
             if action_width not in allowed_actions or action_width > self.action_dim:
                 raise ValueError("incompatible actions")
             def actions(matrix):

@@ -397,6 +397,17 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
         finally:
             resumed.close()
 
+    strict_dir = tmp_path / "strict_prev_dim"
+    old_five = ScorePolicy(strict_dir, 3, 5, seed=3)
+    s3 = np.array([.2, -.1, .4], np.float32)
+    a5 = np.eye(5, dtype=np.float32)
+    old_five.update(s3, a5[0], .5, s3, a5)
+    old_five.save()
+    with pytest.raises(ValueError):
+        ScorePolicy(strict_dir, 3, 7, previous_action_dim=4)
+    explicit_five = ScorePolicy(strict_dir, 3, 7, previous_action_dim=(4, 5))
+    assert explicit_five.updates == 1
+
     for sign in (1., -1.):
         pol = ScorePolicy(tmp_path / f"sign_{sign}", STATE_DIM, ACTION_DIM, seed=15,
                           group_by=action_groups, targets=TARGET_SLICE)

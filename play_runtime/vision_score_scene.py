@@ -956,7 +956,7 @@ class Reader:
     def _covered_atlas_tree(self, frame):
         rows = self.region(frame, (410, 1, 540, 36), 3.)
         normalized = [("".join(r["text"].lower().split()), r) for r in rows]
-        if any("패시브" in t or "캐릭터" in t or "passive" in t for t, _ in normalized):
+        if any(token in t for t, _ in normalized for token in ("패시브", "캐릭터", "반환", "passive", "refund")):
             return None
         matches = [
             r for t, r in normalized
@@ -973,6 +973,85 @@ class Reader:
         if tooltip.size == 0 or (cv2.cvtColor(tooltip, cv2.COLOR_BGR2GRAY) < 45).mean() < .65:
             return None
         return Scene("atlas_tree", (), signals=("atlas_close_ready", "covered_title"))
+
+    def static_hub_screen(
+        self,
+        frame,
+        kind,
+        *,
+        private_hub=False,
+        raw=None,
+        atlas_requested=False,
+        supply_active=False,
+    ):
+        if frame is None or getattr(frame, "shape", None) != (576, 960, 3) or kind not in ("hideout", "town"):
+            return None
+        allowed = {"waypoint"}
+        if kind == "hideout" and private_hub:
+            allowed.update(("atlas", "atlas_tree", "stash", "vendor", "vendor_dialog"))
+        saved = (
+            self.frame,
+            self.original,
+            self.captured,
+            self._title_read,
+            self._bag_tier_layout,
+            dict(self._bag_tiers),
+            self.missing_mark,
+            self.empty_frame,
+        )
+        raw_view = raw if raw is not None else (
+            self.original if frame is self.frame and self.original is not None else frame
+        )
+        try:
+            self.bind(frame, raw_view, None)
+            observed = self.read(frame, kind, "메뉴 또는 패널", None, False, False, private_hub=private_hub)
+            if observed is None and kind == "hideout" and private_hub:
+                chat_stash = self.read(frame, "hideout", "채팅 입력창", None, False, False, private_hub=True)
+                if chat_stash is not None and chat_stash.screen == "stash":
+                    observed = chat_stash
+            if kind == "hideout" and private_hub and atlas_requested:
+                from .vision_atlas_progress import AtlasProgress
+                probe = AtlasProgress()
+                probe.requested = True
+                panel_scene = probe.panel(self, frame, observed, None, "메뉴 또는 패널")
+                if panel_scene is not None and panel_scene.screen in allowed:
+                    return panel_scene.screen
+            if kind == "hideout" and private_hub and supply_active:
+                from . import inventory
+                from .vision_waystone_supply import _combined_shop, _dialog_rows
+                if _combined_shop(self, frame):
+                    return "vendor"
+                if inventory.vendor_open(frame, {"inventory"}):
+                    labeled = any(
+                        "".join(r["text"].split()).casefold() in ("도리아니", "doryani")
+                        for r in self.region(frame, (10, 14, 370, 110), 4.)
+                    )
+                    header = [r["text"].strip().lower() for r in self.region(frame, (56, 25, 280, 108), 4.)]
+                    purchase = (
+                        labeled
+                        and sum(bool(re.fullmatch(r"아이템\s*구매|구매|purchase items|buy items", t)) for t in header) == 1
+                        and not any(re.fullmatch(r"(?:아이템\s*)?판매|sell(?: items)?", t) for t in header)
+                    )
+                    if purchase:
+                        return "vendor"
+                if observed is None and _dialog_rows(self, frame):
+                    return "vendor_dialog"
+            if observed is not None and observed.screen in allowed:
+                return observed.screen
+            return None
+        finally:
+            (
+                self.frame,
+                self.original,
+                self.captured,
+                self._title_read,
+                self._bag_tier_layout,
+                bag_tiers,
+                self.missing_mark,
+                self.empty_frame,
+            ) = saved
+            self._bag_tiers.clear()
+            self._bag_tiers.update(bag_tiers)
 
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None):
         if detail == "채팅 입력창":

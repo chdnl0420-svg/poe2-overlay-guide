@@ -52,6 +52,15 @@ def _short_title(row):
     return _text(row)=="아틀라스스킬" and 420<=x<=540 and 0<=y<38
 
 
+def _passive_or_refund_header(row):
+    t = _text(row)
+    if "반환" in t or "refund" in t:
+        return True
+    if t.startswith(("아틀라", "atlas", "openatlas")):
+        return False
+    return any(token in t for token in ("패시브", "캐릭터", "passive"))
+
+
 def _boxes(contours):
     result = set()
     for contour in contours:
@@ -189,8 +198,7 @@ class AtlasProgress:
         observation=self.observe(frame,rows,cursor,short_title=bool(close))
         if not observation.tree_open:
             if (scene is not None and scene.screen == "atlas_tree" and "covered_title" in scene.signals
-                    and not any(_text(r) in {"패시브스킬트리", "캐릭터패시브트리", "passiveskilltree"}
-                                for r in header if r["y"] < 65)):
+                    and not any(_passive_or_refund_header(r) for r in header if r["y"] < 65)):
                 self._missing_since = None
                 return scene
             if scene is not None and scene.screen=="atlas" and "atlas" in scene.signals:
@@ -262,11 +270,7 @@ class AtlasProgress:
                   or (short_title and _short_title(r))]
         if (
             len(titles) != 1
-            or any(
-                _text(r) in {"패시브스킬트리", "캐릭터패시브트리", "passiveskilltree"}
-                for r in rows
-                if r["y"] < 65
-            )
+            or any(_passive_or_refund_header(r) for r in rows if r["y"] < 65)
             or frame is None
             or frame.shape != (576, 960, 3)
         ):

@@ -1860,13 +1860,60 @@ def test_hud_passes_real_plaza_measured_margins_and_blocks_loading_or_dark_death
     assert bot.is_active_ingame_hud_bgr(dark_death) is False
 
 
-def test_score_hub_static_frozen_screen_recovers_only_for_open_hub_panels(monkeypatch):
+def test_score_hub_static_frozen_screen_recovers_only_for_verified_score_hub_panels(tmp_path):
+    import cv2
     import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
     from types import SimpleNamespace
-    from play_runtime import vision_session, vision_score_scene, vision_atlas_mapping
+    from play_runtime import vision_session
     from play_runtime.vision_liveness import LivenessState
+    from play_runtime.vision_score_run import ScoreRun
 
-    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    font = ImageFont.truetype(r"C:\Windows\Fonts\malgunbd.ttf", 22)
+    inv_font = ImageFont.truetype(r"C:\Windows\Fonts\malgunbd.ttf", 26)
+
+    def put_korean(bgr, xy, text, color=(245, 228, 185), *, use_font=font):
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        pil = Image.fromarray(rgb)
+        ImageDraw.Draw(pil).text(xy, text, font=use_font, fill=color)
+        return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+
+    def paint_red_x(bgr, cx, cy):
+        bgr[cy - 7:cy + 8, cx - 7:cx + 8] = (18, 18, 28)
+        for d in range(-4, 5):
+            for ox in (-1, 0, 1):
+                bgr[cy + d, cx + d + ox] = (30, 42, 225)
+                bgr[cy + d, cx - d + ox] = (30, 42, 225)
+
+    def make_top_chrome_panel(title_text="", *, covered_atlas=False):
+        raw = np.full((1351, 2560, 3), 26, dtype=np.uint8)
+        raw[16:61, 1080:1462] = (52, 118, 158)
+        raw[16:61, 1080:1091] = (88, 195, 245)
+        raw[16:61, 1445:1462] = (88, 195, 245)
+        raw[68:110, 920:1640] = (35, 55, 75)
+        raw[68:110, 920:985] = (70, 150, 195)
+        raw[220:1020, 370:1620] = 48
+        if covered_atlas:
+            raw = put_korean(raw, (1215, 23), "아틀라")
+            raw[14:350, 1300:1820] = 14
+            frame = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+            return frame, raw
+        if title_text:
+            raw = put_korean(raw, (1218, 23), title_text)
+        frame = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+        paint_red_x(frame, 603, 16)
+        return frame, raw
+
+    def make_inventory_panel():
+        raw = np.full((1351, 2560, 3), 24, dtype=np.uint8)
+        raw[56:108, 1968:2310] = (42, 72, 98)
+        raw[56:108, 1968:2025] = (82, 185, 235)
+        raw[56:108, 2275:2310] = (82, 185, 235)
+        raw = put_korean(raw, (2068, 66), "소지품창", color=(242, 222, 175), use_font=inv_font)
+        frame = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+        paint_red_x(frame, 941, 36)
+        return frame, raw
+
     snap_frozen = SimpleNamespace(
         state=LivenessState.FROZEN_SCREEN,
         reason_code="frozen_world",
@@ -1877,34 +1924,117 @@ def test_score_hub_static_frozen_screen_recovers_only_for_open_hub_panels(monkey
         reason_code="game_hung",
         safe_for_window_calls=False,
     )
-    score_run = object()
 
-    state = {"chrome": False, "close": None, "inv": False}
-    monkeypatch.setattr(vision_atlas_mapping, "_detect_atlas_top_chrome", lambda *_a: state["chrome"])
-    monkeypatch.setattr(vision_score_scene, "_close_button", lambda *_a: state["close"])
-    monkeypatch.setattr(vision_atlas_mapping, "_detect_inventory_panel_header", lambda *_a, **_k: state["inv"])
+    run = ScoreRun(tmp_path, SimpleNamespace(), "static_hub_guard")
+    try:
+        run.book.private_hub = "HideoutShrine:1"
+        sentinel_frame = np.full((576, 960, 3), 7, dtype=np.uint8)
+        run.reader.bind(sentinel_frame, sentinel_frame, 12.5)
+        run.reader.missing_mark = True
+        run.atlas_progress.requested = False
+        run.atlas_progress._missing_since = 3.25
+        run.supply.last_frame = 9.0
 
-    assert vision_session._should_allow_score_hub_static_frozen_screen(
-        snap_frozen, score_run=score_run, zone_kind="hideout", frame=frame
-    ) is False
+        atlas_pair = make_top_chrome_panel("세계")
+        tree_pair = make_top_chrome_panel("아틀라스 스킬")
+        waypoint_pair = make_top_chrome_panel("순간이동")
+        covered_tree_pair = make_top_chrome_panel(covered_atlas=True)
+        stash_pair = make_inventory_panel()
+        floor_frame = np.full((576, 960, 3), 32, dtype=np.uint8)
 
-    for key, val in (("chrome", True), ("close", (604, 16)), ("inv", True)):
-        state = {"chrome": False, "close": None, "inv": False}
-        state[key] = val
-        for hub_kind in ("hideout", "town"):
+        for frame_img, raw_img in (atlas_pair, tree_pair, covered_tree_pair, stash_pair):
             assert vision_session._should_allow_score_hub_static_frozen_screen(
-                snap_frozen, score_run=score_run, zone_kind=hub_kind, frame=frame
+                snap_frozen, score_run=run, zone_kind="hideout", frame=frame_img,
+                zone="HideoutShrine:1", now=20.0, raw=raw_img,
             ) is True
+
+        for hub_kind, zone_id in (("hideout", "HideoutShrine:1"), ("hideout", "HideoutOther:9"), ("town", "TownAct3:1")):
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind=hub_kind, frame=waypoint_pair[0],
+                zone=zone_id, now=20.0, raw=waypoint_pair[1],
+            ) is True
+
+        for blocked_title in ("패시브 스킬", "매시보 스킬", "대시니 스길", "패시브 스킬 반환", "설정", ""):
+            b_frame, b_raw = make_top_chrome_panel(blocked_title)
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="hideout", frame=b_frame,
+                zone="HideoutShrine:1", now=20.0, raw=b_raw,
+            ) is False
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="town", frame=b_frame,
+                zone="TownAct3:1", now=20.0, raw=b_raw,
+            ) is False
+
+        assert vision_session._should_allow_score_hub_static_frozen_screen(
+            snap_frozen, score_run=run, zone_kind="hideout", frame=floor_frame,
+            zone="HideoutShrine:1", now=20.0, raw=floor_frame,
+        ) is False
+        for f_frame, f_raw in (atlas_pair, tree_pair, covered_tree_pair, stash_pair):
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="hideout", frame=f_frame,
+                zone="HideoutOther:9", now=20.0, raw=f_raw,
+            ) is False
         for non_hub in ("field", "combat", "unknown", ""):
             assert vision_session._should_allow_score_hub_static_frozen_screen(
-                snap_frozen, score_run=score_run, zone_kind=non_hub, frame=frame
+                snap_frozen, score_run=run, zone_kind=non_hub, frame=atlas_pair[0],
+                zone="HideoutShrine:1", now=20.0, raw=atlas_pair[1],
             ) is False
         assert vision_session._should_allow_score_hub_static_frozen_screen(
-            snap_frozen, score_run=None, zone_kind="hideout", frame=frame
+            snap_frozen, score_run=None, zone_kind="hideout", frame=atlas_pair[0],
+            zone="HideoutShrine:1", now=20.0, raw=atlas_pair[1],
         ) is False
         assert vision_session._should_allow_score_hub_static_frozen_screen(
-            snap_hung, score_run=score_run, zone_kind="hideout", frame=frame
+            snap_hung, score_run=run, zone_kind="hideout", frame=atlas_pair[0],
+            zone="HideoutShrine:1", now=20.0, raw=atlas_pair[1],
         ) is False
+
+        assert run.reader.frame is sentinel_frame
+        assert run.reader.original is sentinel_frame
+        assert run.reader.captured == 12.5
+        assert run.reader.missing_mark is True
+        assert run.atlas_progress.requested is False
+        assert run.atlas_progress._missing_since == 3.25
+        assert run.supply.last_frame == 9.0
+        assert run.book.private_hub == "HideoutShrine:1"
+
+        from play_runtime import vision_waystone_supply as supply_mod
+        orig_combined = supply_mod._combined_shop
+        orig_dialog = supply_mod._dialog_rows
+        try:
+            supply_mod._combined_shop = lambda *_a, **_k: True
+            supply_mod._dialog_rows = lambda *_a, **_k: ()
+            run.book.supplied = False
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="hideout", frame=floor_frame,
+                zone="HideoutShrine:1", now=20.0, raw=floor_frame,
+            ) is True
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="hideout", frame=floor_frame,
+                zone="HideoutOther:9", now=20.0, raw=floor_frame,
+            ) is False
+            run.book.supplied = True
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="hideout", frame=floor_frame,
+                zone="HideoutShrine:1", now=20.0, raw=floor_frame,
+            ) is False
+
+            supply_mod._combined_shop = lambda *_a, **_k: False
+            supply_mod._dialog_rows = lambda *_a, **_k: [dict(text="도리아니", x=10, y=10, w=30, h=10)]
+            run.book.supplied = False
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="hideout", frame=floor_frame,
+                zone="HideoutShrine:1", now=20.0, raw=floor_frame,
+            ) is True
+            run.book.supplied = True
+            assert vision_session._should_allow_score_hub_static_frozen_screen(
+                snap_frozen, score_run=run, zone_kind="hideout", frame=floor_frame,
+                zone="HideoutShrine:1", now=20.0, raw=floor_frame,
+            ) is False
+        finally:
+            supply_mod._combined_shop = orig_combined
+            supply_mod._dialog_rows = orig_dialog
+    finally:
+        run.close()
 
 
 

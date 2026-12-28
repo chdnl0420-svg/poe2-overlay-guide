@@ -342,6 +342,9 @@ def _should_allow_score_hub_static_frozen_screen(
     score_run,
     zone_kind: str,
     frame,
+    zone: str = "",
+    now: float = 0.0,
+    raw=None,
 ) -> bool:
     if live_snap is None or score_run is None or zone_kind not in ("hideout", "town"):
         return False
@@ -354,14 +357,10 @@ def _should_allow_score_hub_static_frozen_screen(
         and live_snap.safe_for_window_calls
     ):
         return False
-    from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
-    from .vision_score_scene import _close_button
-    return bool(
-        _detect_atlas_top_chrome(frame, 576, 960)
-        or _close_button(frame, (592, 8, 616, 26)) is not None
-        or _detect_inventory_panel_header(frame, 576, 960, client_y=False)
-        or _detect_inventory_panel_header(frame, 576, 960, client_y=True)
-    )
+    checker = getattr(score_run, "has_static_hub_ui", None)
+    if not callable(checker):
+        return False
+    return bool(checker(frame, zone_kind, zone=zone, now=now, raw=raw))
 
 
 def _write_atlas_worker_heartbeats(
@@ -7651,6 +7650,9 @@ def _play(
                             score_run=score_run,
                             zone_kind=_hub_zone_kind,
                             frame=frame,
+                            zone=str(getattr(zone_tracker, "instance_key", "") or ""),
+                            now=float(after or 0.0),
+                            raw=score_run.raw_frame if score_run is not None else None,
                         )
                         if in_static_wp_ui or in_static_atlas_ui or in_static_score_hub_ui:
                             release_held_inputs()

@@ -88,7 +88,8 @@ class ScoreRun:
         self.encoder = encoder
         self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups, targets=TARGET_SLICE,
-                                  previous_dim=PRE_MAP_STATE_DIM, previous_action_dim=PRE_BAR_ACTION_DIM)
+                                  previous_dim=PRE_MAP_STATE_DIM,
+                                  previous_action_dim=(PRE_BAR_ACTION_DIM, PRE_BAR_ACTION_DIM + 1))
         self.book = Expedition(folder)
         self.landmark = Landmark()
         self.landmark_key = ""
@@ -627,6 +628,31 @@ class ScoreRun:
     def is_private_hub(self, scene, zone):
         signals = getattr(scene, "signals", ()) or ()
         return (bool(zone) and zone == self.book.private_hub) or "personal" in signals
+
+    def has_static_hub_ui(self, frame, zone_kind, *, zone="", now=0., raw=None):
+        if zone_kind not in ("hideout", "town"):
+            return False
+        private = False
+        if zone_kind == "hideout" and zone and zone.lower().startswith("hideout"):
+            if self.book.private_hub == zone:
+                private = True
+            elif self.destination:
+                source, at = self.destination
+                if source and zone != source and 0 < now - at <= 20.:
+                    private = True
+        supply_active = bool(private and (self.needs_supply or self.supply.pending or self.supply.closing_shop))
+        atlas_requested = bool(private and self.atlas_progress.requested)
+        return (
+            self.reader.static_hub_screen(
+                frame,
+                zone_kind,
+                private_hub=private,
+                raw=raw,
+                atlas_requested=atlas_requested,
+                supply_active=supply_active,
+            )
+            is not None
+        )
 
     def verify_insertion(self, scene, zone, captured):
         if self._device_receipt != zone:

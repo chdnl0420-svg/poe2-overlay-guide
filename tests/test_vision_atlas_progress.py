@@ -394,8 +394,13 @@ def test_covered_atlas_tree_title_and_close_button_stay_observable_without_false
     assert reader.read(frame, "hideout", "", None, False, False, private_hub=True) is None
 
     rows_3x[:] = [row("아틀라", 44, 12, 25, 10)]
-    header_rows[:] = [row("캐릭터 패시브 트리", 410, 14, 96, 12)]
-    assert progress.panel(reader, frame, observed, None, "") is None
+    for bad_header in ("캐릭터 패시브 트리", "패시브 스킬", "패시브 스킬 반환", "Passive Refund"):
+        header_rows[:] = [row(bad_header, 410, 14, 96, 12)]
+        assert progress.panel(reader, frame, observed, None, "") is None
+
+    header_rows[:] = [row("아틀라스 패시브 스킬 트리", 410, 14, 140, 12)]
+    resumed = progress.panel(reader, frame, observed, None, "")
+    assert resumed is not None and resumed.screen == "atlas_tree"
 
     reader.close()
 
