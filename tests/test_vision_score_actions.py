@@ -134,6 +134,38 @@ def test_private_stash_caption_allows_glyph_edge_variation_but_never_guild(monke
     assert not list(r._landmark_targets(frame))
 
 
+def test_landmark_targets_excludes_split_guild_and_relic_stash_prefixes(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    frame = np.full((576, 960, 3), 17, np.uint8)
+    frame[300:311, 393:418:2] = 190
+    r = Reader()
+    for prefix in ("길드 보관함", "기드보관함", "유물 보관함"):
+        def split_ocr(_f, box, scale, pref=prefix):
+            if box[2] - box[0] <= 55:
+                return [{"text": "보관함"}]
+            assert box[0] <= 405 - 64 and int(box[2]) <= 405 + 26 // 2 + 4
+            return [{"text": pref}]
+        monkeypatch.setattr(r, "region", split_ocr)
+        assert not list(r._landmark_targets(frame))
+    monkeypatch.setattr(r, "region", lambda _f, box, _s: [{"text": "보관함"}])
+    assert list(r._landmark_targets(frame)) == [Target("stash", (405, 305))]
+
+
+def test_landmark_targets_ignores_adjacent_guild_stash_on_the_right(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    frame = np.full((576, 960, 3), 17, np.uint8)
+    frame[300:311, 393:418:2] = 190
+    r = Reader()
+
+    def region(_f, box, _s):
+        if box[0] < 380 and int(box[2]) > 421:
+            return [{"text": "보관함"}, {"text": "길드 보관함"}]
+        return [{"text": "보관함"}]
+
+    monkeypatch.setattr(r, "region", region)
+    assert list(r._landmark_targets(frame)) == [Target("stash", (405, 305))]
+
+
 def test_device_caption_is_read_locally_without_scanning_names_or_map_text(monkeypatch):
     from play_runtime.vision_score_scene import Reader
     frame = np.full((576,960,3), 21, np.uint8)

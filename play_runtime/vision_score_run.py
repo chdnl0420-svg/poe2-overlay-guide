@@ -115,6 +115,8 @@ class ScoreRun:
         self.last_action = ""
         self._previous_ui = None
         self._start_landmark = self._ready_since = self._hub_delay = self._hub_distance = None
+        self._atlas_since = None
+        self._atlas_checked_view = None
         self._timed_frame = None
         self.captures = {}
         self.last_enemy = None
@@ -424,6 +426,7 @@ class ScoreRun:
                     self._visits.pop(offer.screen,None)
                 else:
                     self._visits.clear()
+                    self._atlas_checked_view = False
                 self.ui_actions.pop("repeat_view",None)
         if (self.revive_due and offer.screen=="death" and offer.action.kind=="click"
                 and offer.action.label=="revive"):
@@ -580,7 +583,8 @@ class ScoreRun:
         if scene.screen!="hideout":
             if scene.screen=="stash" and "inventory_only" in scene.signals:
                 return
-            view=(scene.screen,frozenset(scene.signals),frozenset(t.name for t in scene.targets),
+            view_signals = frozenset(scene.signals) - ({"covered_title"} if scene.screen == "atlas_tree" else set())
+            view=(scene.screen,view_signals,frozenset(t.name for t in scene.targets),
                   self.atlas_progress.points)
             if self._view and view!=self._view:
                 if (self._view[0] == view[0] == "atlas"
@@ -602,8 +606,16 @@ class ScoreRun:
                 screen=self._view[0]
                 previous=self._visits.get(screen)
                 self._visits[screen]=(self._view,now)
-                if previous and previous[0]==self._view and 0<now-previous[1]<=30.:
-                    scores["repeat_view"]=-.035*min(3.,max(0.,now-stamp-self._visit_delay))
+                recheck = (opener.action.label == "open_atlas_tree" and "atlas_checked" in opener.signals
+                           and screen == "atlas_tree" and self._view[3] == self.atlas_progress.points
+                           and self._atlas_checked_view == self._view)
+                if screen == "atlas_tree" and self.atlas_progress.checked:
+                    self._atlas_checked_view = self._view
+                if recheck or (previous and previous[0]==self._view and 0<now-previous[1]<=30.):
+                    elapsed = max(0., now - stamp - self._visit_delay)
+                    if recheck and elapsed <= 0.:
+                        elapsed = min(3., max(0., now - stamp))
+                    scores["repeat_view"]=-.035*min(3., elapsed)
                     return
             self.ui_actions.pop("repeat_view",None)
 
@@ -1003,10 +1015,12 @@ class ScoreRun:
     def recover(self,zone,now,code):
         if (code=="menu_or_edit" and self.pending and self.pending.action.kind=="panel"
                 and zone and zone==self.pending.zone==self.book.private_hub
-                and "repeat_view" in self.ui_actions and 0<=now-self.ack_time<=.1):
+                and "repeat_view" in self.ui_actions and 0<=now-self.ack_time<=1.0):
             self.unverified(now,zone,0)
             return
         self._visits.clear()
+        if code != "menu_or_edit":
+            self._atlas_checked_view = False
         self.ui_actions.pop("repeat_view",None)
         last=self.pending or self.deferred or (self.resolved[0] if self.resolved else None)
         if last and last.screen=="field" and last.zone==zone:
@@ -1020,6 +1034,7 @@ class ScoreRun:
 
     def interrupt(self):
         self._hub_delay=self._hub_distance=None
+        self._atlas_since = None
         self._route_balance=0.
         self.ui_actions.pop("recovery",None)
         self.ui_actions.pop("repeat_view",None)
@@ -1088,6 +1103,8 @@ class ScoreRun:
             self.focus = EnemyFocus()
         if zone != self.zone:
             self._visits.clear()
+            self._atlas_since = None
+            self._atlas_checked_view = None
             if kind == "hideout":
                 self._landmark_rebased.discard(zone)
             self.exploration = Exploration()
@@ -1386,6 +1403,11 @@ class ScoreRun:
             scene = replace(scene, signals=scene.signals + ("early_exit_pending",))
         if scores:
             self._visits.clear()
+        if scene.screen == "atlas" and zone == self.book.private_hub and not deaths:
+            if self._atlas_since is None:
+                self._atlas_since = captured
+        else:
+            self._atlas_since = None
         self._score_visit(scene,zone,captured,deaths,scores)
         return scene,self._credit_milestones(scores,captured)
 
@@ -1609,12 +1631,17 @@ class ScoreRun:
         self._start_landmark = self.landmark_key
         self._ready_since = None
         if (proposal.screen=="atlas" and proposal.zone and proposal.zone==self.book.private_hub
-                and self.selection and self.selection[0]==proposal.zone and self.selection[2]>=2
-                and self.book.supplied and "slot_empty" in proposal.signals
-                and self._empty_compatible_slot(proposal.signals)
-                and {"bag_tier_mismatch","bag_unmarked"}.isdisjoint(proposal.signals)
-                and {"stone","unread"}.intersection(proposal.targets)):
-            self._ready_since=self.selection[1]
+                and self.book.supplied and self.book.stages.isdisjoint(("inserted","activated"))
+                and not self._device_receipt):
+            if "slot_empty" in proposal.signals:
+                if (self.selection and self.selection[0]==proposal.zone and self.selection[2]>=2
+                        and self._empty_compatible_slot(proposal.signals)
+                        and "bag_tier_mismatch" not in proposal.signals):
+                    self._ready_since=self.selection[1]
+            elif {"occupied","travel_only","tier_incompatible","bag_tier_mismatch"}.isdisjoint(proposal.signals):
+                self._ready_since = (self.selection[1]
+                                     if self.selection and self.selection[0] == proposal.zone
+                                     else (self._atlas_since if self._atlas_since is not None else proposal.captured))
         self.pending = proposal
         if proposal.action.label == "open_atlas_tree":
             self.atlas_progress.requested = self.atlas_progress.checked = True

@@ -429,3 +429,109 @@ def test_map_stash_stock_not_offered_if_bag_already_has_one(monkeypatch):
     assert Target("stone",(32,260)) not in reader.stash(frame,None).targets
     monkeypatch.setattr(reader,"item_tier",lambda f,p: 2)
     assert Target("stone",(32,260)) not in reader.stash(frame,(32,260)).targets
+
+
+@pytest.mark.parametrize("stash_title", ["길드 보관함", "기드보관함", "유물 보관함"])
+def test_non_personal_stash_exposes_only_close_target_and_blocks_supply_side_effects(monkeypatch, tmp_path, stash_title):
+    from play_runtime import vision_atlas_mapping as mapping
+    from play_runtime.vision_waystone_supply import WaystoneSupply, observe_supply_scene
+
+    reader = Reader()
+    frame = stash_frame()
+    frame[29:42, 288:301] = (14, 26, 175)
+    frame[29:42, 319:332] = 0
+    reader.bind(frame, frame, 1.)
+    monkeypatch.setattr(mapping, "_detect_atlas_top_chrome", lambda *a, **k: False)
+    monkeypatch.setattr(mapping, "_detect_inventory_panel_header", lambda *a, **k: True)
+
+    def region(_f, box, _s):
+        if box[0] < 250:
+            return [{"text": stash_title}]
+        if box[0] > 690:
+            return [{"text": "'수지품상"}]
+        return [{"text": "지도", "x": 12, "y": 14, "w": 16, "h": 8}]
+
+    monkeypatch.setattr(reader, "region", region)
+    observed = reader.read(frame, "hideout", "", None, False, False, private_hub=True)
+    assert observed is not None
+    assert observed.screen == "stash"
+    assert [t.name for t in observed.targets] == ["close"]
+    assert observed.targets[0].point[0] < 400
+    assert "personal" not in observed.signals
+    assert "non_personal_stash" in observed.signals
+    assert {(c.kind, c.label) for c in options(observed, ())} == {("wait", ""), ("click", "close")}
+    assert reader.static_hub_screen(frame, "hideout", private_hub=True, raw=frame) == "stash"
+
+    supply = WaystoneSupply(tmp_path / "supply.json")
+    supply.tier = 1
+    supplied_scene = observe_supply_scene(supply, reader, frame, observed, None, "", True, "HideoutShrine:1", 10.)
+    assert supplied_scene is observed
+    assert [t.name for t in supplied_scene.targets] == ["close"]
+    assert supply.stash_seen == 0
+    assert supply.stash_at < 0.
+    reader.close()
+
+
+def test_non_personal_stash_structural_garbled_ocr_multi_token_and_chat_override(monkeypatch, tmp_path):
+    from play_runtime import vision_atlas_mapping as mapping, vision_score_scene as mod, vision_session
+    from play_runtime.vision_waystone_supply import WaystoneSupply, observe_supply_scene
+
+    reader = Reader()
+    frame = stash_frame()
+    frame[29:42, 288:301] = (14, 26, 175)
+    frame[29:42, 319:332] = 0
+    reader.bind(frame, frame, 1.)
+    monkeypatch.setattr(mapping, "_detect_atlas_top_chrome", lambda *a, **k: False)
+    monkeypatch.setattr(mapping, "_detect_inventory_panel_header", lambda *a, **k: True)
+    monkeypatch.setattr(mod, "stash_border_only", lambda _f, close: close == (294, 35))
+
+    def garbled_region(_f, box, _s):
+        if box[0] < 250:
+            return [{"text": "골드 보관합"}]
+        if box[0] > 690:
+            return [{"text": "소지국챃"}]
+        return []
+
+    monkeypatch.setattr(reader, "region", garbled_region)
+    sc = reader.read(frame, "hideout", "", None, False, False, private_hub=True)
+    assert sc is not None and sc.screen == "stash"
+    assert sc.targets == (Target("close", (294, 35)),)
+    assert "non_personal_stash" in sc.signals and "personal" not in sc.signals
+
+    def split_personal_region(_f, box, _s):
+        if box[0] < 250:
+            return [{"text": "보관함"}, {"text": "길드"}]
+        if box[0] > 690:
+            return [{"text": "소지품창"}]
+        return []
+
+    monkeypatch.setattr(reader, "region", split_personal_region)
+    multi = reader.stash(frame, None)
+    assert multi is not None and multi.targets == (Target("close", (294, 35)),)
+    assert "non_personal_stash" in multi.signals and "personal" not in multi.signals
+
+    def garbled_inv_personal_region(_f, box, _s):
+        if box[0] < 250:
+            return [{"text": "보관함"}]
+        if box[0] > 690:
+            return [{"text": "소지국챃"}]
+        return [{"text": "지도", "x": 12, "y": 14, "w": 16, "h": 8}]
+
+    monkeypatch.setattr(reader, "region", garbled_inv_personal_region)
+    personal = reader.stash(frame, None)
+    assert personal is not None and personal.screen == "stash" and "non_personal_stash" not in personal.signals
+
+    supply = WaystoneSupply(tmp_path / "supply.json")
+    supply.tier = 1
+    kept = observe_supply_scene(supply, reader, frame, sc, None, "채팅 입력창", True, "HideoutShrine:1", 10.)
+    assert kept is sc and kept.targets == (Target("close", (294, 35)),)
+    assert supply.stash_seen == 0 and supply.stash_at < 0.
+
+    monkeypatch.setattr(vision_session.demo, "_pause_menu", lambda *_: False)
+    monkeypatch.setattr(vision_session.demo, "_chat", lambda *_: True)
+    monkeypatch.setattr(vision_session.demo, "_stash_grid_chat_override", lambda *_: False)
+    assert vision_session._score_frame_safety(frame) == ""
+
+    monkeypatch.setattr(mod, "stash_border_only", lambda *_: False)
+    assert vision_session._score_frame_safety(frame) == "채팅 입력창"
+    reader.close()

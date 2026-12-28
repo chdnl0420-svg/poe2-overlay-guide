@@ -3897,12 +3897,21 @@ def _score_frame_barrier(previous,now,completed):
 
 def _score_frame_safety(frame):
     from ui_header_detector import detect_ui_headers
+    from .vision_atlas_mapping import _detect_inventory_panel_header
+    from .vision_score_scene import _close_button, _stash_close, stash_border_only
     if demo._pause_menu(frame):
         return "일시정지 메뉴 또는 대화창"
     if demo._chat(frame):
         panels = set(detect_ui_headers(frame).visible_panels)
         if not demo._stash_grid_chat_override(frame, panels):
-            return "채팅 입력창"
+            close = _stash_close(frame)
+            if not (
+                close
+                and _close_button(frame, (929, 23, 953, 54))
+                and stash_border_only(frame, close)
+                and _detect_inventory_panel_header(frame, 576, 960, client_y=True)
+            ):
+                return "채팅 입력창"
     return ""
 
 

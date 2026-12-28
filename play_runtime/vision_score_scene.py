@@ -1248,21 +1248,29 @@ class Reader:
         inventory_close = _close_button(frame, (929,23,953,54))
         if not inventory_close:
             return None
+        inv_ok = False
         for area in ((754,21,856,53), (763,20,852,51), (730,17,916,59)):
             bag = self.region(frame,area,4.)
             if bag and "".join(bag[0]["text"].split()) == "소지품창":
+                inv_ok = True
                 break
-            if (bag and re.fullmatch(r"\W*소지품상\W*",bag[0]["text"])
+            if (bag and re.fullmatch(r"\W*[소수]지품[창상]\W*", "".join(bag[0]["text"].split()))
                     and _detect_inventory_panel_header(frame,576,960,client_y=True)):
-                if not close:
-                    return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
+                inv_ok = True
                 break
-        else:
-            return None
+        if not inv_ok:
+            if not (close and stash_border_only(frame, close)
+                    and _detect_inventory_panel_header(frame, 576, 960, client_y=True)):
+                return None
         if not close:
             return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
         titles = self.region(frame,(98,18,248,53),4.)
-        if not titles or "".join(titles[0]["text"].split()) != "보관함":
+        title_text = "".join("".join(r["text"].split()) for r in titles)
+        if len(titles) != 1 or title_text != "보관함":
+            if (stash_border_only(frame, close)
+                    or any(token in title_text.lower() for token in ("길드", "기드", "골드", "유물", "guild", "relic"))
+                    or (len(titles) > 1 and "보관" in title_text)):
+                return Scene("stash", (Target("close", close),), signals=("non_personal_stash",))
             return None
         targets = [Target("close",close)]
         if self.frame is frame:
@@ -1502,12 +1510,15 @@ class Reader:
             text = "".join("".join(r["text"].split()) for r in rows)
             if re.fullmatch(r"\W*지도장치\W*", text):
                 yield Target("device",(x,y))
-            elif w<=26 and "길드" not in text:
-                if not re.fullmatch(r"\W*보관함\W*",text):
-                    rows=self.region(frame,(max(0,x-32),y-10,x+32,y+10),2.)
-                    text="".join("".join(r["text"].split()) for r in rows)
-                if re.fullmatch(r"\W*보관함\W*",text):
-                    yield Target("stash",(x,y))
+            elif w <= 26 and not any(bad in text for bad in ("길드", "기드", "골드", "유물")):
+                if not re.fullmatch(r"\W*보관함\W*", text):
+                    rows = self.region(frame, (max(0, x - 32), y - 10, x + 32, y + 10), 2.)
+                    text = "".join("".join(r["text"].split()) for r in rows)
+                if re.fullmatch(r"\W*보관함\W*", text):
+                    wide_rows = self.region(frame, (max(0, x - 64), y - 10, min(960, x + w // 2 + 4), y + 10), 2.)
+                    wide_text = "".join("".join(r["text"].split()) for r in wide_rows)
+                    if not any(bad in wide_text for bad in ("길드", "기드", "골드", "유물")):
+                        yield Target("stash", (x, y))
 
     def _portal_captions(self, frame):
         group=_portal_group(self.original)

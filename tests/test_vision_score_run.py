@@ -2879,3 +2879,105 @@ def test_device_repeat_view_survives_empty_close_to_node_fade_in(tmp_path, monke
         step(start + 2.8, floor)
     assert run.totals["repeat_view"] < 0.
     run.close()
+
+
+@pytest.mark.parametrize("atlas_state", ["node_exposed", "selected_unmarked", "just_opened_close_only"])
+def test_setup_lost_charged_after_supply_when_closing_uninserted_atlas_with_exhausted_stages(tmp_path, monkeypatch, atlas_state):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), f"setup-lost-{atlas_state}")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.supplied = True
+    run.book.stages.update(("hideout", "stash", "vendor", "supplied", "atlas", "selected"))
+    frame = np.zeros((576, 960, 3), np.uint8)
+    floor = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    if atlas_state == "node_exposed":
+        atlas_scene = Scene("atlas", (Target("node", (350, 200)), Target("close", (600, 16))), signals=("atlas",))
+    elif atlas_state == "selected_unmarked":
+        atlas_scene = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "selected", "bag_unmarked"))
+    else:
+        atlas_scene = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas",))
+
+    def step(t, scene, label=None):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .05)
+
+    step(1., floor, "device")
+    step(2., atlas_scene, "close")
+    step(3., floor)
+    assert run.totals["setup_lost"] < 0.
+    run.close()
+
+
+def test_atlas_checked_open_atlas_tree_always_credits_repeat_view_to_opener(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "atlas-checked-repeat")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    first_floor = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_check_available",), inventory_closed=True)
+    floor = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_check_available", "atlas_checked"), inventory_closed=True)
+    tree_plain = Scene("atlas_tree", (Target("close", (600, 16)),), signals=("atlas_close_ready",))
+    tree_covered = Scene("atlas_tree", (Target("close", (600, 16)),), signals=("atlas_close_ready", "covered_title"))
+
+    def step(t, scene, label=None):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .03)
+
+    run.atlas_progress.checked = True
+    run.recover(zone, .5, "menu_or_edit")
+
+    step(1., first_floor, "open_atlas_tree")
+    step(1.5, tree_plain)
+    step(2.2, tree_covered, "close_atlas_tree")
+    step(2.6, floor)
+    assert run.totals["repeat_view"] == 0.
+
+    step(3.5, floor, "open_atlas_tree")
+    step(4.0, tree_plain)
+    step(4.7, tree_covered, "close_atlas_tree")
+    step(5.1, floor)
+
+    run.recover(zone, 6.0, "menu_or_edit")
+
+    step(40., floor, "open_atlas_tree")
+    step(40.4, tree_covered, "close")
+    step(40.8, floor)
+
+    run.close()
+    delayed = [json.loads(line) for line in run.log_path.read_bytes().splitlines()]
+    opener_penalties = [
+        r for r in delayed
+        if r.get("event") == "delayed_result" and r.get("action") == "panel/open_atlas_tree" and r["scores"].get("repeat_view", 0.) < 0.
+    ]
+    assert len(opener_penalties) == 2
+
+
+def test_setup_lost_skips_uninserted_atlas_close_when_bag_tier_mismatch(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run = ScoreRun(tmp_path, FakeEncoder(), "setup-mismatch")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.supplied = True
+    frame = np.zeros((576, 960, 3), np.uint8)
+    floor = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    mismatch_atlas = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "selected", "bag_tier_mismatch"))
+
+    def step(t, scene, label=None):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .05)
+
+    step(1., floor, "device")
+    step(2., mismatch_atlas, "close")
+    step(3., floor)
+    assert run.totals["setup_lost"] == 0.
+    run.close()

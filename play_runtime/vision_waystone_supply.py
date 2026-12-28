@@ -667,6 +667,10 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             supply.zone = ""
         return None if chat else scene
     screen = scene.screen if scene is not None else ""
+    if screen == "stash" and "non_personal_stash" in scene.signals:
+        supply.quote = None
+        supply.armed_at = -math.inf
+        return scene
     if chat:
         supply.quote = None
         supply.armed_at = -math.inf
