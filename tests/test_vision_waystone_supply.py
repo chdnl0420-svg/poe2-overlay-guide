@@ -1307,10 +1307,270 @@ def test_v11482_preserves_empty_stash_memory_across_stale_portal_return_and_rese
     e2e.observe("", ZONE, 120.0)
     resumed = mod.observe_supply_scene(e2e, reader, frame, floor, None, "", True, ZONE, 121.0, need_supply=True)
     assert e2e.stash_at == 100.0 and e2e.device_at == 102.0 and "supply_seek_vendor" in resumed.signals
-
     mod.observe_supply_scene(e2e, reader, frame, floor, None, "로딩 중", True, ZONE, 125.0, need_supply=True)
     assert e2e._hub_memory is not None and e2e._hub_memory[0] == ZONE and e2e._hub_memory[1] == 1
     e2e.tier = 2
     assert e2e._hub_memory is None
+
+
+def test_v11484_stash_reads_t2_stock_and_completes_t2_fallback_through_atlas_activation(tmp_path, monkeypatch):
+    from pathlib import Path
+    import cv2
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_atlas_mapping import AtlasObservation
+    from play_runtime.vision_score_run import ScoreRun
+    from tests.test_vision_score_run import FakeEncoder
+
+    live_stash = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v483-watch\u101154_stash.jpg")
+    if live_stash.is_file():
+        shot = cv2.imread(str(live_stash))
+        raw = np.zeros((1351, 2560, 3), np.uint8)
+        raw[:1075, :2048] = cv2.resize(shot[4:], (2048, 1075), interpolation=cv2.INTER_CUBIC)
+    else:
+        raw = np.full((1351, 2560, 3), 18, np.uint8)
+        for idx, x0 in enumerate((75, 168, 254), 1):
+            for k in range(idx):
+                raw[218:232, x0 + 24 + 6 * k:x0 + 26 + 6 * k] = (210, 210, 210)
+        for tier_idx in range(1, 17):
+            row, col = divmod(tier_idx - 1, 8)
+            tx, ty = 48 + round(87.8 * col), 172 + 81 * row
+            glyph = mod._ONE_GLYPH if tier_idx == 2 else mod._ZERO_GLYPH
+            for gy in range(glyph.shape[0]):
+                for gx in range(glyph.shape[1]):
+                    if glyph[gy, gx]:
+                        raw[ty + 18 + gy, tx + 27 + gx] = (210, 210, 210)
+
+    counts = mod.stash_tier_counts(raw)
+    assert counts is not None and counts[1] == 0 and counts[2] == 1 and all(counts[t] == 0 for t in range(3, 17))
+    s1 = mod.stash_tier_slot(raw, 1)
+    s2 = mod.stash_tier_slot(raw, 2)
+    assert s1 is not None and s1[1] == 0
+    assert s2 is not None and s2[1] == 1
+
+    frame = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+    stash_cell = (54, 221)
+    bag_cell = (700, 340)
+    raw_bx = round(bag_cell[0] * 2560 / 960)
+    raw_by = round(bag_cell[1] * 1351 / 576)
+
+    state = {"stash_has_t2": True, "bag_has_t2": False, "slot_inserted": False, "cur_tier": 2}
+    run = ScoreRun(tmp_path, FakeEncoder(), "t2_e2e")
+    run.book.zone = run.book.private_hub = ZONE
+    run.book.kind = "hideout"
+    run.book.desired_tier = 1
+    run.book.supplied = False
+    run.reader.desired_tier = run.supply.tier = 1
+    run.supply.zone = ZONE
+    run.supply.shop_empty_at = 95.0
+    run.supply.shop_empty_tier = 1
+
+    def make_raw():
+        buf = raw.copy()
+        if not state["stash_has_t2"]:
+            buf[172:215, 136:187] = (18, 18, 18)
+            for gy in range(mod._ZERO_GLYPH.shape[0]):
+                for gx in range(mod._ZERO_GLYPH.shape[1]):
+                    if mod._ZERO_GLYPH[gy, gx]:
+                        buf[172 + 18 + gy, 136 + 27 + gx] = (210, 210, 210)
+        if state["bag_has_t2"]:
+            buf[raw_by - 12:raw_by + 12, raw_bx - 12:raw_bx + 12] = (170, 175, 140)
+        return buf
+
+    monkeypatch.setattr(mod, "_stash_contents", lambda r: (stash_cell,) if state["stash_has_t2"] else ())
+    monkeypatch.setattr(mod, "_bag_stock", lambda r, f, cur, des, sup=None: (int(state["bag_has_t2"]) if des == 2 else 0, 50, (bag_cell,) if state["bag_has_t2"] else ()))
+    monkeypatch.setattr(sc, "_bag_occupied_cells", lambda r: (bag_cell,) if state["bag_has_t2"] else ())
+    monkeypatch.setattr(sc, "activation_point", lambda f, slot: (425, 390))
+
+    run.reader.item_tier = lambda f, pt: (
+        state["cur_tier"]
+        if (max(abs(pt[0] - stash_cell[0]), abs(pt[1] - stash_cell[1])) <= 6 and state["stash_has_t2"])
+        or (max(abs(pt[0] - bag_cell[0]), abs(pt[1] - bag_cell[1])) <= 6 and state["bag_has_t2"])
+        or (max(abs(pt[0] - 415), abs(pt[1] - 315)) <= 8 and state["slot_inserted"])
+        else 0
+    )
+    run.reader.region = lambda f, box, scale=4.: []
+
+    cur_raw = make_raw()
+    cur_f = cv2.resize(cur_raw, (960, 576), interpolation=cv2.INTER_AREA)
+    run.reader.bind(cur_f, cur_raw, 100.0)
+    stash_base = sc.Scene("stash", (sc.Target("close", (294, 35)),), signals=("personal", "bag_unmarked"))
+    s_obs = mod.observe_supply_scene(run.supply, run.reader, cur_f, stash_base, None, "", True, ZONE, 100.0)
+    assert "supply_available_tier_2" in s_obs.signals
+
+    run.offer(cur_f, scene=s_obs, captured=100.0, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.book.desired_tier == 2 and run.book.shortage_from == 1
+    assert run.supply.tier == 2 and run.reader.desired_tier == 2
+
+    run.reader.bind(cur_f, cur_raw, 101.0)
+    s_t2 = mod.observe_supply_scene(run.supply, run.reader, cur_f, stash_base, None, "", True, ZONE, 101.0)
+    assert any(t.name == "tab" and max(abs(t.point[0] - s2[0][0]), abs(t.point[1] - s2[0][1])) <= 2 for t in s_t2.targets)
+
+    run.supply.stash_tab_offer = (ZONE, 2, s2[0], 101.0)
+    run.supply.tier_tab_opened(ZONE, 101.5, s2[0])
+    run.reader.bind(cur_f, cur_raw, 102.0)
+    s_hover = mod.observe_supply_scene(run.supply, run.reader, cur_f, stash_base, stash_cell, "", True, ZONE, 102.0)
+    assert any(t.name == "stone" and t.point == stash_cell for t in s_hover.targets)
+
+    opts_tr = sc.options(s_hover, ())
+    tr_idx = next(i for i, o in enumerate(opts_tr) if o.kind == "transfer" and o.label == "stone")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=tr_idx: i)
+    off_tr = run.offer(cur_f, scene=s_hover, captured=102.0, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off_tr, True, 102.1)
+
+    state["stash_has_t2"] = False
+    state["bag_has_t2"] = True
+    cur_raw = make_raw()
+    cur_f = cv2.resize(cur_raw, (960, 576), interpolation=cv2.INTER_AREA)
+    cur_f[9:22, 594:607] = (18, 33, 199)
+    for dt_s in (103.0, 104.0):
+        run.reader.bind(cur_f, cur_raw, dt_s)
+        s_bag = mod.observe_supply_scene(run.supply, run.reader, cur_f, stash_base, bag_cell, "", True, ZONE, dt_s)
+        assert "bag_marked" in s_bag.signals and "bag_unmarked" not in s_bag.signals
+        off_w = run.offer(cur_f, scene=s_bag, captured=dt_s, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+        if off_w is not None:
+            run.ack(off_w, True, dt_s + 0.02)
+    assert run.book.supplied is True
+
+    run.reader.bind(cur_f, cur_raw, 104.5)
+    a_node = run.verify_insertion(sc.Scene("atlas", (sc.Target("node", (200, 200)), sc.Target("close", (600, 16))), signals=("atlas",)), ZONE, 104.5)
+    opts_node = sc.options(a_node, ())
+    node_idx = next(i for i, o in enumerate(opts_node) if o.label == "node")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=node_idx: i)
+    off_node = run.offer(cur_f, scene=a_node, captured=104.5, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off_node, True, 104.55)
+
+    obs_empty_slot = AtlasObservation(
+        zone_kind="hideout", atlas_ui_open=True, atlas_node_selected=True,
+        waystone_inserted=False, waystone_slot_point=(415 / 960, 315 / 576),
+        inventory_open=True, unidentified_slots=(),
+    )
+    run.reader.bind(cur_f, cur_raw, 105.0)
+    a_unread = run.verify_insertion(run.reader.atlas(cur_f, obs_empty_slot, None), ZONE, 105.0)
+    assert any(t.name == "unread" and t.point == bag_cell for t in a_unread.targets)
+    a_stone = run.verify_insertion(run.reader.atlas(cur_f, obs_empty_slot, bag_cell), ZONE, 105.2)
+    assert any(t.name == "stone" and t.point == bag_cell for t in a_stone.targets)
+
+    opts_ins = sc.options(a_stone, ())
+    ins_idx = next(i for i, o in enumerate(opts_ins) if o.kind == "transfer" and o.label == "stone")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=ins_idx: i)
+    off_ins = run.offer(cur_f, scene=a_stone, captured=105.2, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    assert off_ins is not None
+    run.ack(off_ins, True, 105.3)
+
+    state["bag_has_t2"] = False
+    state["slot_inserted"] = True
+    obs_inserted = AtlasObservation(
+        zone_kind="hideout", atlas_ui_open=True, atlas_node_selected=True,
+        waystone_inserted=True, waystone_slot_point=(415 / 960, 315 / 576),
+        inventory_open=True,
+    )
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    run.reader.bind(cur_f, cur_raw, 106.0)
+    a_act0 = run.verify_insertion(run.reader.atlas(cur_f, obs_inserted, (415, 315)), ZONE, 106.0)
+    off_w = run.offer(cur_f, scene=a_act0, captured=106.0, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    if off_w is not None:
+        run.ack(off_w, True, 106.05)
+    run.reader.bind(cur_f, cur_raw, 106.7)
+    a_act = run.verify_insertion(run.reader.atlas(cur_f, obs_inserted, (415, 315)), ZONE, 106.7)
+    assert "inserted" in a_act.signals and "slot_tier_2" in a_act.signals and any(t.name == "activate" for t in a_act.targets)
+    opts_act = sc.options(a_act, ())
+    act_idx = next(i for i, o in enumerate(opts_act) if o.label == "activate")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=act_idx: i)
+    off_act = run.offer(cur_f, scene=a_act, captured=106.7, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    assert off_act is not None
+    run.ack(off_act, True, 106.75)
+    assert "inserted" in run.book.stages and run.book.slot_tier == 2
+
+    ring_sc = sc.Scene("hideout", (sc.Target("ring", (380, 260)),), inventory_closed=True)
+    for t_r in (107.7, 108.2):
+        run.offer(cur_f, scene=ring_sc, captured=t_r, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    assert "activated" in run.book.stages
+
+    run.book.observe("MapT2Test:1", "combat", True, 0, {"portal_entry", "activation_entry"})
+    assert run.book.active_tier == 2
+    run.book.streak = 2
+    run.book.observe("MapT2Test:1", "combat", True, 0, {"complete"})
+    run.book.observe(ZONE, "hideout", False, 0, {"voluntary_return"})
+    assert run.book.desired_tier == 1 and run.book.shortage_from is None
+    run.close()
+
+
+def test_v11484_review_fixes_strip_false_bag_marked_guard_fallback_cache_and_restore_shortage_on_death(tmp_path, monkeypatch):
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_expedition import Expedition
+    from play_runtime.vision_score_run import ScoreRun
+    from tests.test_vision_score_run import FakeEncoder
+
+    assert mod._best_fallback_tier(1, stash_counts={1: 1, 2: 4}) is None
+    assert mod._best_fallback_tier(2, stash_counts={1: 1, 3: 1}) == 1
+    assert mod._best_fallback_tier(1, stash_counts={1: 0, 2: 1}) == 2
+
+    supply = mod.WaystoneSupply(tmp_path)
+    supply.zone = ZONE
+    supply.tier = 2
+    supply.shop_empty_at = 95.0
+    supply.shop_empty_tier = 2
+    reader = sc.Reader()
+    f = np.zeros((576, 960, 3), np.uint8)
+    raw = np.zeros((1351, 2560, 3), np.uint8)
+    reader.bind(f, raw, 100.0)
+
+    monkeypatch.setattr(mod, "stash_tier_counts", lambda *a: (_ for _ in ()).throw(AssertionError("should not scan all 16 tiers when sc is None on hideout")))
+    hide_sc = mod.observe_supply_scene(supply, reader, f, sc.Scene("hideout", (), inventory_closed=True), None, "", True, ZONE, 100.0)
+    assert not any(s.startswith("supply_available_tier_") for s in hide_sc.signals)
+
+    scan_calls = []
+    monkeypatch.setattr(mod, "stash_tier_slot", lambda *a: ((54, 221), 1, True))
+    monkeypatch.setattr(mod, "stash_tier_counts", lambda *a: scan_calls.append(1) or {1: 0, 2: 1})
+    monkeypatch.setattr(mod, "_stash_contents", lambda r: ((54, 221),))
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 50, ()))
+    stash_false = sc.Scene("stash", (sc.Target("close", (294, 35)),), signals=("personal", "bag_marked"))
+    out_zero = mod.observe_supply_scene(supply, reader, f, stash_false, (54, 221), "", True, ZONE, 101.0)
+    assert "bag_marked" not in out_zero.signals and "bag_unmarked" in out_zero.signals
+    assert scan_calls == []
+
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (None, 50, ((700, 340),)))
+    out_none = mod.observe_supply_scene(supply, reader, f, stash_false, None, "", True, ZONE, 102.0)
+    assert "bag_marked" not in out_none.signals
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "rev-guard")
+    run.book.zone = run.book.private_hub = ZONE
+    run.book.kind = "hideout"
+    run.book.desired_tier = 2
+    run.book.supplied = False
+    run.reader.desired_tier = run.supply.tier = 2
+    run.supply.bag_count = (2, 0)
+    run.offer(f, scene=stash_false, captured=103.0, zone=ZONE, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.book.supplied is False
+
+    run.supply.stash_counts = (ZONE, 101.0, {1: 0, 2: 1})
+    run.supply.stash_tab_offer = (ZONE, 2, (54, 221), 103.5)
+    run.supply.tier_tab_opened(ZONE, 104.0, (54, 221))
+    assert run.supply.stash_counts is None
+
+    run.supply.stash_counts = (ZONE, 104.0, {1: 0, 2: 1})
+    run.supply.tier = 1
+    assert run.supply.stash_counts is None
+    run.close()
+
+    book = Expedition(tmp_path / "exp2")
+    book.zone = book.private_hub = ZONE
+    book.kind = "hideout"
+    book.desired_tier = 1
+    book.observe(ZONE, "hideout", False, 0, {"supply_available_tier_2", "slot_empty"})
+    assert book.desired_tier == 2 and book.shortage_from == 1
+    book.stages.update(("atlas", "selected", "inserted", "activated"))
+    book.slot_tier = 2
+    book.observe("MapT2Death:1", "combat", True, 0, {"portal_entry", "activation_entry"})
+    book.observe("MapT2Death:1", "combat", True, 1, set())
+    book.streak = 2
+    book.observe("MapT2Death:1", "combat", True, 0, {"complete"})
+    book.observe(ZONE, "hideout", False, 0, {"voluntary_return"})
+    assert book.desired_tier == 1 and book.shortage_from is None
 
 

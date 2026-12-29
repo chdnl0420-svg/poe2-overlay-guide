@@ -462,7 +462,7 @@ def options(scene, bound):
     choices = [Option("wait")]
     if not chat_open and not dismiss_only and not esc_pause and scene.screen in ("field","hideout") and "tab_map_closed" in scene.signals:
         choices.append(Option("panel",label="open_tab_map"))
-    if not chat_open and not dismiss_only and not esc_pause and scene.screen=="hideout" and "atlas_check_available" in scene.signals:
+    if not chat_open and not dismiss_only and not esc_pause and scene.screen=="hideout" and ("atlas_check_available" in scene.signals or "atlas_checked" in scene.signals):
         choices.append(Option("panel",label="open_atlas_tree"))
     if not chat_open and not dismiss_only and not esc_pause and scene.screen=="atlas_tree" and "atlas_close_ready" in scene.signals:
         choices.append(Option("panel",label="close_atlas_tree"))
@@ -819,6 +819,27 @@ def stamped_cells(raw):
     xs = _grid_axis(area[round(h*.57):round(h*.78)].mean(axis=0), w*.683, pitch, 12)
     ys = _grid_axis(area[:,round(w*.696):round(w*.98)].mean(axis=1), h*.55, pitch, 5)
     return _tier_marks(raw,xs,ys,pitch,10)
+
+
+def _bag_occupied_cells(raw):
+    if raw is None:
+        return ()
+    h, w = raw.shape[:2]
+    pitch = h * .0486
+    area = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+    xs = _grid_axis(area[round(h * .57):round(h * .78)].mean(axis=0), w * .683, pitch, 12)
+    ys = _grid_axis(area[:, round(w * .696):round(w * .98)].mean(axis=1), h * .55, pitch, 5)
+    if xs is None or ys is None or xs[-1] > w or ys[-1] > h:
+        return ()
+    points = []
+    for y, y2 in zip(ys, ys[1:]):
+        for x, x2 in zip(xs, xs[1:]):
+            patch = raw[y + 4:y2 - 4, x + 4:x2 - 4]
+            if patch.size and float(np.percentile(patch.max(axis=2), 95)) >= 30:
+                cx, cy = round((int(x) + int(x2)) * 480 / w), round((int(y) + int(y2)) * 288 / h)
+                if 650 <= cx < 906 and 316 <= cy < 463:
+                    points.append((cx, cy))
+    return tuple(points)
 
 
 def stock_cells(raw):
@@ -1986,7 +2007,9 @@ class Reader:
                 return Scene("atlas", (Target("close", close),) if close else (), signals=("atlas",))
         targets = []
         signals = ["atlas"]
-        if self.frame is frame and not obs.inventory_open:
+        if (self.frame is frame and not obs.inventory_open
+                and not (obs.waystone_inserted and (not obs.atlas_node_selected or getattr(obs, "waystone_slot_point", None) is not None))
+                and not (obs.atlas_node_selected and getattr(obs, "waystone_slot_point", None))):
             point = (
                 (_pixel(obs.activate_button_point) if getattr(obs, "activate_button_point", None) else None)
                 or activation_point(frame, (frame.shape[1] * 43 // 100, frame.shape[0] // 3))
@@ -1995,11 +2018,19 @@ class Reader:
                 x, y = point
                 lines = self.region(frame, (max(0, x - 40), max(0, y - 13), min(frame.shape[1], x + 40), min(frame.shape[0], y + 14)), 4.)
                 if any("".join(line["text"].split()).lower() in ("이동", "travel") for line in lines):
-                    return Scene("atlas", (Target("close", close),) if close else (), signals=("atlas", "travel_only"))
+                    travel_targets = []
+                    for n in getattr(obs, "atlas_nodes", ()):
+                        if n.reachable and not n.completed and .12 < n.y < .79:
+                            nx, ny = _pixel((n.x, n.y))
+                            if not (x - 115 <= nx <= x + 115 and y - 165 <= ny <= y + 32):
+                                travel_targets.append(Target("node", (nx, ny)))
+                    if close:
+                        travel_targets.append(Target("close", close))
+                    return Scene("atlas", tuple(travel_targets), signals=("atlas", "travel_only"))
         if obs.atlas_node_selected:
             loading_transition = (
                 frame is self.frame and obs.waystone_inserted and not getattr(obs, "atlas_nodes", ())
-                and not _has_inventory_grid_frame(frame)
+                and not obs.inventory_open and not _has_inventory_grid_frame(frame)
                 and float((cv2.cvtColor(frame[90:440, 135:612], cv2.COLOR_BGR2GRAY) < 20).mean()) > .75
             )
             if loading_transition:
@@ -2053,19 +2084,33 @@ class Reader:
                 stamp_points = tuple((x,y) for x,y in (stamps or ()) if 650 <= x < 906 and 316 <= y < 463)
                 slot_points = tuple((x,y) for x,y in map(_pixel,obs.unidentified_slots)
                                     if 650 <= x < 906 and 316 <= y < 463)
-                bag = self._bag_candidates(frame,stamp_points,cursor,stamp_points) if stamp_points else []
-                if bag:
+                if type(self.desired_tier) is int and self.desired_tier > 1:
+                    occ_points = _bag_occupied_cells(self.original) if self.frame is frame else ()
+                    cand = list(occ_points)
+                    for x, y in (*stamp_points, *slot_points):
+                        if all(abs(x - u) >= 8 or abs(y - v) >= 8 for u, v in cand):
+                            cand.append((x, y))
+                    cand = tuple(cand)
+                    layout_key = occ_points if occ_points else (stamp_points if stamp_points else None)
+                    bag = self._bag_candidates(frame, cand, cursor, layout_key)
                     targets.extend(bag)
-                else:
-                    fallback = list(stamp_points)
-                    for x, y in slot_points:
-                        if all(abs(x-u)>=8 or abs(y-v)>=8 for u,v in fallback):
-                            fallback.append((x, y))
-                    fallback = tuple(fallback)
-                    bag = self._bag_candidates(frame,fallback,cursor,stamp_points if stamp_points else None)
-                    targets.extend(bag)
-                    if stamps and fallback and not bag and set(stamps).issubset(fallback):
+                    base_set = occ_points or stamp_points
+                    if base_set and cand and not bag and set(base_set).issubset(cand):
                         signals.append("bag_tier_mismatch")
+                else:
+                    bag = self._bag_candidates(frame,stamp_points,cursor,stamp_points) if stamp_points else []
+                    if bag:
+                        targets.extend(bag)
+                    else:
+                        fallback = list(stamp_points)
+                        for x, y in slot_points:
+                            if all(abs(x-u)>=8 or abs(y-v)>=8 for u,v in fallback):
+                                fallback.append((x, y))
+                        fallback = tuple(fallback)
+                        bag = self._bag_candidates(frame,fallback,cursor,stamp_points if stamp_points else None)
+                        targets.extend(bag)
+                        if stamps and fallback and not bag and set(stamps).issubset(fallback):
+                            signals.append("bag_tier_mismatch")
         else:
             targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes
                            if n.reachable and not n.completed and .12 < n.y < .79)

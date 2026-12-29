@@ -38,44 +38,84 @@ def stash_t1_count(raw):
     return slot[1] if slot else None
 
 
-def stash_tier_slot(raw,tier,reader=None,cursor=None):
+def _stash_glyphs(raw, x, y, width, height):
+    h, w = raw.shape[:2]
+    crop = raw[round(y * h / 1351):round((y + height) * h / 1351), round(x * w / 2560):round((x + width) * w / 2560)]
+    native = cv2.resize(crop, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.int16)
+    mask = ((native.min(2) > 105) & (native.max(2) - native.min(2) < 35)).astype(np.uint8)
+    groups = cv2.connectedComponentsWithStats(mask)[2][1:]
+    return [mask[top:top + gh, left:left + gw] for left, top, gw, gh, n in groups if n >= 8]
+
+
+def _stash_anchors(raw):
     if not isinstance(raw, np.ndarray) or raw.ndim != 3 or raw.shape[0] < 1080:
+        return False
+    for index, x in enumerate((75, 168, 254), 1):
+        marks = [m for m in _stash_glyphs(raw, x, 203, 65, 45)
+                 if 12 <= m.shape[0] <= 16 and 1 <= m.shape[1] <= 3 and m.mean() >= .75]
+        if len(marks) != index:
+            return False
+    return True
+
+
+_ZERO_GLYPH = np.array([list(row) for row in (
+    "000010000", "001111100", "011101110", "011000110", "110000011", "110000011",
+    "110000011", "110000011", "110000011", "011000110", "011000110", "001111100", "000010000",
+)], dtype=np.uint8)
+_ONE_GLYPH = np.array([list(r) for r in (
+    "011100", "111100", "111100", "101100", "001100", "001100",
+    "001100", "001100", "001100", "001100", "111111",
+)], dtype=np.uint8)
+
+
+def _stash_slot_count(raw, tier, reader=None):
+    row, col = divmod(tier - 1, 8)
+    x, y = 48 + round(87.8 * col), 172 + 81 * row
+    h, w = raw.shape[:2]
+    digits = [d for d in _stash_glyphs(raw, x, y, 51, 43) if 9 <= d.shape[0] <= 15 and d.shape[1] >= 4]
+    count = None
+    if len(digits) == 1:
+        digit = digits[0]
+        for value, glyph in enumerate((_ZERO_GLYPH, _ONE_GLYPH)):
+            if digit.shape == glyph.shape and np.count_nonzero(digit != glyph) <= 3:
+                count = value
+                break
+        if count is None and 10 <= digit.shape[0] <= 15 and 4 <= digit.shape[1] <= 11:
+            z_cmp = cv2.resize(digit, (_ZERO_GLYPH.shape[1], _ZERO_GLYPH.shape[0]), interpolation=cv2.INTER_NEAREST)
+            o_cmp = cv2.resize(digit, (_ONE_GLYPH.shape[1], _ONE_GLYPH.shape[0]), interpolation=cv2.INTER_NEAREST)
+            z_acc = float(np.mean(z_cmp == _ZERO_GLYPH))
+            o_acc = float(np.mean(o_cmp == _ONE_GLYPH))
+            if digit.shape[1] >= 7 and z_acc >= .74 and z_acc - o_acc >= .20:
+                count = 0
+            elif digit.shape[1] <= 7 and o_acc >= .68 and o_acc - z_acc >= .15:
+                count = 1
+    if count is None and reader is not None:
+        crop = raw[round(y * h / 1351):round((y + 43) * h / 1351), round(x * w / 2560):round((x + 51) * w / 2560)]
+        readings = [reader.read_text(crop, scale) for scale in (3., 5.)]
+        if all(len(r) == 1 and re.fullmatch(r"[1-9]\d{0,2}", r[0]["text"].strip()) for r in readings):
+            if readings[0][0]["text"].strip() == readings[1][0]["text"].strip():
+                count = int(readings[0][0]["text"])
+    return count
+
+
+def stash_tier_counts(raw, reader=None):
+    if not _stash_anchors(raw):
         return None
-    if type(tier) is not int or not 1 <= tier <= 16:
+    counts = {}
+    for tier in range(1, 17):
+        val = _stash_slot_count(raw, tier, reader)
+        if val is not None:
+            counts[tier] = val
+    return counts
+
+
+def stash_tier_slot(raw,tier,reader=None,cursor=None):
+    if type(tier) is not int or not 1 <= tier <= 16 or not _stash_anchors(raw):
         return None
-    h,w = raw.shape[:2]
-    def glyphs(x,y,width,height):
-        crop = raw[round(y*h/1351):round((y+height)*h/1351), round(x*w/2560):round((x+width)*w/2560)]
-        native = cv2.resize(crop, (width,height), interpolation=cv2.INTER_LINEAR).astype(np.int16)
-        mask = ((native.min(2) > 105) & (native.max(2)-native.min(2) < 35)).astype(np.uint8)
-        groups = cv2.connectedComponentsWithStats(mask)[2][1:]
-        return [mask[top:top+gh,left:left+gw] for left,top,gw,gh,n in groups if n >= 8]
-    for index, x in enumerate((75,168,254), 1):
-        marks = glyphs(x,203,65,45)
-        if len(marks) != index or any(not (12 <= m.shape[0] <= 16 and 1 <= m.shape[1] <= 3
-                                          and m.mean() >= .75) for m in marks):
-            return None
     row,col = divmod(tier-1,8)
     x,y = 48+round(87.8*col),172+81*row
     point = (round((x+61)*960/2560),round((y+55)*576/1351))
-    digits = glyphs(x,y,51,43)
-    count = None
-    reference = ("000010000","001111100","011101110","011000110","110000011","110000011",
-                 "110000011","110000011","110000011","011000110","011000110","001111100","000010000")
-    zero = np.array([list(row) for row in reference], dtype=np.uint8)
-    one = np.array([list(r) for r in ("011100","111100","111100","101100","001100","001100",
-                                       "001100","001100","001100","001100","111111")],dtype=np.uint8)
-    if len(digits) == 1:
-        digit = digits[0]
-        for value,glyph in enumerate((zero,one)):
-            if digit.shape == glyph.shape and np.count_nonzero(digit != glyph) <= 3:
-                count = value
-    if count is None and reader is not None:
-        crop = raw[round(y*h/1351):round((y+43)*h/1351),round(x*w/2560):round((x+51)*w/2560)]
-        readings = [reader.read_text(crop,scale) for scale in (3.,5.)]
-        if all(len(r)==1 and re.fullmatch(r"[1-9]\d{0,2}",r[0]["text"].strip()) for r in readings):
-            if readings[0][0]["text"].strip() == readings[1][0]["text"].strip():
-                count = int(readings[0][0]["text"])
+    count = _stash_slot_count(raw, tier, reader)
     selected = None
     if reader is not None and cursor and count:
         if any(max(abs(a-b) for a,b in zip(cursor,p)) <= 5 for p in _stash_contents(reader)):
@@ -158,6 +198,8 @@ class WaystoneSupply:
         self.last_frame = -math.inf
         self.shop_empty_at = -math.inf
         self.shop_empty_tier = None
+        self.stash_counts = None
+        self.bag_count = None
         self._hub_memory = None
         self._reset()
 
@@ -170,6 +212,8 @@ class WaystoneSupply:
         tier = value if type(value) is int and 1 <= value <= 16 else None
         if tier != self._tier:
             self._tier = tier
+            self.stash_counts = None
+            self.bag_count = None
             self._hub_memory = None
             self._reset()
 
@@ -191,10 +235,12 @@ class WaystoneSupply:
         self.slot_occupied = False
         if not keep_bag and not keep_hub:
             self.bag_readings = {}
+            self.bag_count = None
             self.shop_empty_at = -math.inf
             self.shop_empty_tier = None
         elif not keep_bag:
             self.bag_readings = {}
+            self.bag_count = None
         self._unsent_receipt = None
 
     def _save_hub_memory(self):
@@ -230,6 +276,7 @@ class WaystoneSupply:
         offered = self.stash_tab_offer
         if (offered and offered[:3] == (zone,self.tier,tuple(point)) and 0 <= captured-offered[3] <= 1.5):
             self.stash_tab_ack = (zone,self.tier,captured)
+            self.stash_counts = None
 
     def observe(self, screen, zone, captured, *, rows=(), bag_t1=None, stash_t1=None, slot_empty=None,
                 bag_free=None, gold=None, tier=None, level=None, price_gold=None, other_cost=False,
@@ -243,6 +290,7 @@ class WaystoneSupply:
             same_hub = bool(zone and zone.startswith("Hideout") and self.hub_zone == zone)
             if not same_hub:
                 self._save_hub_memory()
+                self.stash_counts = None
             self._reset(keep_bag=same_hub, keep_hub=same_hub)
             self.zone = zone
             if zone and zone.startswith("Hideout"):
@@ -271,9 +319,14 @@ class WaystoneSupply:
             bag_t1 = bag_target_count
         if self.tier != 1 or stash_target_count is not None:
             stash_t1 = stash_target_count
+        if type(bag_t1) is int:
+            self.bag_count = (self.tier, bag_t1)
         if self.pending:
+            had_pending = True
             self._reconcile(zone, bag_t1, gold, screen == "vendor" and merchant_confirmed is True and purchase_tab is True,
                             self.tier if count_tier is None else count_tier)
+            if not self.pending and had_pending:
+                self.stash_counts = None
             return ()
         if self.portal_available:
             self.quote = None
@@ -761,6 +814,37 @@ def _stash_contents(reader):
     return _occupied_cells(raw,xs,ys) if xs is not None and ys is not None else ()
 
 
+def _best_fallback_tier(desired, stash_counts=None, shop_tiers=None, bag_tiers=None):
+    avail = set()
+    for t, c in (stash_counts or {}).items():
+        if type(t) is int and 1 <= t <= 16 and type(c) is int and c > 0:
+            avail.add(t)
+    for t in (shop_tiers or ()):
+        if type(t) is int and 1 <= t <= 16:
+            avail.add(t)
+    for t in (bag_tiers or ()):
+        if type(t) is int and 1 <= t <= 16:
+            avail.add(t)
+    if desired in avail or not avail:
+        return None
+    lower = max((t for t in avail if t < desired), default=None)
+    return lower if lower is not None else min(avail)
+
+
+def _with_bag_marked(scene):
+    sigs = tuple(s for s in scene.signals if s != "bag_unmarked")
+    if "bag_marked" not in sigs:
+        sigs += ("bag_marked",)
+    return replace(scene, signals=sigs)
+
+
+def _without_bag_marked(scene, bag=None):
+    sigs = tuple(s for s in scene.signals if s != "bag_marked")
+    if bag == 0 and "bag_unmarked" not in sigs:
+        sigs += ("bag_unmarked",)
+    return replace(scene, signals=sigs) if sigs != scene.signals else scene
+
+
 def _lower_stock(supply, items, point, tier, total, frame):
     if total != len(items):
         supply.seen_shop_tiers.clear()
@@ -873,8 +957,17 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         base_targets = tuple(t for t in scene.targets if not (chat and t.name != "close"))
         def with_options(extra=()):
             return tuple(dict.fromkeys((*extra,*base_targets)))
+        cached_counts = (supply.stash_counts[2]
+                         if (supply.stash_counts and supply.stash_counts[0] == zone
+                             and 0 <= captured - supply.stash_counts[1] <= 8.)
+                         else None)
         slot = stash_tier_slot(reader.original,supply.tier,reader,cursor)
-        count = slot[1] if slot else stash_t1_count(reader.original) if supply.tier == 1 else None
+        counts = cached_counts
+        if slot is None and counts is None:
+            counts = stash_tier_counts(reader.original, reader)
+            if counts is not None:
+                supply.stash_counts = (zone, captured, counts)
+        count = slot[1] if slot else (counts.get(supply.tier) if counts else stash_t1_count(reader.original) if supply.tier == 1 else None)
         if (count is None and "bag_unmarked" in scene.signals and "stock" not in scene.signals
                 and not any(t.name in ("tab","unread","stone") for t in scene.targets)
                 and not _stash_contents(reader)):
@@ -883,36 +976,55 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=count,map_tab_active=True)
             if bag:
-                return replace(scene,targets=base_targets)
+                return _with_bag_marked(replace(scene,targets=base_targets))
+            clean_scene = _without_bag_marked(scene, bag)
             point = slot[0]
             acknowledged = supply.stash_tab_ack
             if slot[2] or (acknowledged and acknowledged[:2] == (zone,supply.tier) and 0 <= captured-acknowledged[2] <= 20.):
                 if bag is None and bag_points:
-                    return replace(scene,targets=with_options(Target("unread",p) for p in bag_points),
-                                   signals=scene.signals+("supply_stock_available",))
+                    return replace(clean_scene,targets=with_options(Target("unread",p) for p in bag_points),
+                                   signals=clean_scene.signals+("supply_stock_available",))
                 cells = _stash_contents(reader)
                 for cell in cells:
                     if cursor and max(abs(a-b) for a,b in zip(cursor,cell)) <= 5 and reader.item_tier(frame,cell)==supply.tier:
-                        return replace(scene,targets=with_options((Target("stone",cell),) if bag == 0 else ()),
-                                       signals=scene.signals+(f"supply_selected_tier_{supply.tier}","stock"))
+                        return replace(clean_scene,targets=with_options((Target("stone",cell),) if bag == 0 else ()),
+                                       signals=clean_scene.signals+(f"supply_selected_tier_{supply.tier}","stock"))
                 if cells:
-                    return replace(scene,targets=with_options(Target("unread",p) for p in cells),signals=scene.signals+("supply_stock_available",))
+                    return replace(clean_scene,targets=with_options(Target("unread",p) for p in cells),signals=clean_scene.signals+("supply_stock_available",))
             supply.stash_tab_offer = (zone,supply.tier,point,captured)
-            return replace(scene,targets=with_options((Target("tab",point),)),signals=scene.signals+("supply_stock_available","supply_select_tier"))
+            return replace(clean_scene,targets=with_options((Target("tab",point),)),signals=clean_scene.signals+("supply_stock_available","supply_select_tier"))
         if count == 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=0,map_tab_active=True)
+            if bag:
+                return _with_bag_marked(replace(scene,targets=base_targets))
+            clean_scene = _without_bag_marked(scene, bag)
             if device_confirmed and not supply.slot_occupied and captured - supply.device_at > 180. and supply.stash_at == captured:
                 supply.device_at = captured
             if bag is None and bag_points:
-                return replace(scene,targets=with_options(Target("unread",p) for p in bag_points))
+                return replace(clean_scene,targets=with_options(Target("unread",p) for p in bag_points))
             if supply.stash_at == captured:
-                return replace(scene,targets=base_targets,
-                               signals=scene.signals+(("supply_empty_t1",) if supply.tier==1 else ())+("supply_empty_tier",))
+                extra = (("supply_empty_t1",) if supply.tier == 1 else ()) + ("supply_empty_tier",)
+                if supply.shop_empty(captured):
+                    if counts is None:
+                        counts = stash_tier_counts(reader.original, reader)
+                        if counts is not None:
+                            supply.stash_counts = (zone, captured, counts)
+                    if counts is not None:
+                        bag_tiers = {v for _, v in supply.bag_readings.values() if type(v) is int and v >= 1}
+                        alt = _best_fallback_tier(supply.tier, stash_counts=counts, bag_tiers=bag_tiers)
+                        if alt is not None:
+                            extra += (f"supply_available_tier_{alt}",)
+                            if alt < supply.tier:
+                                extra += (f"supply_lower_tier_{alt}",)
+                return replace(clean_scene,targets=base_targets,
+                               signals=clean_scene.signals+extra)
             if bag is None or bag==0:
-                return replace(scene,targets=base_targets)
+                return replace(clean_scene,targets=base_targets)
         else:
             supply.observe(screen,zone,captured)
+            if supply.tier != 1:
+                return _without_bag_marked(scene)
         return scene
     if supply.zone != zone or (captured-supply.stash_at > 180. and not supply.pending):
         dialog = leave_dialog()
@@ -1015,7 +1127,15 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
                 close_pt = pt if pt and close_point(frame,*pt) else None
             if close_pt and not any(t.name == "close" for t in targets):
                 targets = (*targets, Target("close", close_pt))
-        return Scene("vendor",targets,signals=(f"supply_lower_tier_{lower}",) if lower else ())
+        signals = (f"supply_lower_tier_{lower}",) if lower else ()
+        if not lower and supply.shop_empty(captured):
+            sc = supply.stash_counts[2] if (supply.stash_counts and supply.stash_counts[0] == zone and 0 <= captured - supply.stash_counts[1] <= 180.) else None
+            if sc is not None:
+                bag_tiers = {v for _, v in supply.bag_readings.values() if type(v) is int and v >= 1}
+                alt = _best_fallback_tier(supply.tier, stash_counts=sc, bag_tiers=bag_tiers)
+                if alt is not None:
+                    signals += (f"supply_available_tier_{alt}",)
+        return Scene("vendor",targets,signals=signals)
     if screen == "hideout" or screen == "vendor_dialog" or scene is None:
         rows = _dialog_rows(reader,frame)
         if rows or rows is None:
@@ -1040,6 +1160,14 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         supply.shop_at = -math.inf
         if supply.shop_empty(captured) and not supply.pending:
             extra = (("supply_empty_t1",) if supply.tier == 1 else ()) + ("supply_empty_tier",)
+            sc = supply.stash_counts[2] if (supply.stash_counts and supply.stash_counts[0] == zone and 0 <= captured - supply.stash_counts[1] <= 180.) else None
+            if sc is not None:
+                bag_tiers = {v for _, v in supply.bag_readings.values() if type(v) is int and v >= 1}
+                alt = _best_fallback_tier(supply.tier, stash_counts=sc, bag_tiers=bag_tiers)
+                if alt is not None:
+                    extra += (f"supply_available_tier_{alt}",)
+                    if alt < supply.tier:
+                        extra += (f"supply_lower_tier_{alt}",)
             return replace(scene, signals=scene.signals + tuple(k for k in extra if k not in scene.signals))
         if captured-supply.device_at > 180. and not supply.pending:
             return replace(scene,signals=scene.signals+("supply_check_device",))

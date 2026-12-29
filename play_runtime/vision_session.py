@@ -3941,9 +3941,12 @@ def _score_aim_safe(bot,frame,point,right=False,panel_veto=None,*,pool=None,chec
 
 def _attach_hideout_atlas_check(observed, progress):
     from dataclasses import replace
-    flags = ("atlas_check_available", "atlas_checked") if getattr(progress, "checked", False) else ("atlas_check_available",)
-    extra = tuple(flag for flag in flags if flag not in observed.signals)
-    return replace(observed, signals=observed.signals + extra) if extra else observed
+    checked = bool(getattr(progress, "checked", False))
+    signals = tuple(s for s in observed.signals if s != "atlas_check_available") if checked else observed.signals
+    flag = "atlas_checked" if checked else "atlas_check_available"
+    if flag not in signals:
+        signals = signals + (flag,)
+    return replace(observed, signals=signals) if signals != observed.signals else observed
 
 
 def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto=None, *, fresh=False):

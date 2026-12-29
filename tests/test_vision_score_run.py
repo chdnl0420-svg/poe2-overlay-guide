@@ -860,6 +860,8 @@ def test_repeat_closed_panel_costs_only_the_original_opening_after_actual_return
         p=run.offer(f,scene=view,captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
         run.ack(p,True,t+.03)
     def roundtrip(t,changed=False):
+        if screen=="atlas_tree":
+            run.atlas_progress.checked=False
         step(t,floor,2 if screen=="stash" else 1)
         if gap=="guard" and screen=="atlas_tree":
             run._hub_delay=zone,(0,84),t,.035
@@ -2788,7 +2790,7 @@ def test_atlas_checked_state_distinguishes_policy_context_without_dropping_optio
     assert run.atlas_progress.checked is True
 
     after_scene = vision_session._attach_hideout_atlas_check(base_floor, run.atlas_progress)
-    assert "atlas_check_available" in after_scene.signals
+    assert "atlas_check_available" not in after_scene.signals
     assert "atlas_checked" in after_scene.signals
     assert any(o.label == "open_atlas_tree" for o in options(after_scene, ()))
     x_before, _ = features(frame, before_scene, options(before_scene, ()), [.02] * 96, None)
@@ -2930,7 +2932,6 @@ def test_atlas_checked_open_atlas_tree_always_credits_repeat_view_to_opener(tmp_
         offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
         run.ack(offer, True, t + .03)
 
-    run.atlas_progress.checked = True
     run.recover(zone, .5, "menu_or_edit")
 
     step(1., first_floor, "open_atlas_tree")
@@ -2954,7 +2955,7 @@ def test_atlas_checked_open_atlas_tree_always_credits_repeat_view_to_opener(tmp_
     delayed = [json.loads(line) for line in run.log_path.read_bytes().splitlines()]
     opener_penalties = [
         r for r in delayed
-        if r.get("event") == "delayed_result" and r.get("action") == "panel/open_atlas_tree" and r["scores"].get("repeat_view", 0.) < 0.
+        if r.get("event") in ("result", "delayed_result") and r.get("action") == "panel/open_atlas_tree" and r["scores"].get("repeat_view", 0.) < 0.
     ]
     assert len(opener_penalties) == 2
 
@@ -4488,7 +4489,7 @@ def test_v11483_open_atlas_tree_when_atlas_checked_applies_strong_penalty_and_re
     run.book.kind = "hideout"
     frame = np.zeros((576, 960, 3), np.uint8)
     s_unchecked = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_check_available",), inventory_closed=True)
-    s_checked = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_check_available", "atlas_checked"), inventory_closed=True)
+    s_checked = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_checked",), inventory_closed=True)
     tree_plain = Scene("atlas_tree", (Target("close", (600, 16)),), signals=("atlas_close_ready",))
 
     opts_u = options(s_unchecked, ())
@@ -4528,9 +4529,13 @@ def test_v11483_open_atlas_tree_when_atlas_checked_applies_strong_penalty_and_re
     penalties = [
         r["scores"]["repeat_view"]
         for r in rows
+        if r.get("event") == "result" and r.get("action") == "panel/open_atlas_tree" and "repeat_view" in r.get("scores", {})
+    ]
+    assert len(penalties) == 3 and min(penalties) == -2.75
+    assert not [
+        r for r in rows
         if r.get("event") == "delayed_result" and r.get("action") == "panel/open_atlas_tree" and "repeat_view" in r.get("scores", {})
     ]
-    assert penalties and min(penalties) <= -2.0
     assert any(run.policy.skips)
     iv_adj = run.interface.estimate("hideout", s_checked.signals, ["device"], [run._name(o) for o in opts_c])
     assert float(run.policy.probabilities(st_c, mat_c)[open_c]) < prob_before * 0.75
@@ -4674,5 +4679,78 @@ def test_v11483_score_run_snapshots_stalled_sideways_detour_and_skips_cloned_hol
     rows = [json.loads(line) for line in run.log_path.read_bytes().splitlines()]
     side_rows = [r for r in rows if r.get("event") == "result" and r.get("action") == "move_up" and r.get("stalled")]
     assert side_rows and side_rows[0]["blocked_dir"] == [1.0, 0.0]
+
+
+def test_v11484_atlas_checked_persists_across_stale_portal_suppresses_check_available_and_penalizes_stale_ring(tmp_path, monkeypatch):
+    from play_runtime import vision_session
+    from play_runtime.vision_score_scene import features, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "v484-atlas-stale")
+    hub = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    old_map = "MapWaywardIsle:3643366927"
+    run.book.kind = "hideout"
+    run.book.seen.update((hub, old_map))
+    run.book.unfinished = run.book.overtime_return = old_map
+    run.book.play_seconds[old_map] = 30.0
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bound = ("move_up", "move_down", "move_left", "move_right")
+
+    raw_hub = Scene("hideout", (Target("device", (450, 220)), Target("ring", (390, 220))), signals=("tab_map_closed",), inventory_closed=True)
+    unchecked_obs = vision_session._attach_hideout_atlas_check(raw_hub, run.atlas_progress)
+    assert "atlas_check_available" in unchecked_obs.signals and "atlas_checked" not in unchecked_obs.signals
+    open_idx = next(i for i, o in enumerate(options(unchecked_obs, bound)) if o.label == "open_atlas_tree")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=open_idx: i)
+    o_open = run.offer(frame, scene=unchecked_obs, captured=1.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+    run.ack(o_open, True, 1.03)
+    assert run.atlas_progress.checked is True
+
+    checked_obs = vision_session._attach_hideout_atlas_check(raw_hub, run.atlas_progress)
+    assert "atlas_checked" in checked_obs.signals and "atlas_check_available" not in checked_obs.signals
+
+    run.offer(frame, scene=Scene("field", life=1.0), captured=3.0, zone=old_map, kind="combat", atlas=True, deaths=0, bound=bound)
+    assert run.atlas_progress.checked is True
+    ret_obs = vision_session._attach_hideout_atlas_check(raw_hub, run.atlas_progress)
+    assert "atlas_checked" in ret_obs.signals and "atlas_check_available" not in ret_obs.signals
+    run.offer(frame, scene=ret_obs, captured=4.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+    assert run.atlas_progress.checked is True
+
+    opts_hub = options(checked_obs, bound)
+    open_c = next(i for i, o in enumerate(opts_hub) if o.label == "open_atlas_tree")
+    st_hub, mat_hub = features(frame, checked_obs, opts_hub, [0.0] * 96, None)
+    for t in (6.0, 8.0):
+        monkeypatch.setattr(run.policy, "choose", lambda *a, i=open_c: i)
+        o_rep = run.offer(frame, scene=checked_obs, captured=t, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+        run.ack(o_rep, True, t + 0.03)
+        monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+        run.offer(frame, scene=checked_obs, captured=t + 0.9, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+        assert run.last_rewards.get("repeat_view") == -2.75
+    iv_open = run.interface.estimate("hideout", ("atlas_checked", "stale_portal"), ("device", "ring"), [run._name(o) for o in opts_hub])
+    assert iv_open and iv_open[0][open_c] < -0.5
+    p_open = float(run.policy.probabilities(st_hub, mat_hub, *iv_open)[open_c])
+    assert p_open < 0.005
+
+    ring_c = next(i for i, o in enumerate(opts_hub) if o.label == "ring" and o.duration == 2.2)
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=ring_c: i)
+    o_r1 = run.offer(frame, scene=checked_obs, captured=10.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+    assert "stale_portal" in o_r1.signals and "atlas_check_available" not in o_r1.signals
+    run.ack(o_r1, True, 10.03)
+    run.offer(frame, scene=checked_obs, captured=12.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+    assert run.last_rewards.get("repeat_map") == -2.75
+    assert run.policy.skips[-1] is True
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=ring_c: i)
+    o_r2 = run.offer(frame, scene=checked_obs, captured=13.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+    run.ack(o_r2, True, 13.53)
+    run.offer(frame, scene=Scene("field", life=1.0), captured=15.0, zone=old_map, kind="combat", atlas=True, deaths=0, bound=bound)
+    assert run.last_rewards.get("repeat_map") == -2.75
+
+    iv_ring = run.interface.estimate("hideout", ("atlas_checked", "stale_portal"), ("device", "ring"), [run._name(o) for o in opts_hub])
+    assert iv_ring and iv_ring[0][ring_c] < -0.5
+
+    run.book.streak = 2
+    run.book.observe(old_map, "combat", True, 0, {"complete"})
+    run.offer(frame, scene=raw_hub, captured=17.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=bound)
+    assert run.atlas_progress.checked is False
+    run.close()
 
 

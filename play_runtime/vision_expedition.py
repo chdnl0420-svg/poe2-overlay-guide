@@ -179,6 +179,8 @@ class Expedition:
         self.unfinished = data.get("unfinished", self.zone if self.zone in self.seen - self.cleared else "")
         tier = data.get("desired_tier",1)
         self.desired_tier = tier if type(tier) is int and 1 <= tier <= 16 else 1
+        shortage_from = data.get("shortage_from")
+        self.shortage_from = shortage_from if (type(shortage_from) is int and 1 <= shortage_from < self.desired_tier) else None
         slot_tier = data.get("slot_tier")
         self.slot_tier = slot_tier if type(slot_tier) is int and slot_tier == self.desired_tier else None
         if slot_tier is not None and self.slot_tier is None:
@@ -210,6 +212,7 @@ class Expedition:
                     overtime_return=self.overtime_return,early_exited=self.early_exited,explored_maps=sorted(self.explored_maps),
                     combat_maps=sorted(self.combat_maps),
                     active_tier=self.active_tier,run_deaths=self.run_deaths,
+                    shortage_from=self.shortage_from,
                     atlas_reset_for_supply=self.atlas_reset_for_supply)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
@@ -349,7 +352,10 @@ class Expedition:
                 self.run_deaths += deaths
             if zone == self.private_hub and changed and self.active_tier == self.desired_tier:
                 if self.zone == self.unfinished and (deaths or self.run_deaths):
-                    self.desired_tier = max(1,self.desired_tier-1)
+                    floor_tier = self.shortage_from if self.shortage_from is not None else 1
+                    self.desired_tier = max(1, min(self.desired_tier - 1, floor_tier) if self.shortage_from is not None else self.desired_tier - 1)
+                    if self.shortage_from is not None and self.desired_tier <= self.shortage_from:
+                        self.shortage_from = None
                     self.active_tier = None
                     self.supplied = False
                     self.atlas_reset_for_supply = False
@@ -365,7 +371,14 @@ class Expedition:
                     self.returned.add(self.last_clear)
                     if zone == self.private_hub and self.active_tier == self.desired_tier:
                         if self.run_deaths == 0:
-                            self.desired_tier = min(16,self.desired_tier+1)
+                            if self.shortage_from is not None:
+                                self.desired_tier = self.shortage_from
+                                self.shortage_from = None
+                            else:
+                                self.desired_tier = min(16,self.desired_tier+1)
+                        elif self.shortage_from is not None:
+                            self.desired_tier = self.shortage_from
+                            self.shortage_from = None
                         self.active_tier = None
                     reward["return"] = 2.
                 elif self.zone and not self.seen and "hideout" not in self.stages:
@@ -389,11 +402,26 @@ class Expedition:
                 self.slot_tier = self.desired_tier
             if (zone == self.private_hub and not self.supplied and not self.slot_tier
                     and self.stages.isdisjoint(("inserted","activated"))):
+                switched = False
                 for tier in range(self.desired_tier-1,0,-1):
                     if f"supply_lower_tier_{tier}" in signals:
                         self.desired_tier = tier
+                        if self.shortage_from is not None and tier <= self.shortage_from:
+                            self.shortage_from = None
                         stage_changed = True
+                        switched = True
                         break
+                if not switched:
+                    for tier in range(1, 17):
+                        if tier != self.desired_tier and f"supply_available_tier_{tier}" in signals:
+                            if tier < self.desired_tier:
+                                if self.shortage_from is not None and tier <= self.shortage_from:
+                                    self.shortage_from = None
+                            elif self.shortage_from is None:
+                                self.shortage_from = self.desired_tier
+                            self.desired_tier = tier
+                            stage_changed = True
+                            break
             if (zone==self.private_hub and not self.supplied and "supplied" in signals
                     and (not deaths or "purchase_verified" in signals)):
                 if not deaths and (not self.unfinished or (replacement and hub)) and "supplied" not in self.paid_stages:

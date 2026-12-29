@@ -2073,3 +2073,105 @@ def test_v11482_pause_menu_reuses_passed_reader_and_skips_same_frame_recheck(mon
     assert "last_frame is not frame and demo._pause_menu(last_frame, score_run.reader)" in play_src
     assert play_src.count("demo._pause_menu(") == 3
     assert "demo._pause_menu(last_frame)" not in play_src
+
+
+def test_v11484_travel_only_keeps_outer_hunting_nodes_and_slot_node_travel_text_is_not_travel_only(monkeypatch):
+    from pathlib import Path
+    import cv2
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_atlas_mapping import AtlasObservation, AtlasNodeCandidate, build_atlas_observation_from_frame
+
+    reader = sc.Reader()
+    f = np.full((576, 960, 3), 42, np.uint8)
+    f[9:22, 594:607] = (18, 33, 199)
+    reader.bind(f, f)
+    inner = AtlasNodeCandidate("behind", .48, .36)
+    outer_left = AtlasNodeCandidate("outer_l", 142 / 960, 128 / 576)
+    outer_right = AtlasNodeCandidate("outer_r", 740 / 960, 290 / 576)
+    obs_refuge = AtlasObservation(
+        zone_kind="hideout",
+        atlas_ui_open=True,
+        atlas_nodes=(inner, outer_left, outer_right),
+        atlas_node_selected=False,
+        inventory_open=False,
+        waystone_slot_point=None,
+    )
+    monkeypatch.setattr(sc, "activation_point", lambda *_: (425, 290))
+    monkeypatch.setattr(reader, "region", lambda *args: [{"text": "이동"}])
+    sc_refuge = reader.atlas(f, obs_refuge, None)
+    assert "travel_only" in sc_refuge.signals
+    node_pts = [t.point for t in sc_refuge.targets if t.name == "node"]
+    assert (142, 128) in node_pts and (740, 290) in node_pts
+    assert (round(.48 * 960), round(.36 * 576)) not in node_pts
+    assert not any(t.name == "activate" for t in sc_refuge.targets)
+    assert any(t.name == "close" for t in sc_refuge.targets)
+
+    obs_hunt_slot = AtlasObservation(
+        zone_kind="hideout",
+        atlas_ui_open=True,
+        atlas_nodes=(outer_left, outer_right),
+        atlas_node_selected=True,
+        waystone_inserted=False,
+        waystone_slot_point=(0.415, 0.5466),
+        activate_button_point=(425 / 960, 390 / 576),
+        inventory_open=False,
+    )
+    sc_hunt = reader.atlas(f, obs_hunt_slot, None)
+    assert "travel_only" not in sc_hunt.signals
+    assert "selected" in sc_hunt.signals
+
+    evidence_node = Path(r"C:\Users\NX3GAMES\AppData\Local\Poe2Guide\training\score_rl\evidence\node.jpg")
+    if evidence_node.is_file():
+        from dataclasses import replace as dc_replace
+        raw_node = cv2.imread(str(evidence_node))
+        fn = cv2.resize(raw_node, (960, 576), interpolation=cv2.INTER_AREA)
+        r_live = sc.Reader()
+        r_live.bind(fn, raw_node)
+        obs_live = dc_replace(build_atlas_observation_from_frame(fn, zone_kind="hideout"), inventory_open=False)
+        monkeypatch.setattr(sc, "activation_point", lambda *_: (580, 272))
+        monkeypatch.setattr(r_live, "region", lambda *args: [{"text": "이동"}])
+        sc_live = r_live.atlas(fn, obs_live, None)
+        assert "travel_only" in sc_live.signals
+        live_nodes = [t for t in sc_live.targets if t.name == "node"]
+        assert len(live_nodes) >= 1
+        assert all(not (465 <= t.point[0] <= 695 and 107 <= t.point[1] <= 304) for t in live_nodes)
+        assert any(t.name == "close" for t in sc_live.targets)
+
+
+def test_v11484_bag_occupied_cells_ignores_single_pixel_noise_and_inserted_node_not_travel_only(monkeypatch):
+    import numpy as np
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_atlas_mapping import AtlasObservation
+
+    raw = np.zeros((1351, 2560, 3), np.uint8)
+    pitch = 1351 * .0486
+    xs = [round(2560 * .683 + pitch * i) for i in range(13)]
+    ys = [round(1351 * .55 + pitch * j) for j in range(6)]
+    for x in xs:
+        raw[ys[0]:ys[-1], max(0, x - 1):x + 2] = (75, 75, 75)
+    for y in ys:
+        raw[max(0, y - 1):y + 2, xs[0]:xs[-1]] = (75, 75, 75)
+    raw[(ys[0] + ys[1]) // 2, (xs[0] + xs[1]) // 2] = (255, 255, 255)
+    assert sc._bag_occupied_cells(raw) == ()
+    cx1, cy1 = (xs[2] + xs[3]) // 2, (ys[1] + ys[2]) // 2
+    raw[cy1 - 12:cy1 + 12, cx1 - 12:cx1 + 12] = (170, 175, 140)
+    occ = sc._bag_occupied_cells(raw)
+    assert occ == ((round((xs[2] + xs[3]) * 480 / 2560), round((ys[1] + ys[2]) * 288 / 1351)),)
+
+    f = np.full((576, 960, 3), 40, np.uint8)
+    reader = sc.Reader()
+    reader.bind(f, f)
+    monkeypatch.setattr(sc, "activation_point", lambda *_: (425, 390))
+    monkeypatch.setattr(reader, "region", lambda *args: [{"text": "이동"}])
+    obs_inserted = AtlasObservation(
+        zone_kind="hideout",
+        atlas_ui_open=True,
+        atlas_node_selected=False,
+        waystone_inserted=True,
+        waystone_slot_point=(0.415, 0.5466),
+        activate_button_point=(425 / 960, 390 / 576),
+        inventory_open=False,
+    )
+    sc_ins = reader.atlas(f, obs_inserted, None)
+    assert sc_ins is not None and "travel_only" not in sc_ins.signals
+

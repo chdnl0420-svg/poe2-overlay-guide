@@ -162,6 +162,17 @@ class AtlasProgress:
         self._missing_since = None
         self._pending_since = None
 
+    def reset_panel(self):
+        self.last = None
+        self.offered = None
+        self.pending = None
+        self.confirmations = 0
+        self.interrupted = False
+        self.requested = False
+        self._unsent_allocation = None
+        self._missing_since = None
+        self._pending_since = None
+
     def panel(self, reader, frame, scene, cursor, detail):
         from .vision_score_scene import Scene,Target,_close_button
         if detail not in ("","메뉴 또는 패널","HUD 미감지","생명력 확인 실패"):

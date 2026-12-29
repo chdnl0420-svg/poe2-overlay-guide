@@ -137,6 +137,8 @@ class ScoreRun:
         self.reader = Reader()
         self.supply = WaystoneSupply(root)
         self.atlas_progress = AtlasProgress()
+        self._atlas_checked_cleared = len(self.book.cleared)
+        self._atlas_checked_cycles = self.book.cycles
         self.supply.tier = self.reader.desired_tier = self.book.desired_tier
         self.recent_combat = deque()
         self.death_summary = ""
@@ -157,6 +159,7 @@ class ScoreRun:
         self._active_cluster = None
         self._atlas_since = None
         self._atlas_checked_view = None
+        self._penalized_repeat_view = None
         self._uninserted_setup_bonus = 0.
         self._hub_target_best = {}
         self._timed_frame = None
@@ -528,7 +531,6 @@ class ScoreRun:
                     self._visits.pop(offer.screen,None)
                 else:
                     self._visits.clear()
-                    self._atlas_checked_view = False
                 self.ui_actions.pop("repeat_view",None)
         if (self.revive_due and offer.screen=="death" and offer.action.kind=="click"
                 and offer.action.label=="revive"):
@@ -543,6 +545,7 @@ class ScoreRun:
                 and {"personal","bag_unmarked","stock"}.issubset(offer.signals)):
             self.ui_actions["supplied"] = (offer,now,None)
             self.refill_seen = 0
+            self.supply.stash_counts = None
         if (offer.screen=="field" and offer.action.kind=="click" and offer.action.label=="button"
                 and "button" in offer.targets and "ring" not in offer.targets and offer.zone not in self.book.portals):
             previous,self._last_opener=self._last_opener,(offer.zone,now)
@@ -577,6 +580,7 @@ class ScoreRun:
         if offer.screen == "atlas" and offer.action.label == "activate":
             self._device_receipt = None
             self._receipt_empty_frames = 0
+            self.supply.stash_counts = None
             self.activation = (offer.zone, now, 0)
             if self._activation_inserted == offer.zone:
                 extra = tuple(k for k in ("inserted", f"slot_tier_{self.book.desired_tier}")
@@ -722,6 +726,9 @@ class ScoreRun:
         if not visit:
             return
         opener,stamp,_=visit
+        if opener is self._penalized_repeat_view:
+            self.ui_actions.pop("repeat_view",None)
+            return
         if (not zone or zone!=opener.zone or deaths or not 0<now-stamp<=10.
                 or scores or scene.screen not in self.interface.screens):
             self.ui_actions.pop("repeat_view",None)
@@ -753,14 +760,15 @@ class ScoreRun:
                 previous=self._visits.get(screen)
                 self._visits[screen]=(self._view,now)
                 recheck = (opener.action.label == "open_atlas_tree" and "atlas_checked" in opener.signals
-                           and screen == "atlas_tree" and self._view[3] == self.atlas_progress.points
+                           and screen == "atlas_tree" and len(self._view) >= 4
+                           and self._view[3] == self.atlas_progress.points
                            and self._atlas_checked_view == self._view)
                 if screen == "atlas_tree" and self.atlas_progress.checked:
                     self._atlas_checked_view = self._view
                 if recheck or (previous and previous[0]==self._view and 0<now-previous[1]<=30.):
                     elapsed = max(0., now - stamp - self._visit_delay)
                     penalty = -.035*min(3., elapsed)
-                    scores["repeat_view"] = min(-2.0, penalty) if recheck else penalty
+                    scores["repeat_view"] = min(-2.75, penalty) if recheck else penalty
                     return
             self.ui_actions.pop("repeat_view",None)
 
@@ -1294,7 +1302,15 @@ class ScoreRun:
             self._hub_blocked_dir = self._field_blocked_dir = None
             self._clear_valid_portal()
         if zone!=self.zone and self.zone:
-            self.atlas_progress = AtlasProgress()
+            if (len(self.book.cleared) > self._atlas_checked_cleared
+                    or self.book.cycles > self._atlas_checked_cycles):
+                self.atlas_progress = AtlasProgress()
+                self._atlas_checked_view = None
+                self._penalized_repeat_view = None
+                self._atlas_checked_cleared = len(self.book.cleared)
+                self._atlas_checked_cycles = self.book.cycles
+            else:
+                self.atlas_progress.reset_panel()
             self.supply.observe("",zone,captured)
             self.reader._bag_tiers.clear()
         if zone!=self.zone or deaths or scene.screen!="field":
@@ -1303,7 +1319,6 @@ class ScoreRun:
         if zone != self.zone:
             self._visits.clear()
             self._atlas_since = None
-            self._atlas_checked_view = None
             if kind == "hideout":
                 self._landmark_rebased.discard(zone)
             self.exploration = Exploration()
@@ -1537,8 +1552,12 @@ class ScoreRun:
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
         if (scene.screen == "hideout" and self.atlas_progress.checked
-                and "atlas_check_available" in scene.signals and "atlas_checked" not in scene.signals):
-            scene = replace(scene, signals=scene.signals + ("atlas_checked",))
+                and ("atlas_check_available" in scene.signals or "atlas_checked" in scene.signals)):
+            sigs = tuple(s for s in scene.signals if s != "atlas_check_available")
+            if "atlas_checked" not in sigs:
+                sigs = sigs + ("atlas_checked",)
+            if sigs != scene.signals:
+                scene = replace(scene, signals=sigs)
         signals = set(scene.signals)
         refill=self.ui_actions.get("supplied")
         if refill:
@@ -1653,6 +1672,7 @@ class ScoreRun:
             signals.add("waypoint")
         self.was_open = visible
         if self.activation_confirmed(scene, zone, captured):
+            self.supply.stash_counts = None
             signals.add("activated")
             if self._activation_inserted == zone and zone == self.book.private_hub:
                 signals.update(("inserted", "occupied", f"slot_tier_{self.book.desired_tier}"))
@@ -1675,12 +1695,29 @@ class ScoreRun:
                 link=self.ui_actions.get(stage)
                 if link and link[0].zone==zone and 0<captured-link[1]<=20. and link[1]<=self.selection[1]:
                     signals.add(stage+"_setup")
+        bag_confirmed = self.supply.bag_count
+        bag_ok = (bag_confirmed is not None and bag_confirmed[0] == self.book.desired_tier and bag_confirmed[1] >= 1)
+        bag_fallback = (bag_confirmed is None and self.book.desired_tier == 1 and self.supply.stash_at < 0)
+        if (zone == self.book.private_hub and not self.book.supplied and not deaths
+                and not self.ui_actions.get("supplied")
+                and (({"personal", "bag_marked"}.issubset(signals) and (bag_ok or bag_fallback))
+                     or (scene.screen == "atlas" and "stone" in visible))):
+            self.book.supplied = True
+            self.book.paid_stages.add("supplied")
+            self.book.save()
         if self.book.supplied:
             self._device_checked_unsupplied = None
         book_signals = (signals - {"slot_empty"}
                         if (activating_now and "occupied" not in signals and "tier_incompatible" not in signals)
                         else signals)
         scores=self.book.observe(zone, kind, atlas, deaths, book_signals)
+        if (len(self.book.cleared) > self._atlas_checked_cleared
+                or self.book.cycles > self._atlas_checked_cycles):
+            self.atlas_progress = AtlasProgress()
+            self._atlas_checked_view = None
+            self._penalized_repeat_view = None
+            self._atlas_checked_cleared = len(self.book.cleared)
+            self._atlas_checked_cycles = self.book.cycles
         if self.book.supplied and self.book.stages.isdisjoint(("inserted", "activated")) and zone == self.book.private_hub and not deaths:
             self._uninserted_setup_bonus += sum(scores.get(k, 0.) for k in ("atlas", "selected"))
         else:
@@ -1942,6 +1979,33 @@ class ScoreRun:
                     and ((not before_forbidden and previous.action.kind != "wait")
                          or (before_forbidden and not (previous.action.kind == "click" and previous.action.label == "close")))):
                 self.rewards["forbidden_action"] = -2.75
+            if (not terminal and previous.action.label == "open_atlas_tree"
+                    and "atlas_checked" in previous.signals and previous.offered > 1
+                    and "atlas_point_verified" not in scene.signals
+                    and all(t.name != "atlas_allocate" for t in scene.targets)):
+                points = self.atlas_progress.points
+                gained = (
+                    isinstance(self._atlas_checked_view, tuple)
+                    and len(self._atlas_checked_view) >= 4
+                    and points is not None
+                    and self._atlas_checked_view[3] is not None
+                    and points > self._atlas_checked_view[3]
+                )
+                if not gained and not any(o is previous and ev == "repeat_view" for o, ev, _ in recovered):
+                    self.rewards["repeat_view"] = -2.75
+                    self.ui_actions.pop("repeat_view", None)
+                    self._penalized_repeat_view = previous
+            if (not deaths and scene.screen != "death" and previous.screen == "hideout"
+                    and previous.zone == self.book.private_hub and "stale_portal" in previous.signals
+                    and previous.action.kind == "click" and previous.action.label == "ring"
+                    and previous.offered > 1):
+                self.rewards["repeat_map"] = -2.75
+                entered = self.ui_actions.get("entered")
+                if entered and entered[0] is previous:
+                    self.ui_actions.pop("entered", None)
+                rep = self.ui_actions.get("repeat_map")
+                if rep and rep[0] is previous:
+                    self.ui_actions.pop("repeat_map", None)
             if (not terminal and previous.screen in self.interface.screens and scene.screen in self.interface.screens
                     and not self.rewards and previous.offered > 1):
                 before = previous.screen, frozenset(previous.signals), sorted(previous.targets)
@@ -1975,7 +2039,7 @@ class ScoreRun:
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:
-                bootstrap_blocked = terminal or bool({"interface_waste", "repeat_view", "forbidden_action"}.intersection(self.rewards))
+                bootstrap_blocked = terminal or bool({"interface_waste", "repeat_view", "repeat_map", "forbidden_action"}.intersection(self.rewards))
                 total_reward = sum(self.rewards.values())
                 if bootstrap_blocked and not terminal and total_reward < 0.:
                     q_cur = float(self.policy.values(previous.state, [previous.vector])[0])

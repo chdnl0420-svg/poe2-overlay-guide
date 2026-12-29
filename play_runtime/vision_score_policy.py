@@ -426,6 +426,9 @@ class ScorePolicy:
         self.replay.append(transition)
         self.skips.append(bool(next_state is None and bootstrap_blocked))
         self._train([transition])
+        if bootstrap_blocked and next_state is None and reward <= -2.0:
+            for _ in range(5):
+                self._train([transition])
         if len(self.replay) >= 12:
             indices = self.rng.integers(len(self.replay), size=12)
             self._train([self.replay[i] for i in indices])
