@@ -206,16 +206,13 @@ class RecorderTests(unittest.TestCase):
         state = self.rec.status()
         self.assertEqual((state["frames"], state["events"], state["reason"]), (5, 1, "stopped"))
         folders = list((self.root / "sessions").iterdir())
-        self.assertEqual(len(folders), 2)
-        for folder in folders:
-            rows = [json.loads(line) for line in (folder / "manifest.jsonl").read_text().splitlines()]
-            events = (folder / "events.jsonl").read_text()
-            if folder.name == state["session"]:
-                self.assertEqual([(r["segment"], r["actions"]) for r in rows], [(1, []), (1, []), (1, []), (1, [])])
-                self.assertFalse(events)
-            else:
-                self.assertEqual(len(rows), 1)
-                self.assertEqual(json.loads(events)["event"], "down")
+        self.assertEqual(len(folders), 1)
+        self.assertEqual(folders[0].name, state["session"])
+        rows = [json.loads(line) for line in (folders[0] / "manifest.jsonl").read_text().splitlines()]
+        events = [json.loads(line) for line in (folders[0] / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["segment"], r["actions"]) for r in rows], [(0, ["mouse_right"]), (1, []), (1, []), (1, []), (1, [])])
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event"], "down")
 
     def test_guide_requests_restore_once(self):
         controller, user = Mock(), Mock()

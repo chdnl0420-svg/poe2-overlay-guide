@@ -405,22 +405,17 @@ class RecordingIdleMinuteTests(unittest.TestCase):
 
                 self.assertEqual(state["frames"], 5)
                 self.assertAlmostEqual(state["recorded_seconds"], 60.9, places=3)
-                self.assertEqual(len(state["recording_folders"]), 2)
+                self.assertEqual(len(state["recording_folders"]), 1)
 
                 folder0 = self.root / "sessions" / state["recording_folders"][0]
-                folder1 = self.root / "sessions" / state["recording_folders"][1]
-                rows0 = [json.loads(line) for line in (folder0 / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
-                rows1 = [json.loads(line) for line in (folder1 / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
-                self.assertEqual([r["segment"] for r in rows0], [0, 0, 0])
-                self.assertEqual([r["t"] for r in rows0], [10.0, 40.0, 69.9])
-                self.assertEqual([r["segment"] for r in rows1], [1, 1])
-                self.assertEqual([r["t"] for r in rows1], [130.5, 131.5])
+                rows = [json.loads(line) for line in (folder0 / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([r["segment"] for r in rows], [0, 0, 0, 1, 1])
+                self.assertEqual([r["t"] for r in rows], [10.0, 40.0, 69.9, 130.5, 131.5])
                 if wake_kind == "stationary_shot":
-                    self.assertEqual(rows1[0]["actions"], ["mouse_right"])
+                    self.assertEqual(rows[3]["actions"], ["mouse_right"])
 
                 sec0, _ = learning_history._segment(folder0)
-                sec1, _ = learning_history._segment(folder1)
-                self.assertAlmostEqual(sec0 + sec1, 60.9, places=3)
+                self.assertAlmostEqual(sec0, 60.9, places=3)
 
                 self.assertEqual(len(stub.observed), 5)
                 self.assertEqual([r["t"] for r in stub.observed], [10.0, 40.0, 69.9, 130.5, 131.5])

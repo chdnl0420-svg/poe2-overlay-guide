@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
@@ -33,6 +34,8 @@ TAG_RECORDINGS = "recordings-inbox"
 TAG_AUDIT = "audit-inbox"
 TAG_MODELS = "models-latest"
 MAX_ZIP_BYTES = 450 * 1024 * 1024
+BATCH_ZIP_MAX_BYTES = 120 * 1024 * 1024
+BATCH_MAX_SESSIONS = 25
 _GITHUB_API = "https://api.github.com"
 _AUTH_FILENAME = "github_sync_auth.dat"
 _SYNC_STATE_FILENAME = "github_sync_cache.json"
@@ -40,6 +43,8 @@ _DEFAULT_AUDIT_LOCK = threading.Lock()
 _AUTH_LOCK = threading.Lock()
 _MODEL_SYNC_LOCK = threading.Lock()
 _RECORDING_UPLOAD_LOCK = threading.Lock()
+_UPLOAD_STATE_LOCK = threading.Lock()
+_UPLOAD_STATE = {"running": False, "rescan": False, "clear_active": False}
 DEFAULT_MODEL_SYNC_INTERVAL_SEC = 600.0
 DEFAULT_AUDIT_BATCH_SIZE = 20
 DEFAULT_AUDIT_INTERVAL_SEC = 360.0
@@ -532,16 +537,52 @@ def _default_sync_cache_path(training_root: Path | str | None = None) -> Path:
 
 def _mask_jpeg_bytes_for_upload(src_path: Path) -> bytes:
     raw = src_path.read_bytes()
+    if not raw:
+        return raw
     arr = np.frombuffer(raw, np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if arr.size == 0:
+        return raw
+    from .demo_recording import default_chat_detectors_active, fast_chat_probe_bgr, mask_chat_only_bgr
+    if default_chat_detectors_active():
+        try:
+            half = cv2.imdecode(arr, cv2.IMREAD_REDUCED_COLOR_2)
+            if half is not None and not fast_chat_probe_bgr(half):
+                return raw
+        except Exception:
+            pass
+    try:
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return raw
     if img is None or img.ndim != 3 or img.shape[2] != 3:
         return raw
-    from .demo_recording import mask_chat_only_bgr
     masked_img, changed = mask_chat_only_bgr(img, copy=False, fail_closed=True)
     if not changed:
         return raw
     ok, enc = cv2.imencode(".jpg", masked_img, [cv2.IMWRITE_JPEG_QUALITY, 82])
-    return enc.tobytes() if ok else raw
+    if not ok:
+        raise RuntimeError(f"failed to encode masked jpeg: {src_path.name}")
+    return enc.tobytes()
+
+
+def _prepare_frames_parallel(frame_paths: list[Path], on_progress=None) -> dict[Path, bytes]:
+    total = len(frame_paths)
+    if total == 0:
+        return {}
+    if total == 1:
+        data = _mask_jpeg_bytes_for_upload(frame_paths[0])
+        if on_progress is not None:
+            on_progress(1, 1)
+        return {frame_paths[0]: data}
+    workers = min(8, max(2, os.cpu_count() or 4), total)
+    step = max(1, total // 15)
+    prepared: dict[Path, bytes] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for idx, (fp, data) in enumerate(zip(frame_paths, pool.map(_mask_jpeg_bytes_for_upload, frame_paths)), start=1):
+            prepared[fp] = data
+            if on_progress is not None and (idx == total or idx % step == 0):
+                on_progress(idx, total)
+    return prepared
 
 
 def _safe_bundle_filename(raw_name: str, default_name: str, ext: str) -> str:
@@ -788,15 +829,36 @@ def _write_recording_part_zip(
     manifest: Path,
     events: Path,
     include_logs: bool,
+    prepared: dict[Path, bytes] | None = None,
 ) -> int:
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr("meta.json", json.dumps(part_meta, ensure_ascii=False, indent=2))
+        zf.writestr("meta.json", json.dumps(part_meta, ensure_ascii=False, indent=2), compress_type=zipfile.ZIP_DEFLATED)
         if include_logs:
-            zf.write(manifest, arcname="manifest.jsonl")
+            zf.write(manifest, arcname="manifest.jsonl", compress_type=zipfile.ZIP_DEFLATED)
             if events.is_file():
-                zf.write(events, arcname="events.jsonl")
+                zf.write(events, arcname="events.jsonl", compress_type=zipfile.ZIP_DEFLATED)
         for fp in part_frames:
-            zf.writestr(f"frames/{fp.name}", _mask_jpeg_bytes_for_upload(fp))
+            data = prepared[fp] if (prepared is not None and fp in prepared) else _mask_jpeg_bytes_for_upload(fp)
+            zf.writestr(f"frames/{fp.name}", data, compress_type=zipfile.ZIP_STORED)
+    return zip_path.stat().st_size
+
+
+def _write_recording_batch_zip(
+    zip_path: Path,
+    batch_meta: dict,
+    session_items: list[tuple[Path, Path, Path | None, list[Path]]],
+    prepared: dict[Path, bytes],
+) -> int:
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("meta.json", json.dumps(batch_meta, ensure_ascii=False, indent=2), compress_type=zipfile.ZIP_DEFLATED)
+        for folder, manifest, events, frames in session_items:
+            sid = folder.name
+            zf.write(manifest, arcname=f"sessions/{sid}/manifest.jsonl", compress_type=zipfile.ZIP_DEFLATED)
+            if events is not None and events.is_file():
+                zf.write(events, arcname=f"sessions/{sid}/events.jsonl", compress_type=zipfile.ZIP_DEFLATED)
+            for fp in frames:
+                data = prepared[fp] if fp in prepared else _mask_jpeg_bytes_for_upload(fp)
+                zf.writestr(f"sessions/{sid}/frames/{fp.name}", data, compress_type=zipfile.ZIP_STORED)
     return zip_path.stat().st_size
 
 
@@ -865,6 +927,36 @@ def upload_recording_session(
     if cur:
         chunks.append(cur)
 
+    uploaded_assets: list[str] = []
+    base_name = f"rec_{created_utc}_{machine}_{sid[:12]}"
+    est_session_bytes = sum(fp.stat().st_size for fp in frame_files) + overhead
+    pack_total = max(int(total_batch_bytes or 0), prior_sent_bytes + est_session_bytes)
+    total_frame_count = len(frame_files)
+    prepared_so_far = 0
+
+    def _pack_progress(done_n: int, tot_n: int, *, base_done: int = 0) -> None:
+        frac = (base_done + done_n) / max(1, total_frame_count)
+        if session_total <= 1:
+            pct = 15.0 * frac
+        else:
+            s_lo = 100.0 * (session_index - 1) / session_total
+            s_hi = 100.0 * session_index / session_total
+            pct = s_lo + (s_hi - s_lo) * (0.15 * frac)
+        _emit_progress(
+            progress_cb,
+            {
+                "phase": "packaging",
+                "session_index": session_index,
+                "session_total": session_total,
+                "part_index": 1,
+                "part_total": max(1, len(chunks)),
+                "sent_bytes": prior_sent_bytes,
+                "total_bytes": pack_total,
+                "percent": round(min(100.0, pct), 1),
+            },
+        )
+
+    _pack_progress(0, total_frame_count)
     release = None
     tried_tokens = {resolved_token}
     for attempt in range(3):
@@ -879,19 +971,35 @@ def upload_recording_session(
                     tried_tokens.add(resolved_token)
                     continue
             raise
-    uploaded_assets: list[str] = []
-    base_name = f"rec_{created_utc}_{machine}_{sid[:12]}"
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp_dir = Path(tmp_str)
         built_parts: list[Path] = []
         idx = 0
         pending_chunks = list(chunks)
+        chunk_cache: dict[Path, bytes] = {}
         while pending_chunks:
             part_frames = pending_chunks.pop(0)
+            missing = [fp for fp in part_frames if fp not in chunk_cache]
+            if missing:
+                base_done = prepared_so_far
+                new_prep = _prepare_frames_parallel(
+                    missing,
+                    on_progress=lambda dn, tn, bd=base_done: _pack_progress(dn, tn, base_done=bd),
+                )
+                chunk_cache.update(new_prep)
+                prepared_so_far += len(missing)
             include_logs = (idx == 0)
             probe_path = tmp_dir / f"probe_{idx:03d}.zip"
             part_meta = dict(meta, part=idx + 1, total_parts=idx + 1 + len(pending_chunks))
-            actual_sz = _write_recording_part_zip(probe_path, part_meta, part_frames, manifest, events, include_logs)
+            actual_sz = _write_recording_part_zip(
+                probe_path,
+                part_meta,
+                part_frames,
+                manifest,
+                events,
+                include_logs,
+                prepared=chunk_cache,
+            )
             if actual_sz > limit_bytes:
                 probe_path.unlink(missing_ok=True)
                 if len(part_frames) > 1:
@@ -907,8 +1015,11 @@ def upload_recording_session(
                         pending_chunks.insert(0, part_frames)
                         continue
                 raise ValueError(f"recording part exceeds max_zip_bytes ({actual_sz} > {limit_bytes})")
+            for fp in part_frames:
+                chunk_cache.pop(fp, None)
             built_parts.append(probe_path)
             idx += 1
+        chunk_cache.clear()
 
         total_parts = len(built_parts)
         session_zip_bytes = sum(p.stat().st_size for p in built_parts)
@@ -999,6 +1110,262 @@ def upload_recording_session(
     }
 
 
+def _upload_recording_batch(
+    batch_items: list[tuple[Path, Path, Path | None, list[Path]]],
+    *,
+    token: str | None = None,
+    auth_path: Path | str | None = None,
+    repo: str = SYNC_REPO,
+    cache_path: Path | None = None,
+    progress_cb=None,
+    done_sessions: int = 0,
+    total_sessions: int = 1,
+    prior_sent_bytes: int = 0,
+    total_batch_bytes: int = 0,
+    batch_max_bytes: int = BATCH_ZIP_MAX_BYTES,
+) -> dict:
+    active_items = []
+    for folder, manifest, events, frames in batch_items:
+        if (
+            folder.is_symlink()
+            or (folder / ".recording_active").is_file()
+            or (folder / ".uploaded_github.json").is_file()
+            or manifest.is_symlink()
+            or not manifest.is_file()
+            or not frames
+        ):
+            continue
+        safe_frames = [fp for fp in frames if not fp.is_symlink() and fp.is_file()]
+        if safe_frames:
+            active_items.append((folder, manifest, events if (events is not None and not events.is_symlink()) else None, safe_frames))
+    pre_skipped = len(batch_items) - len(active_items)
+    if not active_items:
+        return {"uploaded": 0, "skipped": pre_skipped, "errors": 0, "assets": [], "zip_bytes": 0}
+    if len(active_items) == 1:
+        folder = active_items[0][0]
+        res = upload_recording_session(
+            folder,
+            token=token,
+            auth_path=auth_path,
+            repo=repo,
+            max_zip_bytes=max(32768, int(batch_max_bytes)),
+            cache_path=cache_path,
+            progress_cb=progress_cb,
+            session_index=min(total_sessions, done_sessions + 1),
+            session_total=total_sessions,
+            prior_sent_bytes=prior_sent_bytes,
+            total_batch_bytes=total_batch_bytes,
+            _emit_done=False,
+        )
+        return {
+            "uploaded": 1 if res.get("uploaded") else 0,
+            "skipped": pre_skipped + (0 if res.get("uploaded") else 1),
+            "errors": 0,
+            "assets": list(res.get("assets") or ()),
+            "zip_bytes": int(res.get("zip_bytes") or 0),
+        }
+
+    resolved_token, source = (token, "explicit") if token else resolve_sync_token(auth_path)
+    if not resolved_token:
+        raise RuntimeError("no_token")
+    resolved_cache = cache_path
+    all_frames = [fp for _, _, _, frames in active_items for fp in frames]
+    s_lo = 100.0 * done_sessions / max(1, total_sessions)
+    s_hi = 100.0 * (done_sessions + len(active_items)) / max(1, total_sessions)
+    est_group_bytes = sum(
+        fp.stat().st_size for fp in all_frames
+    ) + sum(
+        m.stat().st_size + (e.stat().st_size if e is not None and e.is_file() else 0)
+        for _, m, e, _ in active_items
+    )
+    pack_total = max(int(total_batch_bytes or 0), prior_sent_bytes + est_group_bytes)
+
+    def _pack_progress(done_n: int, tot_n: int) -> None:
+        frac = done_n / max(1, tot_n)
+        pct = s_lo + (s_hi - s_lo) * (0.15 * frac)
+        _emit_progress(
+            progress_cb,
+            {
+                "phase": "packaging",
+                "session_index": min(total_sessions, done_sessions + len(active_items)),
+                "session_total": total_sessions,
+                "part_index": 1,
+                "part_total": 1,
+                "sent_bytes": prior_sent_bytes,
+                "total_bytes": pack_total,
+                "percent": round(min(100.0, pct), 1),
+            },
+        )
+
+    _pack_progress(0, len(all_frames))
+    release = None
+    tried_tokens = {resolved_token}
+    for attempt in range(3):
+        try:
+            release = _get_or_create_release(repo, TAG_RECORDINGS, resolved_token, cache_path=resolved_cache)
+            break
+        except RuntimeError as exc:
+            if attempt < 2 and getattr(exc, "http_code", None) == 401:
+                new_tok, new_src = _refresh_token_after_401(resolved_token, source, auth_path, tried_tokens)
+                if new_tok:
+                    resolved_token, source = new_tok, new_src
+                    tried_tokens.add(resolved_token)
+                    continue
+            raise
+
+    prepared_frames = _prepare_frames_parallel(all_frames, on_progress=_pack_progress)
+    created_utc = _utc_stamp()
+    machine = _sanitize_node_name()
+    uploaded_assets: list[str] = []
+    uploaded_count = 0
+    total_zip_bytes = 0
+    pending_batches = [active_items]
+    oversized_singles: list[Path] = []
+    limit_bytes = max(32768, int(batch_max_bytes))
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp_dir = Path(tmp_str)
+        built_zips: list[tuple[str, Path, list[tuple[Path, Path, Path | None, list[Path]]]]] = []
+        b_idx = 0
+        while pending_batches:
+            chunk_items = pending_batches.pop(0)
+            sids = [f.name for f, _, _, _ in chunk_items]
+            frame_cnt = sum(len(frames) for _, _, _, frames in chunk_items)
+            batch_hash = hashlib.sha256("|".join(sids).encode("utf-8")).hexdigest()[:8]
+            zip_name = f"rec_{created_utc}_{machine}_batch_{batch_hash}.zip"
+            zip_path = tmp_dir / f"batch_{b_idx:03d}.zip"
+            batch_meta = {
+                "schema": 2,
+                "kind": "manual_recording_batch",
+                "session_ids": sids,
+                "created_utc": created_utc,
+                "machine": platform.node() or machine,
+                "frame_count": frame_cnt,
+            }
+            actual_sz = _write_recording_batch_zip(zip_path, batch_meta, chunk_items, prepared_frames)
+            if actual_sz > limit_bytes:
+                zip_path.unlink(missing_ok=True)
+                if len(chunk_items) >= 2:
+                    mid = len(chunk_items) // 2
+                    pending_batches.insert(0, chunk_items[mid:])
+                    pending_batches.insert(0, chunk_items[:mid])
+                    continue
+                oversized_singles.append(chunk_items[0][0])
+                continue
+            built_zips.append((zip_name, zip_path, chunk_items))
+            b_idx += 1
+        prepared_frames.clear()
+
+        group_zip_total = sum(p.stat().st_size for _, p, _ in built_zips)
+        display_total = max(int(total_batch_bytes or 0), prior_sent_bytes + group_zip_total)
+        _emit_progress(
+            progress_cb,
+            {
+                "phase": "packaging",
+                "session_index": min(total_sessions, done_sessions + len(active_items)),
+                "session_total": total_sessions,
+                "part_index": 1,
+                "part_total": max(1, len(built_zips)),
+                "sent_bytes": prior_sent_bytes,
+                "total_bytes": display_total,
+                "percent": round(min(100.0, s_lo + (s_hi - s_lo) * 0.15), 1),
+            },
+        )
+        sent_so_far = 0
+        last_err = None
+        for z_idx, (zip_name, zip_path, chunk_items) in enumerate(built_zips, start=1):
+            z_size = zip_path.stat().st_size
+
+            def _chunk_cb(sent_in_zip: int, zip_tot: int, base_off: int = sent_so_far, zi: int = z_idx):
+                cur_sent = base_off + min(sent_in_zip, zip_tot)
+                frac = min(1.0, cur_sent / max(1, group_zip_total))
+                pct = s_lo + (s_hi - s_lo) * (0.15 + 0.85 * frac)
+                _emit_progress(
+                    progress_cb,
+                    {
+                        "phase": "uploading",
+                        "session_index": min(total_sessions, done_sessions + len(active_items)),
+                        "session_total": total_sessions,
+                        "part_index": zi,
+                        "part_total": len(built_zips),
+                        "sent_bytes": prior_sent_bytes + cur_sent,
+                        "total_bytes": display_total,
+                        "percent": round(min(100.0, pct), 1),
+                    },
+                )
+
+            try:
+                _upload_release_asset(
+                    release,
+                    zip_path,
+                    zip_name,
+                    resolved_token,
+                    repo,
+                    cache_path=resolved_cache,
+                    on_chunk=_chunk_cb,
+                )
+            except Exception as exc:
+                last_err = exc
+                break
+            sent_so_far += z_size
+            total_zip_bytes += z_size
+            uploaded_assets.append(zip_name)
+            batch_sids = [f.name for f, _, _, _ in chunk_items]
+            for folder, _, _, frames in chunk_items:
+                marker_payload = {
+                    "schema": 1,
+                    "uploaded_utc": _utc_stamp(),
+                    "repo": repo,
+                    "tag": TAG_RECORDINGS,
+                    "assets": [zip_name],
+                    "frame_count": len(frames),
+                    "token_source": source,
+                    "batch_session_ids": batch_sids,
+                }
+                _atomic_write_bytes(
+                    folder / ".uploaded_github.json",
+                    json.dumps(marker_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+                uploaded_count += 1
+
+    if last_err is None:
+        for single_folder in oversized_singles:
+            try:
+                s_res = upload_recording_session(
+                    single_folder,
+                    token=token,
+                    auth_path=auth_path,
+                    repo=repo,
+                    max_zip_bytes=limit_bytes,
+                    cache_path=resolved_cache,
+                    progress_cb=progress_cb,
+                    session_index=min(total_sessions, done_sessions + uploaded_count + 1),
+                    session_total=total_sessions,
+                    prior_sent_bytes=prior_sent_bytes + total_zip_bytes,
+                    total_batch_bytes=max(display_total, prior_sent_bytes + total_zip_bytes),
+                    _emit_done=False,
+                )
+                if s_res.get("uploaded"):
+                    uploaded_count += 1
+                    total_zip_bytes += int(s_res.get("zip_bytes") or 0)
+                    uploaded_assets.extend(s_res.get("assets") or ())
+                else:
+                    pre_skipped += 1
+            except Exception as exc:
+                last_err = exc
+                break
+
+    batch_errors = max(0, len(active_items) - uploaded_count) if last_err is not None else 0
+    return {
+        "uploaded": uploaded_count,
+        "skipped": pre_skipped,
+        "errors": batch_errors,
+        "assets": uploaded_assets,
+        "zip_bytes": total_zip_bytes,
+        "error": last_err,
+    }
+
+
 def upload_pending_recordings(
     training_root: Path | str,
     *,
@@ -1007,62 +1374,40 @@ def upload_pending_recordings(
     repo: str = SYNC_REPO,
     active_sessions=None,
     progress_cb=None,
+    batch_max_bytes: int = BATCH_ZIP_MAX_BYTES,
+    batch_max_sessions: int = BATCH_MAX_SESSIONS,
 ) -> dict:
-    if not _RECORDING_UPLOAD_LOCK.acquire(blocking=False):
-        return {"uploaded": 0, "skipped": 0, "errors": 0, "reason": "upload_in_progress"}
+    with _UPLOAD_STATE_LOCK:
+        if _UPLOAD_STATE["running"]:
+            _UPLOAD_STATE["rescan"] = True
+            if not active_sessions:
+                _UPLOAD_STATE["clear_active"] = True
+            return {"uploaded": 0, "skipped": 0, "errors": 0, "reason": "upload_in_progress", "rescan_queued": True}
+        _UPLOAD_STATE["running"] = True
+        _UPLOAD_STATE["rescan"] = False
+        _UPLOAD_STATE["clear_active"] = False
     try:
         root = Path(training_root)
         sessions_dir = root / "sessions"
         if not sessions_dir.is_dir():
             _emit_progress(progress_cb, {"phase": "idle", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
             return {"uploaded": 0, "skipped": 0, "errors": 0}
-        pending_folders = []
-        skipped = 0
         active_set = set(active_sessions or ())
-        try:
-            session_dirs = sorted(sessions_dir.iterdir())
-        except OSError:
-            _emit_progress(progress_cb, {"phase": "error", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0, "reason": "scan_error"})
-            return {"uploaded": 0, "skipped": 0, "errors": 1, "assets": [], "reason": "scan_error"}
-        for folder in session_dirs:
-            try:
-                if not folder.is_dir() or folder.is_symlink():
-                    continue
-                if folder.name in active_set or (folder / ".recording_active").is_file() or (folder / ".uploaded_github.json").is_file():
-                    skipped += 1
-                    continue
-                fdir = folder / "frames"
-                if not (folder / "manifest.jsonl").is_file() or not fdir.is_dir() or not any(
-                    p.is_file() and p.suffix.lower() == ".jpg" for p in fdir.iterdir()
-                ):
-                    skipped += 1
-                    continue
-                pending_folders.append(folder)
-            except OSError:
-                skipped += 1
-                continue
-        if not pending_folders:
-            _emit_progress(progress_cb, {"phase": "idle", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
-            return {"uploaded": 0, "skipped": skipped, "errors": 0, "assets": []}
-        resolved_token, _ = (token, "explicit") if token else resolve_sync_token(auth_path)
-        if not resolved_token:
-            _emit_progress(progress_cb, {"phase": "error", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0, "reason": "no_token"})
-            return {"uploaded": 0, "skipped": skipped, "errors": 0, "reason": "no_token"}
         cache_path = _default_sync_cache_path(root)
-        est_total = 0
-        for f in pending_folders:
-            try:
-                for p in (f / "frames").iterdir():
-                    if p.is_file() and p.suffix.lower() == ".jpg":
-                        est_total += p.stat().st_size
-            except OSError:
-                continue
+        max_bytes_limit = max(32768, int(batch_max_bytes))
+        max_sess_limit = max(1, int(batch_max_sessions))
         uploaded = 0
+        skipped = 0
         errors = 0
         assets: list[str] = []
         total_sent = 0
-        total_sessions = len(pending_folders)
         max_pct = [0.0]
+        rate_limited = False
+        no_token = False
+        scan_error = False
+        last_total_sessions = 0
+        last_est_total = 0
+        last_s_idx = 1
 
         def _monotonic_cb(payload: dict) -> None:
             out = dict(payload)
@@ -1075,59 +1420,186 @@ def upload_pending_recordings(
                 out["percent"] = 100.0
             _emit_progress(progress_cb, out)
 
-        init_pct = round(min(2.0, 100.0 * 0.05 / max(1, total_sessions)), 1)
-        _monotonic_cb(
-            {
-                "phase": "packaging",
-                "session_index": 1,
-                "session_total": total_sessions,
-                "part_index": 1,
-                "part_total": 1,
-                "sent_bytes": 0,
-                "total_bytes": est_total,
-                "percent": init_pct,
-            },
-        )
-        rate_limited = False
-        last_s_idx = 1
-        for s_idx, folder in enumerate(pending_folders, start=1):
-            last_s_idx = s_idx
+        for _rescan_pass in range(8):
+            pending_entries = []
+            pass_skipped = 0
             try:
-                res = upload_recording_session(
-                    folder,
-                    token=token,
-                    auth_path=auth_path,
-                    repo=repo,
-                    cache_path=cache_path,
-                    progress_cb=_monotonic_cb,
-                    session_index=s_idx,
-                    session_total=total_sessions,
-                    prior_sent_bytes=total_sent,
-                    total_batch_bytes=est_total,
-                    _emit_done=False,
-                )
-            except RuntimeError as exc:
-                errors += 1
-                if getattr(exc, "http_code", None) in (403, 429) or "rate_limit_backoff" in str(exc):
-                    rate_limited = True
+                session_dirs = sorted(sessions_dir.iterdir())
+            except OSError:
+                scan_error = True
+                break
+            for folder in session_dirs:
+                try:
+                    if not folder.is_dir() or folder.is_symlink():
+                        continue
+                    if folder.name in active_set or (folder / ".recording_active").is_file() or (folder / ".uploaded_github.json").is_file():
+                        pass_skipped += 1
+                        continue
+                    manifest = folder / "manifest.jsonl"
+                    fdir = folder / "frames"
+                    if manifest.is_symlink() or not manifest.is_file() or fdir.is_symlink() or not fdir.is_dir():
+                        pass_skipped += 1
+                        continue
+                    frame_files = sorted(
+                        p for p in fdir.iterdir()
+                        if not p.is_symlink() and p.is_file() and p.suffix.lower() == ".jpg"
+                    )
+                    if not frame_files:
+                        pass_skipped += 1
+                        continue
+                    events = folder / "events.jsonl"
+                    ev_path = events if (events.is_file() and not events.is_symlink()) else None
+                    est_sz = manifest.stat().st_size + (ev_path.stat().st_size if ev_path is not None else 0) + sum(p.stat().st_size for p in frame_files)
+                    sort_mtime = float(manifest.stat().st_mtime)
+                    pending_entries.append((sort_mtime, folder, manifest, ev_path, frame_files, est_sz))
+                except OSError:
+                    pass_skipped += 1
+                    continue
+            if _rescan_pass == 0:
+                skipped = pass_skipped
+            if not pending_entries:
+                with _UPLOAD_STATE_LOCK:
+                    if _UPLOAD_STATE["rescan"] and _rescan_pass < 7:
+                        _UPLOAD_STATE["rescan"] = False
+                        if _UPLOAD_STATE["clear_active"]:
+                            active_set = set()
+                            _UPLOAD_STATE["clear_active"] = False
+                        continue
+                    _UPLOAD_STATE["running"] = False
+                    _UPLOAD_STATE["rescan"] = False
+                    _UPLOAD_STATE["clear_active"] = False
+                break
+            pending_entries.sort(key=lambda item: (-item[0], item[1].name))
+            resolved_token, _ = (token, "explicit") if token else resolve_sync_token(auth_path)
+            if not resolved_token:
+                no_token = True
+                break
+            est_total = sum(item[5] for item in pending_entries)
+            total_sessions = len(pending_entries)
+            pass_base_sent = total_sent
+            pass_est_total = pass_base_sent + est_total
+            last_total_sessions = total_sessions
+            last_est_total = max(last_est_total, pass_est_total)
+            groups: list[list[tuple[Path, Path, Path | None, list[Path]]]] = []
+            cur_group: list[tuple[Path, Path, Path | None, list[Path]]] = []
+            cur_bytes = 0
+            for _, folder, manifest, ev_path, frame_files, est_sz in pending_entries:
+                if est_sz > max_bytes_limit:
+                    if cur_group:
+                        groups.append(cur_group)
+                        cur_group = []
+                        cur_bytes = 0
+                    groups.append([(folder, manifest, ev_path, frame_files)])
+                    continue
+                if cur_group and (len(cur_group) >= max_sess_limit or (cur_bytes + est_sz) > max_bytes_limit):
+                    groups.append(cur_group)
+                    cur_group = []
+                    cur_bytes = 0
+                cur_group.append((folder, manifest, ev_path, frame_files))
+                cur_bytes += est_sz
+            if cur_group:
+                groups.append(cur_group)
+
+            init_pct = round(min(2.0, 100.0 * 0.05 / max(1, total_sessions)), 1)
+            _monotonic_cb(
+                {
+                    "phase": "packaging",
+                    "session_index": 1,
+                    "session_total": total_sessions,
+                    "part_index": 1,
+                    "part_total": 1,
+                    "sent_bytes": pass_base_sent,
+                    "total_bytes": pass_est_total,
+                    "percent": init_pct,
+                },
+            )
+            done_sessions = 0
+            for group in groups:
+                last_s_idx = min(total_sessions, done_sessions + 1)
+                try:
+                    if len(group) == 1:
+                        folder = group[0][0]
+                        res = upload_recording_session(
+                            folder,
+                            token=token,
+                            auth_path=auth_path,
+                            repo=repo,
+                            cache_path=cache_path,
+                            progress_cb=_monotonic_cb,
+                            session_index=min(total_sessions, done_sessions + 1),
+                            session_total=total_sessions,
+                            prior_sent_bytes=total_sent,
+                            total_batch_bytes=pass_est_total,
+                            _emit_done=False,
+                        )
+                        done_sessions += 1
+                        if res.get("uploaded"):
+                            uploaded += 1
+                            total_sent += int(res.get("zip_bytes") or 0)
+                            assets.extend(res.get("assets") or ())
+                        else:
+                            skipped += 1
+                    else:
+                        res = _upload_recording_batch(
+                            group,
+                            token=token,
+                            auth_path=auth_path,
+                            repo=repo,
+                            cache_path=cache_path,
+                            progress_cb=_monotonic_cb,
+                            done_sessions=done_sessions,
+                            total_sessions=total_sessions,
+                            prior_sent_bytes=total_sent,
+                            total_batch_bytes=pass_est_total,
+                            batch_max_bytes=max_bytes_limit,
+                        )
+                        done_sessions += len(group)
+                        uploaded += int(res.get("uploaded") or 0)
+                        skipped += int(res.get("skipped") or 0)
+                        errors += int(res.get("errors") or 0)
+                        total_sent += int(res.get("zip_bytes") or 0)
+                        assets.extend(res.get("assets") or ())
+                        b_err = res.get("error")
+                        if b_err is not None and (
+                            getattr(b_err, "http_code", None) in (403, 429) or "rate_limit_backoff" in str(b_err)
+                        ):
+                            rate_limited = True
+                            break
+                except RuntimeError as exc:
+                    done_sessions += len(group)
+                    errors += len(group)
+                    if getattr(exc, "http_code", None) in (403, 429) or "rate_limit_backoff" in str(exc):
+                        rate_limited = True
+                        break
+                    continue
+                except Exception:
+                    done_sessions += len(group)
+                    errors += len(group)
+                    continue
+            with _UPLOAD_STATE_LOCK:
+                if rate_limited or not _UPLOAD_STATE["rescan"] or _rescan_pass == 7:
+                    _UPLOAD_STATE["running"] = False
+                    _UPLOAD_STATE["rescan"] = False
+                    _UPLOAD_STATE["clear_active"] = False
                     break
-                continue
-            except Exception:
-                errors += 1
-                continue
-            if res.get("uploaded"):
-                uploaded += 1
-                total_sent += int(res.get("zip_bytes") or 0)
-                assets.extend(res.get("assets") or ())
-            else:
-                skipped += 1
-        if uploaded > 0 and errors == 0:
+                _UPLOAD_STATE["rescan"] = False
+                if _UPLOAD_STATE["clear_active"]:
+                    active_set = set()
+                    _UPLOAD_STATE["clear_active"] = False
+
+        if scan_error:
+            _emit_progress(progress_cb, {"phase": "error", "sent_bytes": total_sent, "total_bytes": max(last_est_total, total_sent), "percent": round(max_pct[0], 1), "reason": "scan_error"})
+            return {"uploaded": uploaded, "skipped": skipped, "errors": max(1, errors), "assets": assets, "sent_bytes": total_sent, "reason": "scan_error"}
+        if no_token:
+            _emit_progress(progress_cb, {"phase": "error", "sent_bytes": total_sent, "total_bytes": max(last_est_total, total_sent), "percent": round(max_pct[0], 1), "reason": "no_token"})
+            return {"uploaded": uploaded, "skipped": skipped, "errors": errors, "assets": assets, "sent_bytes": total_sent, "reason": "no_token"}
+        if uploaded > 0 and errors == 0 and not rate_limited:
             _emit_progress(
                 progress_cb,
                 {
                     "phase": "done",
-                    "session_index": total_sessions,
-                    "session_total": total_sessions,
+                    "session_index": last_total_sessions or 1,
+                    "session_total": last_total_sessions or 1,
                     "part_index": 1,
                     "part_total": 1,
                     "sent_bytes": total_sent,
@@ -1141,10 +1613,10 @@ def upload_pending_recordings(
                 {
                     "phase": "backoff",
                     "session_index": last_s_idx,
-                    "session_total": total_sessions,
+                    "session_total": last_total_sessions or 1,
                     "sent_bytes": total_sent,
-                    "total_bytes": max(est_total, total_sent),
-                    "percent": round(min(100.0, max(max_pct[0], 100.0 * total_sent / max(1, est_total))), 1) if est_total else 0.0,
+                    "total_bytes": max(last_est_total, total_sent),
+                    "percent": round(min(100.0, max(max_pct[0], 100.0 * total_sent / max(1, last_est_total))), 1) if last_est_total else 0.0,
                     "reason": "rate_limit_backoff",
                 },
             )
@@ -1154,17 +1626,20 @@ def upload_pending_recordings(
                 {
                     "phase": "error",
                     "session_index": last_s_idx,
-                    "session_total": total_sessions,
+                    "session_total": last_total_sessions or 1,
                     "sent_bytes": total_sent,
-                    "total_bytes": max(est_total, total_sent),
-                    "percent": round(min(100.0, max(max_pct[0], 100.0 * total_sent / max(1, est_total))), 1) if est_total else 0.0,
+                    "total_bytes": max(last_est_total, total_sent),
+                    "percent": round(min(100.0, max(max_pct[0], 100.0 * total_sent / max(1, last_est_total))), 1) if last_est_total else 0.0,
                 },
             )
         else:
             _emit_progress(progress_cb, {"phase": "idle", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
         return {"uploaded": uploaded, "skipped": skipped, "errors": errors, "assets": assets, "sent_bytes": total_sent}
     finally:
-        _RECORDING_UPLOAD_LOCK.release()
+        with _UPLOAD_STATE_LOCK:
+            _UPLOAD_STATE["running"] = False
+            _UPLOAD_STATE["rescan"] = False
+            _UPLOAD_STATE["clear_active"] = False
 
 
 def sync_latest_models(
@@ -1409,11 +1884,11 @@ def _write_audit_batch_zip(zip_path: Path, sample_dirs: list[Path]) -> int:
         for sdir in sample_dirs:
             js = sdir / "sample.json"
             if js.is_file():
-                zf.write(js, arcname=f"{sdir.name}/sample.json")
+                zf.write(js, arcname=f"{sdir.name}/sample.json", compress_type=zipfile.ZIP_DEFLATED)
             for fname in ("before.jpg", "after.jpg"):
                 fpath = sdir / fname
                 if fpath.is_file():
-                    zf.writestr(f"{sdir.name}/{fname}", _mask_jpeg_bytes_for_upload(fpath))
+                    zf.writestr(f"{sdir.name}/{fname}", _mask_jpeg_bytes_for_upload(fpath), compress_type=zipfile.ZIP_STORED)
     return zip_path.stat().st_size
 
 

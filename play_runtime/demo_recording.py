@@ -441,6 +441,9 @@ def _stash_grid_chat_override(frame, panels):
         return False
 
 
+_PANEL_HEADER_LOCK = threading.Lock()
+
+
 def _left_ui_panel_open(probe: np.ndarray) -> bool:
     try:
         if _stash_grid_explains_chat(probe):
@@ -469,8 +472,20 @@ def _left_ui_panel_open(probe: np.ndarray) -> bool:
     except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
         pass
     try:
+        from .vision_io_core import _has_panel_title, detect_world_or_waypoint_ui_bgr
+        hsv = cv2.cvtColor(probe, cv2.COLOR_BGR2HSV)
+        if (
+            _has_panel_title(hsv, 0.18, 0.09)
+            or _has_panel_title(hsv, 0.32, 0.11)
+            or detect_world_or_waypoint_ui_bgr(probe, hsv)
+        ):
+            return True
+    except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
+        pass
+    try:
         from ui_header_detector import detect_ui_headers
-        panels = set(detect_ui_headers(probe).visible_panels or ())
+        with _PANEL_HEADER_LOCK:
+            panels = set(detect_ui_headers(probe).visible_panels or ())
     except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
         panels = set()
     if panels - {"inventory"}:
@@ -482,17 +497,6 @@ def _left_ui_panel_open(probe: np.ndarray) -> bool:
                 return True
         except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
             pass
-    try:
-        from .vision_io_core import _has_panel_title, detect_world_or_waypoint_ui_bgr
-        hsv = cv2.cvtColor(probe, cv2.COLOR_BGR2HSV)
-        if (
-            _has_panel_title(hsv, 0.18, 0.09)
-            or _has_panel_title(hsv, 0.32, 0.11)
-            or detect_world_or_waypoint_ui_bgr(probe, hsv)
-        ):
-            return True
-    except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
-        pass
     return False
 
 
@@ -513,15 +517,53 @@ def mask_chat_only_bgr(img_bgr: np.ndarray, *, copy: bool = True, fail_closed: b
     x1 = 380 if (h, w) == (576, 960) else max(0, min(w, int(round(w * 380.0 / 960.0))))
     try:
         probe = img_bgr if (h, w) == (576, 960) else cv2.resize(img_bgr, (960, 576), interpolation=cv2.INTER_AREA)
-        if _left_ui_panel_open(probe):
-            return out, False
         if not _chat(probe):
+            return out, False
+        if _left_ui_panel_open(probe):
             return out, False
     except Exception:
         if not fail_closed:
             raise
     out[y0:y1, :x1] = 0
     return out, True
+
+
+_DEFAULT_CHAT = _chat
+_DEFAULT_STASH_GRID_EXPLAINS_CHAT = _stash_grid_explains_chat
+
+
+def fast_chat_probe_bgr(half_bgr: np.ndarray) -> bool:
+    if (
+        half_bgr is None
+        or not isinstance(half_bgr, np.ndarray)
+        or half_bgr.ndim != 3
+        or half_bgr.shape[2] != 3
+    ):
+        return True
+    hh, hw = half_bgr.shape[:2]
+    if hh < 120 or hw < 120:
+        return True
+    y0 = max(0, int(hh * 280 / 576))
+    y1 = min(hh, int(hh * 476 / 576))
+    x0 = max(0, int(hw * 16 / 960))
+    x1 = min(hw, int(hw * 348 / 960))
+    if y1 - y0 < 24 or x1 - x0 < 24:
+        return True
+    gray = cv2.cvtColor(half_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    edges = np.diff(gray.astype(np.int16), axis=0)
+    if (edges > 6).mean(axis=1).max() > 0.54 or (edges < -6).mean(axis=1).max() > 0.54:
+        return True
+    entry_start = max(0, int(hh * 376 / 576) - y0)
+    entry = edges[entry_start:]
+    tops = np.flatnonzero((entry < -2).mean(axis=1) > 0.50)
+    bottoms = (entry > 2).mean(axis=1) > 0.50
+    step_lo = max(3, int(round(10 * hh / 576.0)) - 2)
+    step_hi = max(step_lo + 2, int(round(37 * hh / 576.0)) + 2)
+    return any(bottoms[y + step_lo:y + step_hi].any() for y in tops)
+
+
+def default_chat_detectors_active() -> bool:
+    return _chat is _DEFAULT_CHAT and _stash_grid_explains_chat is _DEFAULT_STASH_GRID_EXPLAINS_CHAT
 
 
 def _human_screen(bot, frame):
@@ -1931,6 +1973,7 @@ class DemoRecorder:
         previous = set()
         after = None
         stable = 0
+        segment_has_frame = False
         index = self._state["frames"]
         elapsed = self._state.get("recorded_seconds", 0.0)
         active_elapsed = float(self._state.get("active_seconds", 0.0))
@@ -1970,10 +2013,10 @@ class DemoRecorder:
             return frame_t
 
         def enter_idle_pause():
-            nonlocal folder, segment, ui, paused, stable, sidecar_ui_active
-            if folder is not None:
+            nonlocal segment, segment_has_frame, ui, paused, stable, sidecar_ui_active
+            if folder is not None and segment_has_frame:
                 segment += 1
-                folder = None
+                segment_has_frame = False
             previous.clear()
             ui = _FutureUI(self.root)
             evidence.reset_continuity()
@@ -2200,13 +2243,9 @@ class DemoRecorder:
                             and (sidecar_saved > 0 or sidecar_ui_active)):
                         if sidecar_saved > 0:
                             sidecar_ui_active = True
-                        if folder is not None:
-                            try:
-                                (folder / ".recording_active").unlink(missing_ok=True)
-                            except OSError:
-                                pass
+                        if folder is not None and segment_has_frame:
                             segment += 1
-                            folder = None
+                            segment_has_frame = False
                         previous.clear()
                         paused, stable = "panel", 0
                         active_sec = mark_active(verified_t) if sidecar_saved > 0 else None
@@ -2238,13 +2277,9 @@ class DemoRecorder:
                     if cause not in ("focus_lost", "unsafe_screen", "menu_or_edit", "frame_timeout"):
                         raise
                     previous.clear()
-                    if folder is not None:
-                        try:
-                            (folder / ".recording_active").unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                    if folder is not None and segment_has_frame:
                         segment += 1
-                    folder = None
+                        segment_has_frame = False
                     stable = 0
                     if paused != cause or self._state.get("error", "") != exc.detail:
                         paused = cause
@@ -2284,6 +2319,7 @@ class DemoRecorder:
                 clock.append(segment, t)
                 active_sec = mark_active(t)
                 previous = actions
+                segment_has_frame = True
                 index += 1
                 self._ctrl_seen = False
                 with self._lock:
