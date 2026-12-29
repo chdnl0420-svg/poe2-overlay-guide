@@ -1,10 +1,12 @@
 """Bidirectional private GitHub Releases sync for recordings, audits, and models."""
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -276,12 +278,161 @@ def _github_headers(token: str, *, accept: str = "application/vnd.github+json", 
     return headers
 
 
+class _ChunkedUploadStream:
+    def __init__(self, path: Path, total_size: int, on_chunk=None, chunk_size: int = 65536):
+        self.path = path
+        self.total_size = int(total_size)
+        self.on_chunk = on_chunk
+        self.chunk_size = max(4096, int(chunk_size))
+        self.sent = 0
+        self._fh = None
+
+    def __enter__(self):
+        if self._fh is not None:
+            self._fh.close()
+        self.sent = 0
+        self._fh = self.path.open("rb")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def read(self, size: int = -1) -> bytes:
+        if self._fh is None:
+            return b""
+        n = self.chunk_size if (size is None or size < 0) else min(self.chunk_size, int(size))
+        return self._fh.read(n)
+
+    def report_sent(self, count: int) -> None:
+        if count <= 0:
+            return
+        self.sent += int(count)
+        if self.on_chunk is not None:
+            try:
+                self.on_chunk(self.sent, self.total_size)
+            except Exception:
+                pass
+
+
+def _emit_progress(progress_cb, payload: dict) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(dict(payload))
+    except Exception:
+        pass
+
+
+_ALLOWED_UPLOAD_HOSTS = ("api.github.com", "uploads.github.com")
+
+
+def _to_http_message(headers_seq) -> http.client.HTTPMessage:
+    msg = http.client.HTTPMessage()
+    for k, v in headers_seq or ():
+        msg[k] = v
+    return msg
+
+
+def _open_https_connection(parsed: urllib.parse.ParseResult, timeout: float):
+    target_host = parsed.hostname or ""
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not target_host:
+        raise ValueError(f"HTTPS upload requires https scheme and valid host: {parsed.geturl()}")
+    if target_host.lower() not in _ALLOWED_UPLOAD_HOSTS:
+        raise RuntimeError(f"disallowed upload host: {target_host}")
+    proxy_url = None
+    if not urllib.request.proxy_bypass(target_host):
+        proxies = urllib.request.getproxies()
+        proxy_url = proxies.get("https") or proxies.get("all")
+    if proxy_url:
+        p_raw = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+        p_parsed = urllib.parse.urlparse(p_raw)
+        if p_parsed.hostname:
+            p_port = p_parsed.port or (443 if p_parsed.scheme.lower() == "https" else 8080)
+            conn = http.client.HTTPSConnection(
+                p_parsed.hostname + (f":{p_port}" if p_port else ""),
+                timeout=timeout,
+            )
+            tunnel_headers = None
+            if p_parsed.username is not None:
+                creds = f"{urllib.parse.unquote(p_parsed.username)}:{urllib.parse.unquote(p_parsed.password or '')}"
+                tok = base64.b64encode(creds.encode("utf-8")).decode("ascii")
+                tunnel_headers = {"Proxy-Authorization": f"Basic {tok}"}
+            conn.set_tunnel(target_host, parsed.port or 443, headers=tunnel_headers)
+            return conn
+    return http.client.HTTPSConnection(parsed.netloc, timeout=timeout)
+
+
+def _stream_https_upload(
+    url: str,
+    *,
+    method: str,
+    headers: dict[str, str],
+    stream: _ChunkedUploadStream,
+    timeout: float,
+) -> tuple[int, bytes, http.client.HTTPMessage]:
+    cur_url = url
+    req_headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
+    req_headers["Content-Length"] = str(stream.total_size)
+    for _ in range(5):
+        parsed = urllib.parse.urlparse(cur_url)
+        req_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        conn = _open_https_connection(parsed, timeout)
+        try:
+            conn.putrequest(method, req_path)
+            for k, v in req_headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            with stream as fh:
+                while True:
+                    chunk = fh.read(fh.chunk_size)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+                    fh.report_sent(len(chunk))
+            resp = conn.getresponse()
+            status = int(resp.status)
+            raw_hdrs = getattr(resp, "headers", None)
+            resp_headers = raw_hdrs if isinstance(raw_hdrs, http.client.HTTPMessage) else _to_http_message(resp.getheaders())
+            body = resp.read()
+        finally:
+            conn.close()
+        if status in (301, 302, 303, 307, 308):
+            loc = resp_headers.get("location") or ""
+            if not loc or status == 303:
+                err = RuntimeError(f"GitHub HTTP {status}: upload redirect aborted")
+                err.http_code = status
+                err.headers = resp_headers
+                raise err
+            cur_url = urllib.parse.urljoin(cur_url, loc)
+            next_parsed = urllib.parse.urlparse(cur_url)
+            next_scheme = next_parsed.scheme.lower()
+            next_host = (next_parsed.hostname or "").lower()
+            if next_scheme != "https" or next_host not in _ALLOWED_UPLOAD_HOSTS:
+                for k in list(req_headers):
+                    if k.lower() == "authorization":
+                        req_headers.pop(k, None)
+                err = RuntimeError(f"disallowed upload redirect target: {next_scheme}://{next_host}")
+                err.http_code = status
+                err.headers = resp_headers
+                raise err
+            continue
+        if status >= 400:
+            err = RuntimeError(f"GitHub HTTP {status}: {body.decode('utf-8', errors='replace')[:240]}")
+            err.http_code = status
+            err.headers = resp_headers
+            raise err
+        return status, body, resp_headers
+    raise RuntimeError("too many redirects")
+
+
 def _request_bytes(
     url: str,
     *,
     method: str = "GET",
     token: str = "",
-    data: bytes | None = None,
+    data: bytes | _ChunkedUploadStream | None = None,
     accept: str = "application/vnd.github+json",
     content_type: str | None = None,
     timeout: float = 30.0,
@@ -291,6 +442,17 @@ def _request_bytes(
     headers = _github_headers(token, accept=accept, content_type=content_type)
     if extra_headers:
         headers.update(extra_headers)
+    if isinstance(data, _ChunkedUploadStream):
+        status, body, resp_headers = _stream_https_upload(
+            url,
+            method=method,
+            headers=headers,
+            stream=data,
+            timeout=timeout,
+        )
+        if return_meta:
+            return status, body, resp_headers
+        return status, body
     req = urllib.request.Request(
         url,
         data=data,
@@ -315,6 +477,9 @@ def _request_bytes(
         err.http_code = exc.code
         err.headers = resp_headers
         raise err from exc
+
+
+_DEFAULT_REQUEST_BYTES = _request_bytes
 
 
 def _load_sync_cache(cache_path: Path) -> dict:
@@ -518,6 +683,7 @@ def _upload_release_asset(
     repo: str,
     *,
     cache_path: Path | None = None,
+    on_chunk=None,
 ) -> dict:
     for existing in release.get("assets") or ():
         if existing.get("name") == asset_name and existing.get("id"):
@@ -538,16 +704,38 @@ def _upload_release_asset(
     upload_url = f"{upload_base}?name={urllib.parse.quote(asset_name)}"
     ctype = "application/json" if asset_name.endswith(".json") else "application/zip"
     file_size = asset_path.stat().st_size
-    if file_size <= 32 * 1024 * 1024:
+    if _request_bytes is _DEFAULT_REQUEST_BYTES:
+        stream = _ChunkedUploadStream(asset_path, file_size, on_chunk=on_chunk, chunk_size=65536)
         _, raw, _ = _guarded_request(
             upload_url,
             cache_path=cache_path,
             method="POST",
             token=token,
-            data=asset_path.read_bytes(),
+            data=stream,
             content_type=ctype,
             timeout=120.0,
+            extra_headers={"Content-Length": str(file_size)},
         )
+    elif file_size <= 32 * 1024 * 1024:
+        payload = asset_path.read_bytes()
+        _, raw, _ = _guarded_request(
+            upload_url,
+            cache_path=cache_path,
+            method="POST",
+            token=token,
+            data=payload,
+            content_type=ctype,
+            timeout=120.0,
+            extra_headers={"Content-Length": str(file_size)},
+        )
+        if on_chunk is not None:
+            pos = 0
+            while pos < file_size:
+                pos = min(file_size, pos + 65536)
+                try:
+                    on_chunk(pos, file_size)
+                except Exception:
+                    pass
     else:
         with asset_path.open("rb") as fh:
             _, raw, _ = _guarded_request(
@@ -621,6 +809,12 @@ def upload_recording_session(
     max_zip_bytes: int = MAX_ZIP_BYTES,
     allow_active: bool = False,
     cache_path: Path | str | None = None,
+    progress_cb=None,
+    session_index: int = 1,
+    session_total: int = 1,
+    prior_sent_bytes: int = 0,
+    total_batch_bytes: int | None = None,
+    _emit_done: bool = True,
 ) -> dict:
     folder = Path(session_dir)
     if not allow_active and (folder / ".recording_active").is_file():
@@ -717,10 +911,60 @@ def upload_recording_session(
             idx += 1
 
         total_parts = len(built_parts)
+        session_zip_bytes = sum(p.stat().st_size for p in built_parts)
+        display_total = max(int(total_batch_bytes or 0), prior_sent_bytes + session_zip_bytes)
+        _emit_progress(
+            progress_cb,
+            {
+                "phase": "packaging",
+                "session_index": session_index,
+                "session_total": session_total,
+                "part_index": total_parts,
+                "part_total": total_parts,
+                "sent_bytes": prior_sent_bytes,
+                "total_bytes": display_total,
+                "percent": 15.0 if session_total <= 1 else round(100.0 * (session_index - 1 + 0.15) / session_total, 1),
+            },
+        )
+        uploaded_parts_bytes = 0
         for p_idx, src_zip in enumerate(built_parts, start=1):
             suffix = "" if total_parts == 1 else f"_part{p_idx:02d}of{total_parts:02d}"
             zip_name = f"{base_name}{suffix}.zip"
-            _upload_release_asset(release, src_zip, zip_name, resolved_token, repo, cache_path=resolved_cache)
+            part_size = src_zip.stat().st_size
+
+            def _part_chunk(sent_in_part: int, part_total_bytes: int, base_off: int = uploaded_parts_bytes, pi: int = p_idx):
+                cur_sess_sent = base_off + min(sent_in_part, part_total_bytes)
+                frac = min(1.0, cur_sess_sent / max(1, session_zip_bytes))
+                if session_total <= 1:
+                    pct = 15.0 + 85.0 * frac
+                else:
+                    s_lo = 100.0 * (session_index - 1) / session_total
+                    s_hi = 100.0 * session_index / session_total
+                    pct = s_lo + (s_hi - s_lo) * (0.15 + 0.85 * frac)
+                _emit_progress(
+                    progress_cb,
+                    {
+                        "phase": "uploading",
+                        "session_index": session_index,
+                        "session_total": session_total,
+                        "part_index": pi,
+                        "part_total": total_parts,
+                        "sent_bytes": prior_sent_bytes + cur_sess_sent,
+                        "total_bytes": display_total,
+                        "percent": round(min(100.0, pct), 1),
+                    },
+                )
+
+            _upload_release_asset(
+                release,
+                src_zip,
+                zip_name,
+                resolved_token,
+                repo,
+                cache_path=resolved_cache,
+                on_chunk=_part_chunk,
+            )
+            uploaded_parts_bytes += part_size
             uploaded_assets.append(zip_name)
 
     marker_payload = {
@@ -733,7 +977,26 @@ def upload_recording_session(
         "token_source": source,
     }
     _atomic_write_bytes(marker, json.dumps(marker_payload, ensure_ascii=False, indent=2).encode("utf-8"))
-    return {"uploaded": True, "assets": uploaded_assets, "frame_count": len(frame_files)}
+    if _emit_done:
+        _emit_progress(
+            progress_cb,
+            {
+                "phase": "done",
+                "session_index": session_index,
+                "session_total": session_total,
+                "part_index": total_parts,
+                "part_total": total_parts,
+                "sent_bytes": prior_sent_bytes + session_zip_bytes,
+                "total_bytes": prior_sent_bytes + session_zip_bytes,
+                "percent": 100.0,
+            },
+        )
+    return {
+        "uploaded": True,
+        "assets": uploaded_assets,
+        "frame_count": len(frame_files),
+        "zip_bytes": session_zip_bytes,
+    }
 
 
 def upload_pending_recordings(
@@ -743,6 +1006,7 @@ def upload_pending_recordings(
     auth_path: Path | str | None = None,
     repo: str = SYNC_REPO,
     active_sessions=None,
+    progress_cb=None,
 ) -> dict:
     if not _RECORDING_UPLOAD_LOCK.acquire(blocking=False):
         return {"uploaded": 0, "skipped": 0, "errors": 0, "reason": "upload_in_progress"}
@@ -750,25 +1014,84 @@ def upload_pending_recordings(
         root = Path(training_root)
         sessions_dir = root / "sessions"
         if not sessions_dir.is_dir():
+            _emit_progress(progress_cb, {"phase": "idle", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
             return {"uploaded": 0, "skipped": 0, "errors": 0}
+        pending_folders = []
+        skipped = 0
+        active_set = set(active_sessions or ())
+        try:
+            session_dirs = sorted(sessions_dir.iterdir())
+        except OSError:
+            _emit_progress(progress_cb, {"phase": "error", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0, "reason": "scan_error"})
+            return {"uploaded": 0, "skipped": 0, "errors": 1, "assets": [], "reason": "scan_error"}
+        for folder in session_dirs:
+            try:
+                if not folder.is_dir() or folder.is_symlink():
+                    continue
+                if folder.name in active_set or (folder / ".recording_active").is_file() or (folder / ".uploaded_github.json").is_file():
+                    skipped += 1
+                    continue
+                fdir = folder / "frames"
+                if not (folder / "manifest.jsonl").is_file() or not fdir.is_dir() or not any(
+                    p.is_file() and p.suffix.lower() == ".jpg" for p in fdir.iterdir()
+                ):
+                    skipped += 1
+                    continue
+                pending_folders.append(folder)
+            except OSError:
+                skipped += 1
+                continue
+        if not pending_folders:
+            _emit_progress(progress_cb, {"phase": "idle", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
+            return {"uploaded": 0, "skipped": skipped, "errors": 0, "assets": []}
         resolved_token, _ = (token, "explicit") if token else resolve_sync_token(auth_path)
         if not resolved_token:
-            return {"uploaded": 0, "skipped": 0, "errors": 0, "reason": "no_token"}
+            _emit_progress(progress_cb, {"phase": "error", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0, "reason": "no_token"})
+            return {"uploaded": 0, "skipped": skipped, "errors": 0, "reason": "no_token"}
         cache_path = _default_sync_cache_path(root)
-        active_set = set(active_sessions or ())
+        est_total = 0
+        for f in pending_folders:
+            try:
+                for p in (f / "frames").iterdir():
+                    if p.is_file() and p.suffix.lower() == ".jpg":
+                        est_total += p.stat().st_size
+            except OSError:
+                continue
         uploaded = 0
-        skipped = 0
         errors = 0
         assets: list[str] = []
-        for folder in sorted(sessions_dir.iterdir()):
-            if not folder.is_dir() or folder.is_symlink():
-                continue
-            if folder.name in active_set or (folder / ".recording_active").is_file():
-                skipped += 1
-                continue
-            if (folder / ".uploaded_github.json").is_file():
-                skipped += 1
-                continue
+        total_sent = 0
+        total_sessions = len(pending_folders)
+        max_pct = [0.0]
+
+        def _monotonic_cb(payload: dict) -> None:
+            out = dict(payload)
+            if out.get("phase") in ("packaging", "uploading"):
+                pct = min(100.0, max(max_pct[0], float(out.get("percent") or 0.0)))
+                max_pct[0] = pct
+                out["percent"] = round(pct, 1)
+            elif out.get("phase") == "done":
+                max_pct[0] = 100.0
+                out["percent"] = 100.0
+            _emit_progress(progress_cb, out)
+
+        init_pct = round(min(2.0, 100.0 * 0.05 / max(1, total_sessions)), 1)
+        _monotonic_cb(
+            {
+                "phase": "packaging",
+                "session_index": 1,
+                "session_total": total_sessions,
+                "part_index": 1,
+                "part_total": 1,
+                "sent_bytes": 0,
+                "total_bytes": est_total,
+                "percent": init_pct,
+            },
+        )
+        rate_limited = False
+        last_s_idx = 1
+        for s_idx, folder in enumerate(pending_folders, start=1):
+            last_s_idx = s_idx
             try:
                 res = upload_recording_session(
                     folder,
@@ -776,10 +1099,17 @@ def upload_pending_recordings(
                     auth_path=auth_path,
                     repo=repo,
                     cache_path=cache_path,
+                    progress_cb=_monotonic_cb,
+                    session_index=s_idx,
+                    session_total=total_sessions,
+                    prior_sent_bytes=total_sent,
+                    total_batch_bytes=est_total,
+                    _emit_done=False,
                 )
             except RuntimeError as exc:
                 errors += 1
-                if getattr(exc, "http_code", None) in (403, 429):
+                if getattr(exc, "http_code", None) in (403, 429) or "rate_limit_backoff" in str(exc):
+                    rate_limited = True
                     break
                 continue
             except Exception:
@@ -787,10 +1117,52 @@ def upload_pending_recordings(
                 continue
             if res.get("uploaded"):
                 uploaded += 1
+                total_sent += int(res.get("zip_bytes") or 0)
                 assets.extend(res.get("assets") or ())
             else:
                 skipped += 1
-        return {"uploaded": uploaded, "skipped": skipped, "errors": errors, "assets": assets}
+        if uploaded > 0 and errors == 0:
+            _emit_progress(
+                progress_cb,
+                {
+                    "phase": "done",
+                    "session_index": total_sessions,
+                    "session_total": total_sessions,
+                    "part_index": 1,
+                    "part_total": 1,
+                    "sent_bytes": total_sent,
+                    "total_bytes": total_sent,
+                    "percent": 100.0,
+                },
+            )
+        elif rate_limited:
+            _emit_progress(
+                progress_cb,
+                {
+                    "phase": "backoff",
+                    "session_index": last_s_idx,
+                    "session_total": total_sessions,
+                    "sent_bytes": total_sent,
+                    "total_bytes": max(est_total, total_sent),
+                    "percent": round(min(100.0, max(max_pct[0], 100.0 * total_sent / max(1, est_total))), 1) if est_total else 0.0,
+                    "reason": "rate_limit_backoff",
+                },
+            )
+        elif errors > 0:
+            _emit_progress(
+                progress_cb,
+                {
+                    "phase": "error",
+                    "session_index": last_s_idx,
+                    "session_total": total_sessions,
+                    "sent_bytes": total_sent,
+                    "total_bytes": max(est_total, total_sent),
+                    "percent": round(min(100.0, max(max_pct[0], 100.0 * total_sent / max(1, est_total))), 1) if est_total else 0.0,
+                },
+            )
+        else:
+            _emit_progress(progress_cb, {"phase": "idle", "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
+        return {"uploaded": uploaded, "skipped": skipped, "errors": errors, "assets": assets, "sent_bytes": total_sent}
     finally:
         _RECORDING_UPLOAD_LOCK.release()
 

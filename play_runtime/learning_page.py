@@ -439,6 +439,7 @@ class LearningPage(QtWidgets.QWidget):
     history_ready = QtCore.Signal(int, object)
     progress = QtCore.Signal(str)
     finished = QtCore.Signal(str, object)
+    upload_progress = QtCore.Signal(dict)
     _run_progress = QtCore.Signal(int, str)
     _run_finished = QtCore.Signal(int, str, object)
 
@@ -449,6 +450,7 @@ class LearningPage(QtWidgets.QWidget):
         self.block_play = block_play
         self.recorder = None
         self._recording = False
+        self._upload_job_seq = 0
         self._badge = self._target = None
         self._closing = False
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.shutdown)
@@ -946,6 +948,7 @@ class LearningPage(QtWidgets.QWidget):
 
         self.progress.connect(self._progress)
         self.finished.connect(self._done)
+        self.upload_progress.connect(self._on_upload_progress)
         self._run_progress.connect(self._on_run_progress)
         self._run_finished.connect(self._on_run_finished)
         self.timer = QtCore.QTimer(self)
@@ -1093,6 +1096,34 @@ class LearningPage(QtWidgets.QWidget):
         btn_row.addWidget(self.vision_play)
         btn_row.addStretch()
         box.addLayout(btn_row)
+
+        self._upload_done_visible = False
+        self._upload_box = QtWidgets.QFrame()
+        self._upload_box.setObjectName("UploadProgressBox")
+        self._upload_box.setStyleSheet(
+            "QFrame#UploadProgressBox {background:#0b1320; border:1px solid #203652; border-radius:8px;}"
+        )
+        ubox = QtWidgets.QVBoxLayout(self._upload_box)
+        ubox.setContentsMargins(10, 7, 10, 7)
+        ubox.setSpacing(5)
+        urow = QtWidgets.QHBoxLayout()
+        urow.setSpacing(8)
+        self._upload_state_pill = self._plain_label("대기", wrap=False)
+        self._upload_state_pill.setStyleSheet(_pill_qss("idle"))
+        urow.addWidget(self._upload_state_pill)
+        self._upload_status_label = self._plain_label("", "MutedNote")
+        urow.addWidget(self._upload_status_label, 1)
+        ubox.addLayout(urow)
+        self._upload_progress_bar = QtWidgets.QProgressBar()
+        self._upload_progress_bar.setObjectName("UploadProgressBar")
+        self._upload_progress_bar.setRange(0, 100)
+        self._upload_progress_bar.setValue(0)
+        self._upload_progress_bar.setFixedHeight(7)
+        self._upload_progress_bar.setTextVisible(False)
+        self._upload_progress_bar.setStyleSheet(self._vision_progress_bar_qss(False))
+        ubox.addWidget(self._upload_progress_bar)
+        self._upload_box.hide()
+        box.addWidget(self._upload_box)
 
         self.counts = self._plain_label("필드 누적 00:00:00, " + self._counts, "CountsStrip")
         self.counts.setToolTip(_RECORDING_STATUS_TOOLTIP)
@@ -3718,6 +3749,13 @@ class LearningPage(QtWidgets.QWidget):
             except Exception:
                 pass  # Never show over an unverified window.
         self.timer.start(150)
+        self._upload_job_seq += 1
+        self._upload_done_visible = False
+        self._upload_state_pill.setText("대기")
+        self._upload_state_pill.setStyleSheet(_pill_qss("idle"))
+        self._upload_status_label.setText("")
+        self._upload_progress_bar.setValue(0)
+        self._upload_box.hide()
         win = self.window()
         minimize_fn = getattr(win, "_focus_self_for_recording", None) if win is not self else None
         if callable(minimize_fn):
@@ -3944,6 +3982,60 @@ class LearningPage(QtWidgets.QWidget):
         if not self._recording:
             self._upload_recordings_async(auto=True)
 
+    @QtCore.Slot(dict)
+    def _on_upload_progress(self, info):
+        if self._closing or not isinstance(info, dict):
+            return
+        if "job_seq" in info and int(info.get("job_seq") or 0) != self._upload_job_seq:
+            return
+        if self._recording:
+            return
+        phase = str(info.get("phase") or "")
+        pct = max(0, min(100, int(round(float(info.get("percent") or 0.0)))))
+        sent_mb = float(info.get("sent_bytes") or 0) / (1024.0 * 1024.0)
+        total_mb = float(info.get("total_bytes") or 0) / (1024.0 * 1024.0)
+        s_idx = int(info.get("session_index") or 1)
+        s_tot = int(info.get("session_total") or 1)
+        prefix = f"{s_idx}/{s_tot} · " if s_tot > 1 else ""
+        if phase == "idle":
+            if not self._upload_done_visible:
+                self._upload_box.hide()
+            return
+        self._upload_box.show()
+        if phase == "packaging":
+            self._upload_done_visible = False
+            self._upload_state_pill.setText(f"전송 준비 {pct}%")
+            self._upload_state_pill.setStyleSheet(_pill_qss("cyan"))
+            self._upload_status_label.setText(f"녹화 압축 준비 중... ({prefix}{pct}%)")
+            self._upload_progress_bar.setStyleSheet(self._vision_progress_bar_qss(False))
+            self._upload_progress_bar.setValue(pct)
+        elif phase == "uploading":
+            self._upload_done_visible = False
+            self._upload_state_pill.setText(f"전송 중 {pct}%")
+            self._upload_state_pill.setStyleSheet(_pill_qss("cyan"))
+            self._upload_status_label.setText(f"학습 서버로 자동 전송 중... ({prefix}{sent_mb:.1f} / {total_mb:.1f} MB)")
+            self._upload_progress_bar.setStyleSheet(self._vision_progress_bar_qss(False))
+            self._upload_progress_bar.setValue(pct)
+        elif phase == "done":
+            self._upload_done_visible = True
+            self._upload_state_pill.setText("✔ 전송 완료")
+            self._upload_state_pill.setStyleSheet(_pill_qss("mint"))
+            stamp = time.strftime("%H:%M:%S")
+            self._upload_status_label.setText(f"학습 서버 전송 완료 (총 {total_mb:.1f} MB, {stamp}) — 앱을 종료해도 됩니다")
+            self._upload_progress_bar.setStyleSheet(self._vision_progress_bar_qss(False))
+            self._upload_progress_bar.setValue(100)
+        elif phase in ("backoff", "error"):
+            self._upload_done_visible = False
+            if phase == "error" and info.get("reason") == "no_token":
+                self._upload_state_pill.setText("동기화 인증 대기")
+                self._upload_status_label.setText("GitHub 동기화 토큰을 확인하는 중입니다")
+            else:
+                self._upload_state_pill.setText("자동 재시도 대기")
+                self._upload_status_label.setText("네트워크 대기 중 (잠시 후 자동 재전송)")
+            self._upload_state_pill.setStyleSheet(_pill_qss("warn"))
+            self._upload_progress_bar.setStyleSheet(self._vision_progress_bar_qss(False))
+            self._upload_progress_bar.setValue(pct)
+
     def _upload_recordings_async(self, *, auto=False):
         _ = auto
         active_sessions = set()
@@ -3954,13 +4046,21 @@ class LearningPage(QtWidgets.QWidget):
                     active_sessions.add(cur_sess)
             except Exception:
                 pass
+        job_seq = self._upload_job_seq
 
         def work():
             try:
                 from .github_sync import upload_pending_recordings
-                upload_pending_recordings(self.root, active_sessions=active_sessions)
+                upload_pending_recordings(
+                    self.root,
+                    active_sessions=active_sessions,
+                    progress_cb=lambda info: (
+                        self.upload_progress.emit(dict(info, job_seq=job_seq)) if not self._closing else None
+                    ),
+                )
             except Exception:
-                return
+                if not self._closing:
+                    self.upload_progress.emit({"phase": "error", "job_seq": job_seq, "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
 
         Thread(target=work, daemon=True, name="github-sync-upload").start()
 
@@ -4011,5 +4111,6 @@ class LearningPage(QtWidgets.QWidget):
         if self._recording and self.recorder.status()["running"]:
             self.recorder.shutdown()
         self._recording = False
+        self._upload_job_seq = 0
         self._play_practice = False
         self._sync()
