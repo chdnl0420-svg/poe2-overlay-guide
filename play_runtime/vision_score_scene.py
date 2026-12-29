@@ -984,6 +984,26 @@ def stash_border_only(frame, close):
     return _stash_border(frame,close[0]+12,close[1])
 
 
+def _stash_glyphs(raw, x, y, width, height):
+    h, w = raw.shape[:2]
+    crop = raw[round(y * h / 1351):round((y + height) * h / 1351), round(x * w / 2560):round((x + width) * w / 2560)]
+    native = cv2.resize(crop, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.int16)
+    mask = ((native.min(2) > 105) & (native.max(2) - native.min(2) < 35)).astype(np.uint8)
+    groups = cv2.connectedComponentsWithStats(mask)[2][1:]
+    return [mask[top:top + gh, left:left + gw] for left, top, gw, gh, n in groups if n >= 8]
+
+
+def has_map_stash_anchors(raw):
+    if not isinstance(raw, np.ndarray) or raw.ndim != 3 or raw.shape[0] < 1080:
+        return False
+    for index, x in enumerate((75, 168, 254), 1):
+        marks = [m for m in _stash_glyphs(raw, x, 203, 65, 45)
+                 if 12 <= m.shape[0] <= 16 and 1 <= m.shape[1] <= 3 and m.mean() >= .75]
+        if len(marks) != index:
+            return False
+    return True
+
+
 def _stash_border(frame,panel_width,top):
     gray = cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16)
     edges = np.diff(gray,axis=0)
@@ -1877,6 +1897,8 @@ class Reader:
                     targets.append(Target("stone" if self._matches_desired_tier(tier) else "unread",(x,y)))
                 sigs = ("personal","bag_unmarked","stock") if bag_known else ("personal","stock")
                 return Scene("stash",tuple(targets),signals=sigs)
+        if self.frame is frame and has_map_stash_anchors(self.original):
+            return Scene("stash", tuple(targets), signals=("personal", "bag_unmarked") if bag_known else ("personal",))
         drop = frame[50:220, 318:435]
         drop_green = ((drop[:, :, 1].astype(np.int16) - drop[:, :, 0].astype(np.int16) >= 18)
                       & (drop[:, :, 1] >= 55) & (drop[:, :, 1] >= drop[:, :, 2])).mean() if drop.size else 0.

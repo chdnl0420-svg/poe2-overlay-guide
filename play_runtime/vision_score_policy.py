@@ -1,4 +1,5 @@
 from collections import Counter, deque
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -360,6 +361,7 @@ class ScorePolicy:
         self.slow_encoder = self.encoder.copy()
         self.slow_weights = self.weights.copy()
         self.updates = 0
+        self.last_saved_sha256 = None
         self.replay = deque(maxlen=2048)
         if self.path.exists():
             allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
@@ -531,8 +533,11 @@ class ScorePolicy:
                 np.savez_compressed(f, *self._parameters(), updates=self.updates,
                                     states=x, actions=a, rewards=rewards, following=nx,
                                     sizes=[len(o) for o in options], choices=np.concatenate(options))
+                f.flush()
                 f.close()
+                saved_sha = hashlib.sha256(tmp.read_bytes()).hexdigest()
                 os.replace(tmp, self.path)
+                self.last_saved_sha256 = saved_sha
             finally:
                 f.close()
                 tmp.unlink(missing_ok=True)

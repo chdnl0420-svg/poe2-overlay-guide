@@ -139,7 +139,11 @@ class ScoreRun:
     def __init__(self, root, encoder, session):
         self.root = Path(root)
         folder = self.root / "score_rl"
-        self.reward_net = VisionRewardNet.load_from_root(self.root)
+        self._closed = False
+        self.reward_net, self._reward_net_sig = self._load_reward_net_with_sig()
+        self._reward_net_last_check = time.monotonic()
+        self._reward_net_last_sync = self._reward_net_last_check
+        self._reward_net_sync_thread = None
         self._reward_net_before = None
         self._audit_dir = self.root / "audit_queue"
         self._audit_counter = 0
@@ -172,6 +176,7 @@ class ScoreRun:
         self.vitality = Vitality()
         self.zone = ""
         self.pending = self.proposal = None
+        self._reward_net_before = None
         self.ack_time = self.last_frame = 0.
         self.rewards = Counter()
         self.totals = Counter()
@@ -202,6 +207,7 @@ class ScoreRun:
         self.activation = None
         self._activation_inserted = None
         self._device_checked_unsupplied = None
+        self._stash_checked_tabs = set()
         self._portal_cancel_penalized = None
         self._boss_entry_zones = set()
         self.destination = None
@@ -1202,7 +1208,52 @@ class ScoreRun:
             self.combat, self.interface, self.steering = combat, interface, steering
         self._history_retry_at = None if complete else time.monotonic() + 2.
 
+    def _load_reward_net_with_sig(self):
+        best = VisionRewardNet.latest_path(self.root)
+        if best is None:
+            return VisionRewardNet.load_from_root(self.root), None
+        try:
+            sig = (str(best), int(best.stat().st_mtime_ns))
+        except OSError:
+            sig = None
+        net = VisionRewardNet.load(best)
+        if net is not None:
+            return net, sig
+        return VisionRewardNet.load_from_root(self.root), None
+
+    def _maybe_hot_reload_reward_net(self):
+        now_m = time.monotonic()
+        if now_m - self._reward_net_last_check >= 3.0:
+            self._reward_net_last_check = now_m
+            best = VisionRewardNet.latest_path(self.root)
+            if best is not None:
+                try:
+                    sig = (str(best), int(best.stat().st_mtime_ns))
+                except OSError:
+                    sig = None
+                if sig is not None and sig != self._reward_net_sig:
+                    fresh = VisionRewardNet.load(best)
+                    if fresh is not None:
+                        self.reward_net = fresh
+                        self._reward_net_sig = sig
+        if (not self._closed and now_m - self._reward_net_last_sync >= 240.0
+                and (self._reward_net_sync_thread is None or not self._reward_net_sync_thread.is_alive())):
+            self._reward_net_last_sync = now_m
+            import threading
+
+            def _bg_sync():
+                try:
+                    from .github_sync import sync_latest_models
+                    sync_latest_models(self.root, force=False, min_interval_sec=240.0, preserve_policy=True)
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_bg_sync, daemon=True, name="reward-net-hot-sync")
+            self._reward_net_sync_thread = t
+            t.start()
+
     def close(self):
+        self._closed = True
         self._collect_combat(ending=True)
         self.combat_judge.close()
         self.encode_pool.shutdown(wait=True)
@@ -1246,6 +1297,7 @@ class ScoreRun:
         self.focus = EnemyFocus()
         self.ranger.observe_motion(None,self.last_frame)
         self.pending = self.proposal = None
+        self._reward_net_before = None
         self.cut_short = False
         self.target_trace = None
         self.held_life = None
@@ -1754,6 +1806,7 @@ class ScoreRun:
             self.book.save()
         if self.book.supplied:
             self._device_checked_unsupplied = None
+            self._stash_checked_tabs.clear()
         book_signals = (signals - {"slot_empty"}
                         if (activating_now and "occupied" not in signals and "tier_incompatible" not in signals)
                         else signals)
@@ -1847,6 +1900,7 @@ class ScoreRun:
     def offer(self, frame, *, scene, captured, zone, kind, atlas, deaths, bound, encoded=None):
         if captured <= self.last_frame or (self.pending and captured <= self.ack_time):
             return None
+        self._maybe_hot_reload_reward_net()
         if self.deferred is not None:
             elapsed = captured - self.ack_time
             if (0. < elapsed <= 1.25 and not deaths and not self.interrupted_death and zone
@@ -2028,9 +2082,12 @@ class ScoreRun:
                          or (before_forbidden and not (previous.action.kind == "click" and previous.action.label == "close")))):
                 self.rewards["forbidden_action"] = -2.75
             if (not terminal and previous.action.label == "open_atlas_tree"
-                    and "atlas_checked" in previous.signals and previous.offered > 1
+                    and previous.offered > 1
+                    and ("atlas_checked" in previous.signals
+                         or (previous.zone == self.book.private_hub and not self.book.supplied
+                             and "atlas_check_available" not in previous.signals))
                     and "atlas_point_verified" not in scene.signals
-                    and all(t.name != "atlas_allocate" for t in scene.targets)):
+                    and (not self.book.supplied or all(t.name != "atlas_allocate" for t in scene.targets))):
                 points = self.atlas_progress.points
                 gained = (
                     isinstance(self._atlas_checked_view, tuple)
@@ -2043,6 +2100,41 @@ class ScoreRun:
                     self.rewards["repeat_view"] = -2.75
                     self.ui_actions.pop("repeat_view", None)
                     self._penalized_repeat_view = previous
+            if (not terminal and previous.zone == zone == self.book.private_hub
+                    and "unverified_hub" not in previous.signals and previous.offered > 1):
+                if (previous.screen == "atlas_tree"
+                        and ("atlas_checked" in previous.signals
+                             or (not self.book.supplied and "atlas_check_available" not in previous.signals
+                                 and self.atlas_progress.checked))
+                        and previous.action.label not in ("close_atlas_tree", "atlas_allocate", "close")
+                        and "atlas_point_verified" not in scene.signals
+                        and all(t.name != "atlas_allocate" for t in scene.targets)):
+                    self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.75)
+                if previous.screen == "hideout" and previous.action.kind == "click" and previous.action.label == "waypoint":
+                    self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -2.25)
+                elif previous.screen == "waypoint" and not (previous.action.kind == "click" and previous.action.label == "close"):
+                    self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.75)
+                if previous.screen == "stash" and "personal" in previous.signals and not self.book.supplied:
+                    if previous.action.kind == "click" and previous.action.label == "tab":
+                        tpt = getattr(previous.action, "point", None)
+                        tab_key = (int(tpt[0]), int(tpt[1])) if isinstance(tpt, (tuple, list)) and len(tpt) >= 2 else (0, 0)
+                        first_tab = tab_key not in self._stash_checked_tabs
+                        self._stash_checked_tabs.add(tab_key)
+                        stock_sigs = {"supplied", "stock", "supply_stock_available"}
+                        new_stock = bool(stock_sigs.intersection(scene.signals) and (
+                            first_tab
+                            or not stock_sigs.intersection(previous.signals)
+                            or ("supply_select_tier" in previous.signals and "supply_select_tier" not in scene.signals)
+                        ))
+                        if new_stock:
+                            self.rewards["stash_tab"] = 0.35
+                        elif first_tab and scene.screen == "stash":
+                            self.rewards["stash_tab"] = 0.12
+                    elif (previous.action.kind == "click" and previous.action.label == "close"
+                            and "stock" not in previous.signals and "tab" in previous.targets
+                            and not self._stash_checked_tabs
+                            and not any(s.startswith("supply_available_tier_") for s in previous.signals)):
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
             if (not deaths and scene.screen != "death" and previous.screen == "hideout"
                     and previous.zone == self.book.private_hub and "stale_portal" in previous.signals
                     and previous.action.kind == "click" and previous.action.label == "ring"
@@ -2084,6 +2176,11 @@ class ScoreRun:
                     self.rewards["stall"] = min(self.rewards.get("stall", 0.), -.12)
             else:
                 self._hub_delay=None
+            if (not terminal and previous.screen == "hideout" and previous.action.kind == "wait"
+                    and not self.book.supplied and previous.offered > 1
+                    and not any(v > 0. for k, v in self.rewards.items() if k != "reward_net")):
+                wait_delay = min(3., max(.25, captured - self.ack_time))
+                self.rewards["delay"] = min(self.rewards.get("delay", 0.), -.15 * wait_delay)
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:
@@ -2095,7 +2192,11 @@ class ScoreRun:
                         rn_score, rn_unc, rn_vec = self.reward_net.predict(
                             self._reward_net_before, frame, previous.action.point, previous.vector, zk
                         )
-                        self.rewards["reward_net"] = round(0.35 * rn_score, 4)
+                        suppress_pos = (
+                            (previous.screen == "hideout" and previous.action.kind == "wait" and not self.book.supplied)
+                            or bool({"interface_waste", "repeat_view", "repeat_map", "forbidden_action"}.intersection(self.rewards))
+                        )
+                        self.rewards["reward_net"] = 0.0 if (suppress_pos and rn_score > 0.0) else round(0.35 * rn_score, 4)
                     else:
                         rn_score, rn_unc = 0.0, 1.0
                         rn_vec = build_vec_in(previous.vector, zk)
@@ -2105,7 +2206,7 @@ class ScoreRun:
                             or (self.reward_net is not None and rn_unc >= 0.45)
                             or stalled_sec >= 10.0):
                         pt = getattr(previous.action, "point", None)
-                        pt_list = [float(pt[0]), float(pt[1])] if pt is not None else None
+                        pt_list = [float(pt[0]), float(pt[1])] if isinstance(pt, (tuple, list)) and len(pt) >= 2 else None
                         enqueue_audit_sample(
                             self._audit_dir,
                             self._reward_net_before,
@@ -2173,6 +2274,8 @@ class ScoreRun:
                         self.book.save()
         if scene.screen != "atlas":
             self._uninserted_setup_bonus = 0.
+        if scene.screen != "stash" or zone != self.book.private_hub:
+            self._stash_checked_tabs.clear()
         self.pending = None
         self.rewards.clear()
         adjustment = ()

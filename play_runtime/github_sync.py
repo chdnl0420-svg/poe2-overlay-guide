@@ -598,6 +598,15 @@ def _safe_bundle_filename(raw_name: str, default_name: str, ext: str) -> str:
     return name
 
 
+def _read_policy_updates(path: Path) -> int:
+    try:
+        _validate_policy_npz(path)
+        with np.load(path, allow_pickle=False) as data:
+            return int(data["updates"]) if "updates" in data.files else 0
+    except Exception:
+        return -1
+
+
 def _validate_policy_npz(path: Path) -> None:
     from .vision_score_policy import ScorePolicy
     with np.load(path, allow_pickle=False) as data:
@@ -1650,6 +1659,7 @@ def sync_latest_models(
     repo: str = SYNC_REPO,
     force: bool = True,
     min_interval_sec: float = DEFAULT_MODEL_SYNC_INTERVAL_SEC,
+    preserve_policy: bool = False,
 ) -> dict:
     if not _MODEL_SYNC_LOCK.acquire(blocking=bool(force)):
         return {"updated": False, "reason": "sync_in_progress"}
@@ -1661,6 +1671,7 @@ def sync_latest_models(
             repo=repo,
             force=force,
             min_interval_sec=min_interval_sec,
+            preserve_policy=preserve_policy,
         )
     finally:
         _MODEL_SYNC_LOCK.release()
@@ -1674,6 +1685,7 @@ def _sync_latest_models_locked(
     repo: str = SYNC_REPO,
     force: bool = True,
     min_interval_sec: float = DEFAULT_MODEL_SYNC_INTERVAL_SEC,
+    preserve_policy: bool = False,
 ) -> dict:
     import time as _time
     resolved_token, tok_source = (token, "explicit") if token else resolve_sync_token(auth_path)
@@ -1758,18 +1770,25 @@ def _sync_latest_models_locked(
         return {"updated": False, "reason": "invalid_manifest"}
 
     local_seq = 0
+    reward_bundle_sha = ""
     if state_path.is_file():
         try:
-            local_seq = int(json.loads(state_path.read_text(encoding="utf-8")).get("version_seq") or 0)
+            prev_state = json.loads(state_path.read_text(encoding="utf-8"))
+            local_seq = int(prev_state.get("version_seq") or 0)
+            reward_bundle_sha = str(prev_state.get("reward_bundle_sha256") or "").strip().lower()
         except Exception:
             local_seq = 0
+            reward_bundle_sha = ""
     if (
-        remote_seq <= local_seq
+        (
+            remote_seq <= local_seq
+            or (preserve_policy and bundle_sha and bundle_sha == reward_bundle_sha)
+        )
         and (score_dir / policy_name).is_file()
         and (reward_dir / reward_name).is_file()
     ):
         hdr_map = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
-        if hdr_map.get("etag"):
+        if hdr_map.get("etag") and remote_seq <= local_seq:
             cache["models_etag"] = hdr_map["etag"].strip()
             _save_sync_cache(cache_path, cache)
         return {"updated": False, "reason": "up_to_date", "version_seq": local_seq}
@@ -1820,25 +1839,46 @@ def _sync_latest_models_locked(
 
         policy_bytes = policy_src.read_bytes()
         reward_bytes = reward_src.read_bytes()
-        _atomic_write_bytes(score_dest, policy_bytes)
+        should_write_policy = not preserve_policy
+        policy_deferred = False
+        if score_dest.is_file():
+            local_updates = _read_policy_updates(score_dest)
+            bundle_updates = _read_policy_updates(policy_src)
+            if preserve_policy:
+                policy_deferred = local_updates >= 0 and bundle_updates > local_updates
+            elif local_updates >= 0 and (bundle_updates < 0 or bundle_updates <= local_updates):
+                should_write_policy = False
+        if should_write_policy:
+            _atomic_write_bytes(score_dest, policy_bytes)
+            installed.append(f"score_rl/{policy_name}")
         _atomic_write_bytes(reward_dest, reward_bytes)
         _atomic_write_bytes(score_reward_dest, reward_bytes)
-        installed.extend([f"score_rl/{policy_name}", f"reward_ai/{reward_name}"])
+        installed.append(f"reward_ai/{reward_name}")
 
+    saved_seq = local_seq if policy_deferred else remote_seq
     sync_state = {
         "schema": 1,
-        "version_seq": remote_seq,
+        "version_seq": saved_seq,
         "bundle_sha256": actual_sha,
+        "reward_bundle_sha256": actual_sha,
         "installed": installed,
+        "policy_preserved": not should_write_policy,
+        "policy_deferred": policy_deferred,
         "synced_utc": _utc_stamp(),
     }
     _atomic_write_bytes(state_path, json.dumps(sync_state, ensure_ascii=False, indent=2).encode("utf-8"))
     hdr_map = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
-    if hdr_map.get("etag"):
+    if hdr_map.get("etag") and not policy_deferred:
         cache = _load_sync_cache(cache_path)
         cache["models_etag"] = hdr_map["etag"].strip()
         _save_sync_cache(cache_path, cache)
-    return {"updated": True, "version_seq": remote_seq, "installed": installed}
+    return {
+        "updated": True,
+        "version_seq": saved_seq,
+        "installed": installed,
+        "policy_preserved": not should_write_policy,
+        "policy_deferred": policy_deferred,
+    }
 
 
 def enqueue_audit_sample(

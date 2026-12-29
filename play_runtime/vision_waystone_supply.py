@@ -38,24 +38,7 @@ def stash_t1_count(raw):
     return slot[1] if slot else None
 
 
-def _stash_glyphs(raw, x, y, width, height):
-    h, w = raw.shape[:2]
-    crop = raw[round(y * h / 1351):round((y + height) * h / 1351), round(x * w / 2560):round((x + width) * w / 2560)]
-    native = cv2.resize(crop, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.int16)
-    mask = ((native.min(2) > 105) & (native.max(2) - native.min(2) < 35)).astype(np.uint8)
-    groups = cv2.connectedComponentsWithStats(mask)[2][1:]
-    return [mask[top:top + gh, left:left + gw] for left, top, gw, gh, n in groups if n >= 8]
-
-
-def _stash_anchors(raw):
-    if not isinstance(raw, np.ndarray) or raw.ndim != 3 or raw.shape[0] < 1080:
-        return False
-    for index, x in enumerate((75, 168, 254), 1):
-        marks = [m for m in _stash_glyphs(raw, x, 203, 65, 45)
-                 if 12 <= m.shape[0] <= 16 and 1 <= m.shape[1] <= 3 and m.mean() >= .75]
-        if len(marks) != index:
-            return False
-    return True
+from .vision_score_scene import _stash_glyphs, has_map_stash_anchors as _stash_anchors
 
 
 _ZERO_GLYPH = np.array([list(row) for row in (
@@ -965,9 +948,14 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             counts = stash_tier_counts(reader.original, reader)
             if counts is not None:
                 supply.stash_counts = (zone, captured, counts)
+        if slot is not None or counts is not None or _stash_anchors(reader.original):
+            base_targets = tuple(
+                t for t in base_targets
+                if not (t.name == "tab" and isinstance(getattr(t, "point", None), (tuple, list)) and len(t.point) >= 2 and t.point[0] >= 310)
+            )
         count = slot[1] if slot else (counts.get(supply.tier) if counts else stash_t1_count(reader.original) if supply.tier == 1 else None)
         if (count is None and "bag_unmarked" in scene.signals and "stock" not in scene.signals
-                and not any(t.name in ("tab","unread","stone") for t in scene.targets)
+                and not any(t.name in ("tab","unread","stone") for t in base_targets)
                 and not _stash_contents(reader)):
             count = 0
         if count is not None and count > 0:

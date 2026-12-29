@@ -176,6 +176,25 @@ class VisionRewardNet:
             return None
 
     @classmethod
+    def latest_path(cls, root: Path | str) -> Path | None:
+        base = Path(root)
+        candidates = (
+            base / "reward_ai" / "reward_net_v1.npz",
+            base / "score_rl" / "reward_net_v1.npz",
+        )
+        dated: list[tuple[int, Path]] = []
+        for p in candidates:
+            try:
+                if p.is_file():
+                    dated.append((int(p.stat().st_mtime_ns), p))
+            except OSError:
+                continue
+        if not dated:
+            return None
+        dated.sort(key=lambda item: item[0], reverse=True)
+        return dated[0][1]
+
+    @classmethod
     def load_from_root(cls, root: Path | str) -> "VisionRewardNet | None":
         base = Path(root)
         candidates = (

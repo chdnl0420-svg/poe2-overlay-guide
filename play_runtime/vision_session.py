@@ -4335,7 +4335,7 @@ def _play(
     esc_latch._on_trigger = trigger_physical_esc
     esc_latch.start()
 
-    def verify_sticky_and_fatal(flags, initial, conflicts, external, config, settings, expected_bindings=None):
+    def verify_sticky_and_fatal(flags, initial, conflicts, external, config, settings, expected_bindings=None, score_run=None):
         if esc_latch.triggered or demo.physical_esc_triggered():
             trigger_physical_esc()
             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
@@ -4397,8 +4397,20 @@ def _play(
                     detail=path.name,
                 )
         if expected_bindings is not None and not preview:
-            if expected_snapshot is not None and _score_file_snapshot(root_path) != expected_snapshot:
-                raise _Stop("실행 중 모델 파일이 변경되어 중지했습니다.", code="model_changed", category="guard")
+            nonlocal expected_snapshot
+            if expected_snapshot is not None:
+                cur_snap = _score_file_snapshot(root_path)
+                if cur_snap != expected_snapshot:
+                    cur_pol = cur_snap[0] if isinstance(cur_snap, tuple) and cur_snap else None
+                    exp_pol = expected_snapshot[0] if isinstance(expected_snapshot, tuple) and expected_snapshot else None
+                    pol_obj = getattr(score_run, "policy", None) if score_run is not None else None
+                    saved_hash = getattr(pol_obj, "last_saved_sha256", None)
+                    if cur_pol == exp_pol:
+                        expected_snapshot = cur_snap
+                    elif cur_pol is not None and len(cur_pol) >= 4 and saved_hash and cur_pol[3] == saved_hash:
+                        expected_snapshot = cur_snap
+                    else:
+                        raise _Stop("실행 중 모델 파일이 변경되어 중지했습니다.", code="model_changed", category="guard")
             try:
                 re_text = config.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
@@ -4453,6 +4465,7 @@ def _play(
                 config,
                 settings,
                 expected_bindings=("preview" if preview else (bindings, slots)) if deep else None,
+                score_run=score_run,
             )
 
         def reconcile_game_target(*, allow_initial_no_game=False):
@@ -5274,6 +5287,8 @@ def _play(
 
         consecutive_recoveries = 0
         had_recovery = False
+        last_exc_log_key = None
+        last_exc_log_at = -999.0
         liveness_was_recovering = False
 
         initial_wait = target is not None
@@ -5980,6 +5995,68 @@ def _play(
                     )
                 if score_run is not None and code in ("focus_lost","focus_failed","focus_waiting_unrelated","hands_off","mouse_held","score_frame_invalid"):
                     delay=.10
+                wait_cancellable(delay)
+            except Exception as exc:
+                import traceback
+                release_held_inputs()
+                if esc_latch.triggered or demo.physical_esc_triggered():
+                    trigger_physical_esc()
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
+                if cancel.is_set() or sticky_stop[0] is not None:
+                    if sticky_stop[0] is not None:
+                        _raise_sticky()
+                    break
+                now_exc = time.monotonic()
+                exc_key = f"{type(exc).__name__}:{exc}"
+                should_log_exc = (exc_key != last_exc_log_key) or (now_exc - last_exc_log_at >= 10.0)
+                if should_log_exc:
+                    last_exc_log_key = exc_key
+                    last_exc_log_at = now_exc
+                    tb_text = traceback.format_exc()
+                    detail_text = _record_session_exception(locals().get("root_path"), exc, tb_text)
+                else:
+                    detail_text = f"{exc_key} (throttled)"
+                try:
+                    reconcile_game_target(allow_initial_no_game=False)
+                except _Stop as stop_exc:
+                    had_recovery = True
+                    consecutive_recoveries += 1
+                    delay = _backoff_delay(consecutive_recoveries, cap=4.0)
+                    retries = diag.record_recovery(stop_exc.code, str(stop_exc), category=stop_exc.category, detail=stop_exc.detail, waiting=False)
+                    if should_log_exc:
+                        emitter.emit(f"{mode_label} 대기 중 ({stop_exc}, {delay:.1f}초 후 재시도 {retries}회, Esc로 정지)", kind="system", force=True)
+                    wait_cancellable(delay)
+                    continue
+                if score_run is not None:
+                    try:
+                        score_run.recover(zone_tracker.instance_key, now_exc, "frame_exception")
+                    except Exception:
+                        pass
+                    try:
+                        score_run.pending = None
+                        score_run.proposal = None
+                    except Exception:
+                        pass
+                had_recovery = True
+                consecutive_recoveries += 1
+                try:
+                    teardown_runtime(close_session=False, close_source=False, release=True)
+                except Exception:
+                    pass
+                retries = diag.record_recovery(
+                    "frame_exception",
+                    f"{type(exc).__name__}",
+                    category="guard",
+                    detail=detail_text,
+                    waiting=False,
+                )
+                delay = max(0.25, _backoff_delay(consecutive_recoveries, cap=4.0))
+                if should_log_exc:
+                    emitter.emit(
+                        f"{mode_label} 프레임 예외 복구 중 ({type(exc).__name__}, 재시도 {retries}회, Esc로 정지)",
+                        kind="system",
+                        force=True,
+                    )
                 wait_cancellable(delay)
 
         if cancel.is_set():
