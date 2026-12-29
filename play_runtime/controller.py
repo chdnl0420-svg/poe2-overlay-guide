@@ -645,8 +645,10 @@ class Session(threading.Thread):
 
     def watch_escape(self):
         import ctypes
-        while not self.cancelled.wait(.025):
-            if ctypes.windll.user32.GetAsyncKeyState(0x1B)&0x8000:
+        ctypes.windll.user32.GetAsyncKeyState.restype = ctypes.c_short
+        ctypes.windll.user32.GetAsyncKeyState(0x1B)
+        while not self.cancelled.wait(.01):
+            if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8001:
                 self.stop(reason="escape")
                 log_event("session","escape_stop")
                 return

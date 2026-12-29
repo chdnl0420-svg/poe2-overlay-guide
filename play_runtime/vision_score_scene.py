@@ -458,14 +458,15 @@ def aim_relation(option,bars):
 def options(scene, bound):
     chat_open = "chat_open" in scene.signals
     dismiss_only = "pause_dismiss" in scene.signals
+    esc_pause = "esc_pause" in scene.signals
     choices = [Option("wait")]
-    if not chat_open and not dismiss_only and scene.screen in ("field","hideout") and "tab_map_closed" in scene.signals:
+    if not chat_open and not dismiss_only and not esc_pause and scene.screen in ("field","hideout") and "tab_map_closed" in scene.signals:
         choices.append(Option("panel",label="open_tab_map"))
-    if not chat_open and not dismiss_only and scene.screen=="hideout" and "atlas_check_available" in scene.signals:
+    if not chat_open and not dismiss_only and not esc_pause and scene.screen=="hideout" and "atlas_check_available" in scene.signals:
         choices.append(Option("panel",label="open_atlas_tree"))
-    if not chat_open and not dismiss_only and scene.screen=="atlas_tree" and "atlas_close_ready" in scene.signals:
+    if not chat_open and not dismiss_only and not esc_pause and scene.screen=="atlas_tree" and "atlas_close_ready" in scene.signals:
         choices.append(Option("panel",label="close_atlas_tree"))
-    for t in scene.targets:
+    for t in () if esc_pause else scene.targets:
         x, y = t.point
         if chat_open and "covered" not in scene.signals:
             if t.name != "close" or (x < 350 and 390 <= y <= 475):
@@ -492,7 +493,7 @@ def options(scene, bound):
         choices.append(Option(kind, point=(x, y), label=t.name))
         if kind == "click":
             choices.append(Option(kind, point=(x, y), label=t.name, duration=2.2))
-    if chat_open or dismiss_only or scene.screen not in ("field", "town", "hideout"):
+    if chat_open or dismiss_only or esc_pause or scene.screen not in ("field", "town", "hideout"):
         return choices
     moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
     choices.extend(Option("play", m) for m in moves if m)
@@ -676,8 +677,18 @@ def action_groups(vectors, state=None, *, collapse_move=None):
         key_start = len(_TYPES)
         categorical[play_mask, key_start:key_start + 4] = 0.
     if vectors.shape[1] >= ROLE_ACTION_END:
-        return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END],
-                                vectors[:, ROLE_ACTION_START:ROLE_ACTION_END]))
+        extra = vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END].copy()
+        if state is not None and len(state) >= STATE_DIM - 3:
+            hideout_bit = 96 + _SCREENS.index("hideout")
+            atlas_checked_bit = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS)
+                                 + len(COMBAT_SIGNALS) + _HUB_SIGNALS.index("atlas_checked"))
+            open_col = _EXTRA_TARGETS.index("open_atlas_tree")
+            if float(state[hideout_bit]) > .5 and float(state[atlas_checked_bit]) > .5:
+                open_mask = extra[:, open_col] > .5
+                if open_mask.any():
+                    categorical[open_mask, _TYPES.index("wait")] = 1.
+                    extra[open_mask, open_col] = 0.
+        return np.column_stack((categorical, extra, vectors[:, ROLE_ACTION_START:ROLE_ACTION_END]))
     if vectors.shape[1] > EXTRA_ACTION_START:
         return np.column_stack((categorical, vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END]))
     return categorical
@@ -1623,6 +1634,9 @@ class Reader:
                         return Scene("death", (Target("revive", p),))
                 return None
         from . import demo_recording as demo
+        if demo.physical_esc_triggered() or demo._esc_pause_menu(frame):
+            scr = "hideout" if kind == "hideout" else "town" if kind == "town" else "field"
+            return Scene(scr, (), signals=("esc_pause",), inventory_closed=True)
         is_pause, dismiss = demo._pause_menu_info(frame, self)
         if is_pause:
             scr = "hideout" if kind == "hideout" else "town" if kind == "town" else "field"

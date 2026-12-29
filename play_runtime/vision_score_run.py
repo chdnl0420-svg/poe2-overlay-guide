@@ -21,7 +21,7 @@ from .vision_atlas_progress import AtlasProgress
 from .vision_ranger import RangerCombat, PREPARATIONS
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import DEATH_PENALTY, Expedition, Exploration, Landmark, Vitality
-from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
+from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy, SteeringValue
 from .vision_survey import Survey,wall_observation,remaining_surface,registration
 from .vision_score_scene import _overlay_crop
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, EXTRA_TARGETS_END,
@@ -58,6 +58,36 @@ def compact_health_bar(frame):
     return None
 
 
+def _hideout_waypoint(raw, offset):
+    if raw is None or offset is None or math.hypot(*offset) < 16.:
+        return None, None
+    overlay = _overlay_crop(raw, 375, 400)
+    if overlay is None:
+        return None, None
+    _, hsv = overlay
+    walls = cv2.inRange(hsv, (107, 14, 70), (149, 103, 225))
+    cell = cv2.resize(walls[4:-4, 4:-4], (378, 324), interpolation=cv2.INTER_AREA)
+    grid = (cell >= 32)
+    dx, dy = offset[0] / 4., offset[1] / 4.
+    steps = max(4, math.ceil(math.hypot(dx, dy) / 2.))
+    blocked = False
+    for i in range(1, steps):
+        t = i / steps
+        if not .12 <= t <= .88:
+            continue
+        mx = max(0, min(377, round(189 + dx * t)))
+        my = max(0, min(323, round(162 + dy * t)))
+        if grid[max(0, my - 1):my + 2, max(0, mx - 1):mx + 2].any():
+            blocked = True
+            break
+    if not blocked:
+        return None, None
+    cost = remaining_surface(hsv, offset)
+    if cost is None:
+        return None, None
+    return cost.waypoint(offset), cost.distance
+
+
 @dataclass(frozen=True)
 class Offer:
     captured: float
@@ -81,6 +111,8 @@ class Offer:
     skill_name: str = ""
     boss_point: tuple | None = None
     offset: tuple | None = None
+    stalled: float = 0.
+    blocked_dir: tuple | None = None
 
 
 def _in_forbidden_ui(signals):
@@ -173,6 +205,10 @@ class ScoreRun:
         self.shot = self.shot_result = None
         self.target_trace = self.observed_hit = None
         self._survey_hold = None
+        self._hub_offset_hold = None
+        self._hub_stalled = 0.
+        self._hub_blocked_dir = None
+        self._field_blocked_dir = None
         self._map_walls = None
         self._landmark_rebased = set()
         self._next_boss_restore = 0.
@@ -628,13 +664,15 @@ class ScoreRun:
 
     def _score_hub_motion(self,previous,scene,zone,now,*,allow_recovery=True):
         prior,self._hub_delay=self._hub_delay,None
+        prev_off = getattr(previous, "offset", None)
         if (not zone or zone!=previous.zone or zone!=self.book.private_hub
                 or previous.screen!="hideout" or scene.screen!="hideout"
-                or self._start_landmark!=self.landmark_key or not previous.state[-3] or scene.offset is None
+                or self._start_landmark!=self.landmark_key
+                or (prev_off is None and not previous.state[-3]) or scene.offset is None
                 or "tab_map_visible" not in previous.signals or "tab_map_visible" not in scene.signals
                 or not 0<now-self.ack_time<=2.8 or previous.offered<=1):
             return
-        start=np.rint(previous.state[-2:]*160.)
+        start=np.asarray(prev_off, float) if prev_off is not None else np.rint(previous.state[-2:]*160.)
         shift=np.linalg.norm(start-scene.offset)
         if shift>=65. or (previous.action.kind!="play" and shift>=4.) or "repeat_view" in self.ui_actions:
             if shift>=4.:
@@ -645,7 +683,10 @@ class ScoreRun:
             key,after,at,cost=prior
             if key==self.landmark_key and 0<now-at<=30. and np.linalg.norm(start-after)<4.:
                 balance,since=cost,at
-        progress=float(np.linalg.norm(start)-np.linalg.norm(scene.offset))
+        progress = (float(previous.remaining - scene.remaining)
+                    if previous.remaining is not None and scene.remaining is not None
+                    and abs(scene.remaining - previous.remaining) <= 85.
+                    else float(np.linalg.norm(start) - np.linalg.norm(scene.offset)))
         if progress>=4.:
             refund=min(balance,max(0.,min(.3,progress/120.)-self.rewards.get("approach",0.))) if allow_recovery else 0.
             if refund:
@@ -719,7 +760,7 @@ class ScoreRun:
                 if recheck or (previous and previous[0]==self._view and 0<now-previous[1]<=30.):
                     elapsed = max(0., now - stamp - self._visit_delay)
                     penalty = -.035*min(3., elapsed)
-                    scores["repeat_view"] = min(-.35, penalty) if recheck else penalty
+                    scores["repeat_view"] = min(-2.0, penalty) if recheck else penalty
                     return
             self.ui_actions.pop("repeat_view",None)
 
@@ -1047,7 +1088,7 @@ class ScoreRun:
         return scene,encoded
 
     def _restore_log_memory(self):
-        combat, interface = CombatValue(None), InterfaceValue(None)
+        combat, interface, steering = CombatValue(None), InterfaceValue(None), SteeringValue(None)
         previous=None
         played={}
         finished,seen,explored,combat_maps,exited=set(),set(),set(),set(),set()
@@ -1096,7 +1137,7 @@ class ScoreRun:
                 dt=row["captured"]-prior["captured"]
                 if 0<dt<=2.8:
                     played[zone]+=dt
-        complete = self.journal.replay(combat.observe, interface.observe, elapsed)
+        complete = self.journal.replay(combat.observe, interface.observe, steering.observe, elapsed)
         if complete:
             for zone,seconds in played.items():
                 self.book.play_seconds[zone]=max(self.book.play_seconds.get(zone,0.),seconds)
@@ -1104,7 +1145,7 @@ class ScoreRun:
             self.book.explored_maps.update(explored & played.keys())
             self.book.combat_maps.update(combat_maps & played.keys())
         if complete or not hasattr(self, "combat"):
-            self.combat, self.interface = combat, interface
+            self.combat, self.interface, self.steering = combat, interface, steering
         self._history_retry_at = None if complete else time.monotonic() + 2.
 
     def close(self):
@@ -1248,6 +1289,9 @@ class ScoreRun:
             self.ranger = RangerCombat()
             self._hub_target_best.clear()
             self._prev_ring_min_d = self._proposal_ring_min_d = self._best_ring_min_d = None
+            self._hub_offset_hold = None
+            self._hub_stalled = 0.
+            self._hub_blocked_dir = self._field_blocked_dir = None
             self._clear_valid_portal()
         if zone!=self.zone and self.zone:
             self.atlas_progress = AtlasProgress()
@@ -1350,6 +1394,48 @@ class ScoreRun:
                 and not {"supply_empty_tier", "supply_empty_t1"}.isdisjoint(scene.signals)
                 and scene.offset is None and key == zone + "/device"):
             scene = replace(scene, offset=(12, -210))
+        if (scene.screen == "hideout" and scene.inventory_closed and frame is self.reader.frame
+                and "workbench_modal" not in scene.signals and not _in_forbidden_ui(scene.signals)):
+            raw_offset = scene.offset
+            if raw_offset is not None:
+                self._hub_offset_hold = (zone, key, raw_offset, 0)
+            elif ("tab_map_visible" in scene.signals and self._hub_offset_hold is not None
+                    and self._hub_offset_hold[:2] == (zone, key) and self._hub_offset_hold[3] < 2):
+                h_zone, h_key, h_off, h_miss = self._hub_offset_hold
+                self._hub_offset_hold = (h_zone, h_key, h_off, h_miss + 1)
+                scene = replace(scene, offset=h_off)
+            else:
+                self._hub_offset_hold = None
+            if scene.offset is not None and "tab_map_visible" in scene.signals:
+                wp, rem = _hideout_waypoint(self.reader.original, scene.offset)
+                if wp is not None:
+                    scene = replace(scene, waypoint=wp, remaining=rem)
+            if raw_offset is not None:
+                prev_off = (self.pending.offset if self.pending and self.pending.offset is not None
+                            else (np.rint(self.pending.state[-2:] * 160.)
+                                  if self.pending and self.pending.state[-3] else None))
+                if (self.pending and self.pending.zone == zone and self.pending.screen == "hideout"
+                        and self.pending.action.kind == "play"
+                        and SteeringValue.move_vector(self.pending.action.keys) is not None
+                        and "tab_map_visible" in self.pending.signals and "tab_map_visible" in scene.signals
+                        and prev_off is not None and 0. < captured - self.ack_time <= 2.8):
+                    disp = math.dist(prev_off, raw_offset)
+                    if disp < 2.5:
+                        self._hub_stalled = min(3., self._hub_stalled + 1.)
+                        self._hub_blocked_dir = SteeringValue.move_vector(self.pending.action.keys)
+                    else:
+                        self._hub_stalled = 0.
+                        self._hub_blocked_dir = None
+                elif "tab_map_visible" not in scene.signals:
+                    self._hub_stalled = 0.
+                    self._hub_blocked_dir = None
+            elif scene.offset is None or "tab_map_visible" not in scene.signals:
+                self._hub_stalled = 0.
+                self._hub_blocked_dir = None
+        else:
+            self._hub_offset_hold = None
+            self._hub_stalled = 0.
+            self._hub_blocked_dir = None
         self.enemy = 0.
         self.xp = None
         self.killed = False
@@ -1377,6 +1463,12 @@ class ScoreRun:
             self.track_hit(scene.bars,captured)
             if movement and (movement < 0 or zone not in self.book.cleared):
                 self.rewards["explore" if movement > 0 else "stall" if self.exploration.stalled else "loop"] += movement
+            if self.exploration.stalled > 0. and self.pending and self.pending.action.kind == "play":
+                b_vec = SteeringValue.move_vector(self.pending.action.keys)
+                if b_vec is not None and not self.moved:
+                    self._field_blocked_dir = b_vec
+            elif self.exploration.stalled <= 0. or self.moved:
+                self._field_blocked_dir = None
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
             if self.book.last_clear == zone:
@@ -1872,6 +1964,12 @@ class ScoreRun:
                     and not _in_forbidden_ui(previous.signals) and not _in_forbidden_ui(scene.signals)
                     and not self.rewards.keys()-{"delay","approach"}):
                 self._score_hub_motion(previous,scene,zone,captured,allow_recovery=self._hub_allow_recovery)
+                if ((self._hub_offset_hold is None or self._hub_offset_hold[3] == 0)
+                        and self._hub_stalled >= 1. and self._hub_blocked_dir is not None
+                        and previous.action.kind == "play"
+                        and SteeringValue.move_vector(previous.action.keys) == self._hub_blocked_dir
+                        and not self.rewards.get("approach")):
+                    self.rewards["stall"] = min(self.rewards.get("stall", 0.), -.12)
             else:
                 self._hub_delay=None
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
@@ -1914,15 +2012,49 @@ class ScoreRun:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
-        elif (scene.screen in self.interface.screens and (
-                scene.screen != "hideout"
-                or not {"stale_portal", "workbench_modal", "pause_dismiss", "unknown_panel", "chat_open", "bag_unmarked",
-                        "supply_seek_vendor", "supply_empty_tier", "supply_empty_t1",
-                        "atlas_checked"}.isdisjoint(scene.signals))) or (
-                scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
-                and not scene.bars and "boss_visible" not in scene.signals):
-            ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
-            adjustment = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
+        else:
+            ui_adj = ()
+            if (scene.screen in self.interface.screens and (
+                    scene.screen != "hideout"
+                    or not {"stale_portal", "workbench_modal", "pause_dismiss", "unknown_panel", "chat_open", "bag_unmarked",
+                            "supply_seek_vendor", "supply_empty_tier", "supply_empty_t1",
+                            "atlas_checked"}.isdisjoint(scene.signals))) or (
+                    scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
+                    and not scene.bars and "boss_visible" not in scene.signals):
+                ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
+                ui_adj = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
+            nav_adj = ()
+            if self.steering.samples and scene.screen in ("field", "hideout", "town") and not scene.bars:
+                steer = scene.waypoint if getattr(scene, "waypoint", None) is not None else scene.offset
+                cur_stalled = float(scene.stalled if scene.screen == "field" else self._hub_stalled)
+                blocked_dir = (self._field_blocked_dir if scene.screen == "field" else self._hub_blocked_dir) if cur_stalled > 0. else None
+                nav_adj = self.steering.values(
+                    choices, steer, blocked=blocked_dir, stalled=cur_stalled > 0.,
+                    combat=bool(scene.bars), screen=scene.screen,
+                )
+            move_mask = np.array([c.kind == "play" and SteeringValue.move_vector(c.keys) is not None for c in choices], bool)
+            if ui_adj and nav_adj:
+                top_w = float(max(ui_adj[1], nav_adj[1]))
+                if top_w > 0.:
+                    merged = np.where(
+                        move_mask,
+                        nav_adj[0] * (nav_adj[1] / top_w),
+                        ui_adj[0] * (ui_adj[1] / top_w),
+                    ).astype(np.float32)
+                    adjustment = (merged, top_w)
+                else:
+                    adjustment = (ui_adj[0].astype(np.float32), 0.)
+            elif nav_adj:
+                adjustment = nav_adj
+            elif ui_adj:
+                if move_mask.any() and ui_adj[1] > 0.:
+                    q_vals = self.policy.values(state, vectors)
+                    q_moves = q_vals[move_mask] - float(q_vals[move_mask].max())
+                    merged = ui_adj[0].copy()
+                    merged[move_mask] = np.clip(q_moves, -1., 0.)
+                    adjustment = (merged, ui_adj[1])
+                else:
+                    adjustment = ui_adj
         profile = scene.screen=="field" and isinstance(controls,dict)
         index = self.policy.choose(state, vectors, *adjustment)
         action = choices[index]
@@ -1949,13 +2081,18 @@ class ScoreRun:
         self._proposal_ring_min_d = cur_ring_min_d
         if not self.book.supplied and scene.screen == "atlas" and zone and zone == self.book.private_hub and not deaths:
             self._device_checked_unsupplied = zone
+        offer_stalled = float(scene.stalled if scene.screen == "field" else (self._hub_stalled if scene.screen == "hideout" else 0.))
+        offer_blocked = (
+            (self._field_blocked_dir if scene.screen == "field" else self._hub_blocked_dir if scene.screen == "hideout" else None)
+            if offer_stalled > 0. else None
+        )
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               self.policy.chosen_probability, len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(signals),
                               scene.mana, scene.life, scene.bars, self.xp,scene.remaining,
                               float(adjustment[0][index]) if len(adjustment)==1 else None,
                               float(adjustment[1]) if len(adjustment)==2 else 0.,scene.goal_id,skill,boss_point,
-                              scene.offset)
+                              scene.offset, offer_stalled, offer_blocked)
         return self.proposal
 
     def ack(self, proposal, approved, at, *, reason="", stages_ms=None):
@@ -2065,6 +2202,9 @@ class ScoreRun:
             record["combat_value"] = round(offer.combat_value, 6)
         if offer.context_weight:
             record["context_weight"] = round(offer.context_weight, 6)
+        if offer.stalled > 0. and offer.blocked_dir is not None:
+            record["stalled"] = round(float(offer.stalled), 2)
+            record["blocked_dir"] = [round(float(offer.blocked_dir[0]), 4), round(float(offer.blocked_dir[1]), 4)]
         if ack and rewards:
             self.book.note_result(offer.zone,rewards)
             if offer.screen=="field" and offer.zone==self.zone and not self.dead and "life" in rewards:
@@ -2072,6 +2212,7 @@ class ScoreRun:
                 self._life_lost=max(0.,min(1.,self._life_lost-(change/2 if change<0 else change)))
         self.combat.observe(record)
         self.interface.observe(record)
+        self.steering.observe(record)
         self.journal.append(record)
         while self.recent_combat and self.recent_combat[0]["t"] < record["t"]-15.:
             self.recent_combat.popleft()

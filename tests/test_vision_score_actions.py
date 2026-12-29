@@ -910,13 +910,14 @@ def test_atlas_tree_tooltip_not_blocked_as_pause_menu_while_six_button_esc_still
         esc_over_atlas[[top, top + 19], 408:552] = (70, 110, 145)
     from play_runtime.vision_score_scene import Reader, options
     assert demo._pause_menu(esc_over_atlas)
+    assert demo._esc_pause_menu(esc_over_atlas)
+    assert demo._pause_menu_info(esc_over_atlas) == (True, None)
     assert vision_session._score_frame_safety(esc_over_atlas) == ""
     esc_sc = Reader().read(esc_over_atlas, "hideout", "", None, False, False, private_hub=True)
-    assert esc_sc is not None and "pause_dismiss" in esc_sc.signals
-    assert len(esc_sc.targets) == 1 and esc_sc.targets[0].name == "close"
-    assert esc_sc.targets[0].point[0] == 480 and 128 <= esc_sc.targets[0].point[1] <= 148
+    assert esc_sc is not None and "esc_pause" in esc_sc.signals and "pause_dismiss" not in esc_sc.signals
+    assert esc_sc.targets == ()
     esc_opts = options(esc_sc, {"move_up": "move_up"})
-    assert any(o.label == "close" for o in esc_opts) and all(o.label == "close" for o in esc_opts if o.kind != "wait")
+    assert [o.kind for o in esc_opts] == ["wait"]
 
     for dimmed in (True, False):
         dlg_over_atlas = np.zeros((576, 960, 3), np.uint8)

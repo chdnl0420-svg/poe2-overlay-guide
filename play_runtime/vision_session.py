@@ -4176,10 +4176,10 @@ def _play(
             lost_info[0] = (message, code, category, detail)
         lost.set()
 
-    def record_sticky(message, code, category, detail=""):
+    def record_sticky(message, code, category, detail="", cancel_reason=""):
         release_held_inputs()
         if sticky_stop[0] is None:
-            sticky_stop[0] = (message, code, category, detail)
+            sticky_stop[0] = (message, code, category, detail, cancel_reason or ("escape" if code == "escape" else ""))
         record_lost(message, code, category, detail)
 
     def clear_transient_lost():
@@ -4187,18 +4187,51 @@ def _play(
             lost_info[0] = None
             lost.clear()
 
+    def _raise_sticky():
+        msg, code, cat, det, c_reason = sticky_stop[0]
+        raise _Stop(msg, code=code, category=cat, detail=det, cancel_reason=c_reason)
+
+    orig_demo_down = getattr(demo, "_ORIG_DOWN", demo._down)
+    esc_latch = demo.PhysicalEscLatch(hook=(demo._down is orig_demo_down))
+    prev_esc_latch = demo.set_active_esc_latch(esc_latch)
+
+    def stop_esc_latch():
+        demo.set_active_esc_latch(prev_esc_latch)
+        esc_latch.stop()
+
+    stack.callback(stop_esc_latch)
+
+    esc_trigger_lock = threading.Lock()
+    physical_esc_handled = [False]
+
+    def trigger_physical_esc():
+        with esc_trigger_lock:
+            if physical_esc_handled[0]:
+                return
+            physical_esc_handled[0] = True
+        release_held_inputs()
+        esc_latch.trigger()
+        record_sticky("Esc 키로 중지했습니다.", "escape", "guard", cancel_reason="escape")
+        if session is not None and not session.cancelled.is_set():
+            session.stop(reason="escape")
+        if not cancel.is_set():
+            cancel._vision_cancel_reason = "escape"
+            cancel.set()
+
+    esc_latch._on_trigger = trigger_physical_esc
+    esc_latch.start()
+
     def verify_sticky_and_fatal(flags, initial, conflicts, external, config, settings, expected_bindings=None):
+        if esc_latch.triggered or demo.physical_esc_triggered():
+            trigger_physical_esc()
+            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
         if cancel.is_set():
             tag = _cancel_reason_tag(cancel)
             if tag == "unknown" and sticky_stop[0] is not None:
-                msg, code, cat, det = sticky_stop[0]
-                raise _Stop(msg, code=code, category=cat, detail=det)
+                _raise_sticky()
             raise _cancel_stop(cancel, stop_label, mode_label)
-        if demo._down(27):
-            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
         if sticky_stop[0] is not None:
-            msg, code, cat, det = sticky_stop[0]
-            raise _Stop(msg, code=code, category=cat, detail=det)
+            _raise_sticky()
         for path in flags:
             if path.exists():
                 text = _flag_text(path)
@@ -4395,13 +4428,15 @@ def _play(
                     raise _Stop(info[0], code=info[1], category=info[2], detail=info[3])
                 raise _Stop("세션 보호 상태가 변경되어 대기합니다.", code="lost_state", category="guard")
             try:
-                if demo._down(27):
-                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
+                if esc_latch.triggered or demo.physical_esc_triggered():
+                    trigger_physical_esc()
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                 if score_run is None:
                     demo._guard()
             except demo._End:
-                if demo._down(27):
-                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
+                if esc_latch.triggered or demo.physical_esc_triggered():
+                    trigger_physical_esc()
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                 raise
             if not preview:
                 if allow_mouse_release:
@@ -4462,30 +4497,24 @@ def _play(
         finished = threading.Event()
 
         def watch_keys():
-            while not finished.wait(.025):
+            while not finished.wait(.015):
                 if cancel.is_set():
                     release_held_inputs()
                     tag = _cancel_reason_tag(cancel)
                     if tag == "escape":
-                        record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
+                        record_sticky("Esc 키로 중지했습니다.", "escape", "guard", cancel_reason="escape")
                     if session is not None and not session.cancelled.is_set():
                         session.stop(reason="cancel" if tag == "unknown" else tag)
                     return
                 try:
-                    if demo._down(27):
-                        release_held_inputs()
-                        record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
-                        if session is not None and not session.cancelled.is_set():
-                            session.stop(reason="escape")
+                    if esc_latch.triggered or demo.physical_esc_triggered():
+                        trigger_physical_esc()
                         return
                     if score_run is None:
                         demo._guard()
                 except Exception:
-                    release_held_inputs()
-                    if demo._down(27):
-                        record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
-                        if session is not None and not session.cancelled.is_set():
-                            session.stop(reason="escape")
+                    if esc_latch.triggered or demo.physical_esc_triggered():
+                        trigger_physical_esc()
                         return
                     record_lost("메뉴, 채팅 또는 보호 키 입력이 감지되어 대기합니다.", "menu_or_edit", "guard")
 
@@ -4519,7 +4548,12 @@ def _play(
                     preflight_window_safe(*found)
             except (_Stop, demo._End) as exc:
                 code = exc.code if isinstance(exc, _Stop) else _end_message_and_category(exc)[0]
-                if code in _STICKY_STOP_CODES or code in _FATAL_CODES:
+                if esc_latch.triggered or demo.physical_esc_triggered():
+                    trigger_physical_esc()
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
+                if code in _STICKY_STOP_CODES or code in _FATAL_CODES or sticky_stop[0] is not None:
+                    if sticky_stop[0] is not None and code not in _STICKY_STOP_CODES:
+                        _raise_sticky()
                     raise
                 focus_detail = "전환 생략"
             check_fatal(deep=False)
@@ -4644,6 +4678,9 @@ def _play(
                         preview_no_frame_started = None
                         after = shot["captureStart"]
                         frame, _ = demo._crop(shot, image, rect)
+                        if esc_latch.triggered or demo.physical_esc_triggered() or demo._esc_pause_menu(frame):
+                            trigger_physical_esc()
+                            raise _Stop("Esc 일시정지 메뉴가 감지되어 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         _require(frame.shape == (576, 960, 3) and frame.dtype == "uint8", "화면 프레임 형식이 올바르지 않습니다.", code="invalid_frame_shape", category="guard")
                         live_snap = liveness.observe(frame, shot.get("frameId"), after)
                         diag.record_liveness(live_snap)
@@ -4693,10 +4730,18 @@ def _play(
                     else:
                         code, category, msg = _end_message_and_category(exc)
                         detail = getattr(exc, "detail", "")
-                    if code in _STICKY_STOP_CODES or code in _FATAL_CODES or sticky_stop[0] is not None:
+                    if (
+                        code in _STICKY_STOP_CODES
+                        or code in _FATAL_CODES
+                        or sticky_stop[0] is not None
+                        or esc_latch.triggered
+                        or demo.physical_esc_triggered()
+                    ):
                         if sticky_stop[0] is not None and code not in _STICKY_STOP_CODES:
-                            s_msg, s_code, s_cat, s_det = sticky_stop[0]
-                            raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
+                            _raise_sticky()
+                        if (esc_latch.triggered or demo.physical_esc_triggered()) and code != "escape":
+                            trigger_physical_esc()
+                            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         raise
                     if code in ("focus_lost", "focus_failed", "focus_waiting_unrelated"):
                         liveness.on_focus_change(False)
@@ -4714,9 +4759,11 @@ def _play(
                         "frame_timeout",
                     ):
                         close_preview_source()
-                    if sticky_stop[0] is not None:
-                        s_msg, s_code, s_cat, s_det = sticky_stop[0]
-                        raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
+                    if sticky_stop[0] is not None or esc_latch.triggered or demo.physical_esc_triggered():
+                        if sticky_stop[0] is not None:
+                            _raise_sticky()
+                        trigger_physical_esc()
+                        raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                     waiting = code in _WAIT_CODES
                     retries = diag.record_recovery(code, msg, category=category, detail=detail, waiting=waiting)
                     delay = _backoff_delay(
@@ -4938,6 +4985,9 @@ def _play(
             return seq
 
         def wait_for_focus_initial():
+            if esc_latch.triggered or demo.physical_esc_triggered():
+                trigger_physical_esc()
+                raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
             reconcile_game_target(allow_initial_no_game=False)
             found = target
             preflight_window_safe(*found)
@@ -4975,6 +5025,9 @@ def _play(
 
         def wait_for_focus_passive():
             nonlocal target
+            if esc_latch.triggered or demo.physical_esc_triggered():
+                trigger_physical_esc()
+                raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
             reconcile_game_target(allow_initial_no_game=False)
             if target is not None:
                 preflight_window_safe(target[0], target[1], target[2])
@@ -4999,12 +5052,14 @@ def _play(
             if (_mouse_down() if score_run is not None else (_mouse_down() or _modifier_down())):
                 raise _Stop("사용자 입력이 해제되기를 기다립니다.", code="hands_off", category="guard")
             try:
-                if demo._down(27):
+                if demo.physical_esc_triggered():
+                    trigger_physical_esc()
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                 if score_run is None:
                     demo._guard()
             except demo._End:
-                if demo._down(27):
+                if demo.physical_esc_triggered():
+                    trigger_physical_esc()
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                 raise _Stop("메뉴 또는 보호 키가 해제되기를 기다립니다.", code="menu_or_edit", category="guard")
 
@@ -5297,6 +5352,11 @@ def _play(
                         score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect), current["captureStart"])
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
+                        if esc_latch.triggered or demo.physical_esc_triggered() or (
+                            last_frame is not frame and demo._esc_pause_menu(last_frame)
+                        ):
+                            trigger_physical_esc()
+                            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
                             rejection = "unsafe_screen"
                             return None
@@ -5325,6 +5385,11 @@ def _play(
                         if rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
                             rejection = "stale"
                             return False
+                        if esc_latch.triggered or demo.physical_esc_triggered() or (
+                            last_frame is not frame and demo._esc_pause_menu(last_frame)
+                        ):
+                            trigger_physical_esc()
+                            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
                             rejection = "unsafe_screen"
                             return False
@@ -5353,6 +5418,11 @@ def _play(
                             rejection = "stale"
                             return {"ok": False, "vetoed": "stale"}
                         verify_worker_and_read_seq(require_unchanged=True)
+                        if esc_latch.triggered or demo.physical_esc_triggered() or (
+                            last_frame is not frame and demo._esc_pause_menu(last_frame)
+                        ):
+                            trigger_physical_esc()
+                            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
                             rejection = "unsafe_screen"
                             return {"ok": False, "vetoed": "unsafe_screen"}
@@ -5563,6 +5633,9 @@ def _play(
                     no_frame_started = None
                     after = shot["captureStart"]
                     frame, _ = demo._crop(shot, image, rect, native=score_run is not None)
+                    if esc_latch.triggered or demo.physical_esc_triggered() or demo._esc_pause_menu(frame):
+                        trigger_physical_esc()
+                        raise _Stop("Esc 일시정지 메뉴가 감지되어 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                     if score_run is not None:
                         score_run.reader.bind(frame, demo.client_view(shot, image, rect), shot["captureStart"])
                     _require(
@@ -5736,10 +5809,18 @@ def _play(
                 if code=="hands_off" and detail in ("keyboard_modifier","keyboard_movement","keyboard_function","keyboard_other"):
                     diag.record_gate(detail)
 
-                if code in _STICKY_STOP_CODES or code in _FATAL_CODES or sticky_stop[0] is not None:
+                if (
+                    code in _STICKY_STOP_CODES
+                    or code in _FATAL_CODES
+                    or sticky_stop[0] is not None
+                    or esc_latch.triggered
+                    or demo.physical_esc_triggered()
+                ):
                     if sticky_stop[0] is not None and code not in _STICKY_STOP_CODES:
-                        s_msg, s_code, s_cat, s_det = sticky_stop[0]
-                        raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
+                        _raise_sticky()
+                    if (esc_latch.triggered or demo.physical_esc_triggered()) and code != "escape":
+                        trigger_physical_esc()
+                        raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                     raise
 
                 if code in ("focus_lost", "focus_failed", "focus_waiting_unrelated"):
@@ -5754,9 +5835,11 @@ def _play(
                 )
                 teardown_runtime(close_session=needs_restart, close_source=needs_source_reset, release=True)
 
-                if sticky_stop[0] is not None:
-                    s_msg, s_code, s_cat, s_det = sticky_stop[0]
-                    raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
+                if sticky_stop[0] is not None or esc_latch.triggered or demo.physical_esc_triggered():
+                    if sticky_stop[0] is not None:
+                        _raise_sticky()
+                    trigger_physical_esc()
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
 
                 waiting = code in _WAIT_CODES
                 retries = diag.record_recovery(code, msg, category=category, detail=detail, waiting=waiting)

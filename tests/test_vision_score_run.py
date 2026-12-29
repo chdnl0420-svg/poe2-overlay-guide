@@ -4478,3 +4478,201 @@ def test_exp_r2_empty_supply_clears_south_stash_goal_and_steers_north(tmp_path):
     assert run.landmark_key == f"{hub}/device"
     assert offer.offset == (12, -210)
     run.close()
+
+
+def test_v11483_open_atlas_tree_when_atlas_checked_applies_strong_penalty_and_reduces_prior(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options, features, action_groups
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "atlas-checked-strong")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    s_unchecked = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_check_available",), inventory_closed=True)
+    s_checked = Scene("hideout", (Target("device", (450, 220)),), signals=("atlas_check_available", "atlas_checked"), inventory_closed=True)
+    tree_plain = Scene("atlas_tree", (Target("close", (600, 16)),), signals=("atlas_close_ready",))
+
+    opts_u = options(s_unchecked, ())
+    st_u, mat_u = features(frame, s_unchecked, opts_u, [0.] * 96, None)
+    opts_c = options(s_checked, ())
+    st_c, mat_c = features(frame, s_checked, opts_c, [0.] * 96, None)
+    open_u = next(i for i, o in enumerate(opts_u) if o.label == "open_atlas_tree")
+    wait_u = next(i for i, o in enumerate(opts_u) if o.kind == "wait")
+    open_c = next(i for i, o in enumerate(opts_c) if o.label == "open_atlas_tree")
+    wait_c = next(i for i, o in enumerate(opts_c) if o.kind == "wait")
+    assert not np.array_equal(action_groups(mat_u, st_u)[open_u], action_groups(mat_u, st_u)[wait_u])
+    assert np.array_equal(action_groups(mat_c, st_c)[open_c], action_groups(mat_c, st_c)[wait_c])
+
+    run.atlas_progress.checked = True
+    run.recover(zone, 0.5, "menu_or_edit")
+    prob_before = float(run.policy.probabilities(st_c, mat_c)[open_c])
+
+    def step(t, scene, label=None):
+        pool = options(scene, ())
+        idx = next(i for i, c in enumerate(pool) if c.label == label) if label else 0
+        monkeypatch.setattr(run.policy, "choose", lambda *args, i=idx: i)
+        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + .03)
+
+    step(1.0, s_checked, "open_atlas_tree")
+    step(1.5, tree_plain, "close_atlas_tree")
+    step(2.0, s_checked)
+    step(3.0, s_checked, "open_atlas_tree")
+    step(3.5, tree_plain, "close_atlas_tree")
+    step(4.0, s_checked)
+    step(5.0, s_checked, "open_atlas_tree")
+    step(5.5, tree_plain, "close_atlas_tree")
+    step(6.0, s_checked)
+    run.close()
+
+    rows = [json.loads(line) for line in run.log_path.read_bytes().splitlines()]
+    penalties = [
+        r["scores"]["repeat_view"]
+        for r in rows
+        if r.get("event") == "delayed_result" and r.get("action") == "panel/open_atlas_tree" and "repeat_view" in r.get("scores", {})
+    ]
+    assert penalties and min(penalties) <= -2.0
+    assert any(run.policy.skips)
+    iv_adj = run.interface.estimate("hideout", s_checked.signals, ["device"], [run._name(o) for o in opts_c])
+    assert float(run.policy.probabilities(st_c, mat_c)[open_c]) < prob_before * 0.75
+    assert float(run.policy.probabilities(st_c, mat_c, *iv_adj)[open_c]) < prob_before * 0.5
+
+
+def test_v11483_steering_value_guides_around_walls_and_pillars_without_interface_flattening(tmp_path):
+    import cv2
+    from play_runtime.vision_score_policy import InterfaceValue, SteeringValue
+    from play_runtime.vision_score_run import _hideout_waypoint
+    from play_runtime.vision_score_scene import options
+
+    iv = InterfaceValue(None)
+    dec_move = dict(
+        source="score_policy", event="decision", ack=True, session="s1", captured=1.0,
+        screen="hideout", signals=["atlas_checked"], labels=["device"], action="move_left", bars=[],
+    )
+    iv.observe(dec_move)
+    iv.observe(dict(dec_move, event="result", scores={"detour": -0.3}))
+    assert iv.values == {}
+
+    sv_zero = SteeringValue(None)
+    for i, act in enumerate(("move_right", "move_left")):
+        d = dict(dec_move, captured=10. + i, action=act, start_offset=[160, 0])
+        sv_zero.observe(dict(d, event="result", scores={}))
+    hideout_walk = Scene("hideout", (), inventory_closed=True, offset=(160, 0))
+    walk_opts = options(hideout_walk, ("move_up", "move_down", "move_left", "move_right"))
+    assert sv_zero.values(walk_opts, (160, 0), screen="hideout") == ()
+
+    for sign in (1., -1.):
+        sv = SteeringValue(None)
+        for i in range(12):
+            for j, (act, dot_r) in enumerate((("move_right", 0.25), ("move_up", -0.10), ("move_left", -0.35))):
+                row = dict(
+                    source="score_policy", event="result", ack=True, session="s2",
+                    captured=float(i * 4 + j), screen="hideout", bars=[], action=act,
+                    start_offset=[160, 0], scores={"approach": sign * dot_r},
+                )
+                sv.observe(row)
+        adv, w = sv.values(walk_opts, (160, 0), screen="hideout")
+        assert w > 0.5
+        i_right = next(k for k, o in enumerate(walk_opts) if o.keys == ("move_right",))
+        i_up = next(k for k, o in enumerate(walk_opts) if o.keys == ("move_up",))
+        i_left = next(k for k, o in enumerate(walk_opts) if o.keys == ("move_left",))
+        assert sign * (adv[i_right] - adv[i_left]) > 0.
+        assert sign * (adv[i_right] - adv[i_up]) > 0.
+
+    sv_stall = SteeringValue(None)
+    for i in range(8):
+        sv_stall.observe(dict(
+            source="score_policy", event="result", ack=True, session="s3", captured=float(i * 2),
+            screen="hideout", bars=[], action="move_right", stalled=1.0, blocked_dir=[1.0, 0.0],
+            scores={"stall": -0.25},
+        ))
+        sv_stall.observe(dict(
+            source="score_policy", event="result", ack=True, session="s3", captured=float(i * 2 + 1),
+            screen="hideout", bars=[], action="move_up", stalled=1.0, blocked_dir=[1.0, 0.0],
+            scores={"approach": 0.20},
+        ))
+    stall_adv, _ = sv_stall.values(walk_opts, (160, 0), blocked=(1.0, 0.0), stalled=True, screen="hideout")
+    i_right = next(k for k, o in enumerate(walk_opts) if o.keys == ("move_right",))
+    i_up = next(k for k, o in enumerate(walk_opts) if o.keys == ("move_up",))
+    assert stall_adv[i_up] > stall_adv[i_right]
+
+    wall_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[125, 45, 160]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    player_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[15, 220, 220]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    raw = np.zeros((1351, 2560, 3), np.uint8)
+    raw[255:1055, 905:1655] = (40, 40, 40)
+    cx, cy = 1280, round(0.485 * 1351)
+    cv2.rectangle(raw, (cx - 240, cy - 220), (cx + 240, cy + 140), wall_bgr, 16)
+    cv2.rectangle(raw, (cx - 120, cy - 48), (cx + 70, cy - 32), wall_bgr, -1)
+    raw[cy - 3:cy + 3, cx - 2:cx + 3] = player_bgr
+    wp, rem = _hideout_waypoint(raw, (0, -140))
+    assert wp is not None and rem is not None and wp[0] > 40
+
+
+def test_v11483_score_run_snapshots_stalled_sideways_detour_and_skips_cloned_hold_stall(tmp_path, monkeypatch):
+    from play_runtime.vision_score_run import Offer
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "hub-stall-snapshot")
+    zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    run.reader.frame = frame
+    run.reader.original = np.zeros((1351, 2560, 3), np.uint8)
+    bound = ("move_up", "move_down", "move_left", "move_right")
+
+    def step_move(t, offset, key_name, *, signals=("tab_map_visible",)):
+        sc = Scene("hideout", (Target("device", (450, 220)),), signals=signals, inventory_closed=True, offset=offset)
+        opts = options(sc, bound)
+        idx = next(i for i, o in enumerate(opts) if o.keys == (key_name,))
+        monkeypatch.setattr(run.policy, "choose", lambda *args, i=idx: i)
+        off = run.offer(frame, scene=sc, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=bound)
+        if off is not None:
+            run.ack(off, True, t + 0.03)
+        return off
+
+    step_move(1.0, (0.0, -140.0), "move_right")
+    o_stalled = step_move(2.0, (0.0, -140.0), "move_up")
+    assert o_stalled is not None
+    assert o_stalled.stalled >= 1.0
+    assert o_stalled.blocked_dir == (1.0, 0.0)
+    assert run.last_rewards.get("stall", 0.0) < 0.0
+
+    step_move(3.0, (0.0, -120.0), "move_up")
+    assert run._hub_stalled == 0.0
+    assert run._hub_blocked_dir is None
+    assert run.steering.counts[("stalled", "side")] == 1
+
+    o_clone_stall = step_move(4.0, (0.0, -120.0), "move_right")
+    assert o_clone_stall is not None
+    o_occluded = step_move(5.0, None, "move_up")
+    assert "stall" not in run.last_rewards
+    assert o_occluded is not None
+
+    prev_off = Offer(
+        5.0, np.array([0.0] * 190 + [1.0, 70.0 / 160.0, -10.0 / 160.0], np.float32),
+        options(Scene("hideout", (), inventory_closed=True, offset=(0.0, -140.0)), bound)[0],
+        np.zeros(56, np.float32), 0.2, 5, "hideout", zone, (), ("tab_map_visible",), 1.0, 1.0,
+        remaining=180.0, offset=(0.0, -140.0),
+    )
+    next_sc = Scene("hideout", (), signals=("tab_map_visible",), inventory_closed=True, offset=(10.0, -140.0), remaining=165.0)
+    run._start_landmark = run.landmark_key = zone + "/device"
+    run.ack_time = 5.05
+    run.rewards.clear()
+    run._score_hub_motion(prev_off, next_sc, zone, 5.5, allow_recovery=True)
+    assert "detour" not in run.rewards
+
+    s_stale_ring = Scene("hideout", (Target("ring", (220, 220)),), signals=("stale_portal", "tab_map_visible"), inventory_closed=True, offset=(160.0, 0.0))
+    run._hub_stalled = 0.0
+    run._hub_blocked_dir = None
+    for i in range(10):
+        run.steering.observe(dict(source="score_policy", event="result", ack=True, session="m2", captured=float(100 + i * 2), screen="hideout", bars=[], action="move_right", start_offset=[160, 0], scores={"approach": 0.25}))
+        run.steering.observe(dict(source="score_policy", event="result", ack=True, session="m2", captured=float(101 + i * 2), screen="hideout", bars=[], action="move_left", start_offset=[160, 0], scores={"approach": -0.35}))
+    opts_ring = options(s_stale_ring, bound)
+    adv_ring, _ = run.steering.values(opts_ring, s_stale_ring.offset, screen="hideout")
+    i_r = next(k for k, o in enumerate(opts_ring) if o.keys == ("move_right",))
+    assert adv_ring[i_r] > 0.0
+    run.close()
+    rows = [json.loads(line) for line in run.log_path.read_bytes().splitlines()]
+    side_rows = [r for r in rows if r.get("event") == "result" and r.get("action") == "move_up" and r.get("stalled")]
+    assert side_rows and side_rows[0]["blocked_dir"] == [1.0, 0.0]
+
+

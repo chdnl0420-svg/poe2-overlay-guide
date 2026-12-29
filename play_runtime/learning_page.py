@@ -3668,7 +3668,10 @@ class LearningPage(QtWidgets.QWidget):
             self._set_vision_status(self.vision_play.text() + " 준비 중")
         QtWidgets.QApplication.instance().installEventFilter(self)
         if os.name == "nt":
-            self._escape_timer.start(30)
+            import ctypes
+            ctypes.windll.user32.GetAsyncKeyState.restype = ctypes.c_short
+            ctypes.windll.user32.GetAsyncKeyState(0x1B)
+            self._escape_timer.start(15)
         run_id = self._next_run_id()
         cancel_ev = self._cancel
         emit = self._make_progress_emitter(run_id, cancel_ev)
@@ -3763,8 +3766,8 @@ class LearningPage(QtWidgets.QWidget):
         return super().eventFilter(obj, event)
 
     def _check_escape(self):
-        import ctypes
-        if self._job in _PLAYBACK and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+        from . import demo_recording as demo
+        if self._job in _PLAYBACK and demo.physical_esc_triggered():
             self._cancel_vision(reason="escape")
 
     def _end_escape_watch(self):

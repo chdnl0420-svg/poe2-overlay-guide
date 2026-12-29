@@ -1052,3 +1052,78 @@ def test_demo_verify_target_changed_on_same_hwnd_pid_fails_closed(tmp_path, monk
     assert diag["running"] is False
     assert diag["reason_code"] == "target_changed"
 
+
+def test_v11483_physical_esc_latch_handles_1ms_tap_and_stops_during_focus_lost_waiting(tmp_path, monkeypatch):
+    latch = session.demo.PhysicalEscLatch(hook=False)
+    latch.handle_ll_key(0, 0x0100, 0x1B, 0x10)
+    assert not latch.triggered
+    latch.handle_ll_key(0, 0x0100, 0x1B, 0x00)
+    assert latch.triggered
+
+    h = _build_env(tmp_path, monkeypatch, practice=True)
+    ticks = [0]
+    h.state.target_fn = lambda t: None
+
+    def trigger_on_wait(delay=0.0):
+        ticks[0] += 1
+        if ticks[0] >= 2 and session.demo._ACTIVE_ESC_LATCH is not None:
+            session.demo._ACTIVE_ESC_LATCH.handle_ll_key(0, 0x0100, 0x1B, 0)
+        return False
+
+    monkeypatch.setattr(h.cancel, "wait", trigger_on_wait)
+
+    session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
+
+    diag = json.loads(h.status_path.read_text(encoding="utf-8"))
+    assert diag["running"] is False
+    assert diag["reason_code"] == "escape"
+    assert diag["cancel_reason"] == "escape"
+    assert diag["failures"]["guard"] >= 1
+    assert ticks[0] <= 4
+
+
+def test_v11483_six_button_esc_menu_in_game_permanently_stops_without_dismiss_or_retry(tmp_path, monkeypatch):
+    h = _build_env(tmp_path, monkeypatch, practice=True)
+    esc_frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    for idx in range(6):
+        top = 132 + idx * 30
+        esc_frame[top:top + 20, 412:548] = 85
+        esc_frame[top + 2:top + 18, 414:546] = 28
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (esc_frame, None))
+
+    session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
+
+    assert h.dispatched == []
+    diag = json.loads(h.status_path.read_text(encoding="utf-8"))
+    assert diag["running"] is False
+    assert diag["retries"] == 0
+    assert diag["reason_code"] == "escape"
+    assert diag["cancel_reason"] == "escape"
+    assert diag["failures"]["guard"] >= 1
+
+
+def test_v11483_esc_review_fixes_no_self_consume_no_blocking_hook_and_shape_guard():
+    import ctypes
+    assert session.demo._esc_pause_menu(None) is False
+    assert session.demo._esc_pause_menu(np.zeros((10, 10, 3), dtype=np.uint8)) is False
+
+    calls = []
+    latch = session.demo.PhysicalEscLatch(hook=False, on_trigger=lambda: calls.append("triggered"))
+    latch.handle_ll_key(0, 0x0100, 0x1B, 0x00)
+    assert latch.triggered
+    assert calls == []
+    assert latch.trigger() is False
+    assert calls == ["triggered"]
+    assert latch.trigger() is False
+    assert calls == ["triggered"]
+
+    reads = [0x0001, 0x0000, 0x0000]
+    orig_get = ctypes.windll.user32.GetAsyncKeyState
+    try:
+        ctypes.windll.user32.GetAsyncKeyState = lambda vk: reads.pop(0) if reads else 0
+        assert session.demo.physical_esc_triggered() is True
+    finally:
+        ctypes.windll.user32.GetAsyncKeyState = orig_get
+
+
+

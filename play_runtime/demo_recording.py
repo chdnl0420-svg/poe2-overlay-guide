@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 import uuid
@@ -681,8 +682,7 @@ def _safe_dialog_dismiss_point(frame, top_y, ext_bot, reader=None):
     return None
 
 
-def _pause_menu_info(frame, reader=None):
-    menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
+def _six_button_esc_rows(menu):
     edges = np.diff(menu, axis=0)
     # Opposite transitions on textured ground must never add up to a line.
     up = (edges > 12).mean(axis=1) > .65
@@ -695,18 +695,22 @@ def _pause_menu_info(frame, reader=None):
         if flat[max(0, y-2):y+4].any() and (not borders or y - borders[-1] > 3):
             borders.append(y)
     if len(borders) >= 6 and up.sum() >= 3 and down.sum() >= 3 and flat.mean() >= .35:
-        pair = None
-        for d in np.flatnonzero(down):
-            if d > borders[0] + 6:
-                break
-            u = next((int(v) for v in np.flatnonzero(up) if 10 <= v - d <= 36), None)
-            if u is not None:
-                pair = (int(d), u)
-                break
-        if pair is None:
-            pair = next(((int(a), int(b)) for a, b in zip(borders, borders[1:]) if 10 <= b - a <= 36), None)
-        cy = 118 + ((pair[0] + pair[1]) // 2 if pair is not None else borders[0] + 10)
-        return True, (480, min(560, max(12, int(cy))))
+        return borders, up, down, flat
+    return None, up, down, flat
+
+
+def _esc_pause_menu(frame):
+    if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
+        return False
+    menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
+    return _six_button_esc_rows(menu)[0] is not None
+
+
+def _pause_menu_info(frame, reader=None):
+    menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
+    borders, up, down, flat = _six_button_esc_rows(menu)
+    if borders is not None:
+        return True, None
     ocr_cache = {}
     for top in np.flatnonzero(down):
         for bottom in np.flatnonzero(up[top+38:]) + top + 38:
@@ -885,9 +889,186 @@ def _down(code):
     return bool(state(code) & 0x8000)
 
 
+_ORIG_DOWN = _down
+_ACTIVE_ESC_LATCH = None
+_ESC_LATCH_LOCK = threading.Lock()
+
+
+class PhysicalEscLatch:
+    def __init__(self, *, hook=True, on_trigger=None):
+        self.event = threading.Event()
+        self._stop = threading.Event()
+        self._hook = bool(hook)
+        self._on_trigger = on_trigger
+        self._hook_thread = None
+        self._poll_thread = None
+        self._thread_id = 0
+        self._hook_ready = threading.Event()
+        self._lock = threading.Lock()
+        self._notified = False
+
+    @property
+    def triggered(self):
+        return self.event.is_set()
+
+    def trigger(self):
+        first = not self.event.is_set()
+        self.event.set()
+        notify = False
+        with self._lock:
+            if not self._notified and self._on_trigger is not None:
+                self._notified = True
+                notify = True
+        if notify:
+            try:
+                self._on_trigger()
+            except Exception:
+                pass
+        return first
+
+    def handle_ll_key(self, n_code, w_param, vk_code, flags):
+        if n_code == 0 and w_param in (0x0100, 0x0104) and vk_code == 0x1B and (flags & 0x10) == 0:
+            self.event.set()
+
+    def start(self):
+        use_os = self._hook and sys.platform == "win32" and _down is _ORIG_DOWN
+        if use_os:
+            try:
+                user32 = ctypes.windll.user32
+                user32.GetAsyncKeyState.restype = ctypes.c_short
+                user32.GetAsyncKeyState(0x1B)
+            except Exception:
+                use_os = False
+        if use_os:
+            self._hook_thread = threading.Thread(target=self._run_hook, daemon=True, name="physical-esc-hook")
+            self._hook_thread.start()
+            self._hook_ready.wait(timeout=0.25)
+        self._poll_thread = threading.Thread(
+            target=self._run_poll,
+            args=(use_os,),
+            daemon=True,
+            name="physical-esc-poll",
+        )
+        self._poll_thread.start()
+        return self
+
+    def _run_hook(self):
+        import ctypes.wintypes as wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        self._thread_id = int(kernel32.GetCurrentThreadId())
+
+        class KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("vkCode", wintypes.DWORD),
+                ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        hook_proc_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        hhook = None
+
+        def _proc(n_code, w_param, l_param):
+            if n_code == 0 and l_param:
+                try:
+                    kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    self.handle_ll_key(int(n_code), int(w_param), int(kb.vkCode), int(kb.flags))
+                except Exception:
+                    pass
+            return user32.CallNextHookEx(hhook, n_code, w_param, l_param)
+
+        cb = hook_proc_type(_proc)
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, hook_proc_type, wintypes.HINSTANCE, wintypes.DWORD]
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+        user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        try:
+            hmod = kernel32.GetModuleHandleW(None)
+            hhook = user32.SetWindowsHookExW(13, cb, hmod, 0) or user32.SetWindowsHookExW(13, cb, None, 0)
+            msg = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+            self._hook_ready.set()
+            if hhook:
+                while not self._stop.is_set() and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self._hook_ready.set()
+        finally:
+            if hhook:
+                try:
+                    user32.UnhookWindowsHookEx(hhook)
+                except Exception:
+                    pass
+
+    def _run_poll(self, use_os):
+        user32 = ctypes.windll.user32 if use_os else None
+        if user32 is not None:
+            user32.GetAsyncKeyState.restype = ctypes.c_short
+        while not self._stop.wait(0.01):
+            try:
+                if self.event.is_set():
+                    self.trigger()
+                    return
+                if user32 is not None:
+                    if int(user32.GetAsyncKeyState(0x1B)) & 0x8001:
+                        self.trigger()
+                        return
+                elif _down(27):
+                    self.trigger()
+                    return
+            except Exception:
+                continue
+
+    def stop(self):
+        self._stop.set()
+        tid = self._thread_id
+        if tid and sys.platform == "win32":
+            try:
+                ctypes.windll.user32.PostThreadMessageW(tid, 0x0012, 0, 0)
+            except Exception:
+                pass
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            self._poll_thread.join(timeout=0.5)
+        if self._hook_thread is not None and self._hook_thread.is_alive():
+            self._hook_thread.join(timeout=0.5)
+
+
+def set_active_esc_latch(latch):
+    global _ACTIVE_ESC_LATCH
+    with _ESC_LATCH_LOCK:
+        prev = _ACTIVE_ESC_LATCH
+        _ACTIVE_ESC_LATCH = latch
+        return prev
+
+
+def physical_esc_triggered():
+    with _ESC_LATCH_LOCK:
+        latch = _ACTIVE_ESC_LATCH
+    if latch is not None and latch.triggered:
+        return True
+    try:
+        if sys.platform == "win32" and _down is _ORIG_DOWN:
+            state = ctypes.windll.user32.GetAsyncKeyState
+            state.restype = ctypes.c_short
+            hit = bool(int(state(0x1B)) & 0x8001)
+            if hit and latch is not None:
+                latch.trigger()
+            return hit
+        return _down(27)
+    except Exception:
+        return False
+
+
 def _guard(*, defer_ctrl=False):
     # Safety vetoes only. Never include these in the action stream.
-    if any(_down(k) for k in (27, 13, 191, 18, 91, 92)):
+    if physical_esc_triggered() or any(_down(k) for k in (13, 191, 18, 91, 92)):
         raise _End("menu_or_edit")
     ctrl = _down(17)
     if ctrl and not defer_ctrl:

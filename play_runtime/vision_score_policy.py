@@ -55,7 +55,14 @@ class InterfaceValue:
             return screen, frozenset(signals) & allowed, frozenset(labels)
         return screen, frozenset(signals), frozenset(labels)
 
+    @staticmethod
+    def _is_pure_move_action(action_name):
+        parts = [p for p in str(action_name or "").split("+") if p]
+        return bool(parts) and all(p in ("move_up", "move_down", "move_left", "move_right") for p in parts)
+
     def observe(self,row):
+        if self._is_pure_move_action(row.get("action")):
+            return
         field=row.get("screen")=="field"
         signals = row.get("signals", ())
         if field and ((not row.get("labels") and not ({"map_cleared", "map_overtime"} & set(signals)))
@@ -103,8 +110,154 @@ class InterfaceValue:
                     and life is not None and np.isfinite(life)):
                 return mean.get((key[0], key[1], life >= .92), 0.)
             return mean.get(key, 0.)
-        values = np.array([lookup(k) for k in names],np.float32)
+        values = np.array([0. if self._is_pure_move_action(k[0] if isinstance(k, tuple) else k) else lookup(k)
+                           for k in names], np.float32)
         return np.clip(values,-1.,1.), .5*samples/(samples+8.)
+
+
+class SteeringValue:
+    _DIR_MAP = {
+        "move_up": (0., -1.),
+        "move_down": (0., 1.),
+        "move_left": (-1., 0.),
+        "move_right": (1., 0.),
+    }
+
+    def __init__(self, path):
+        self.results = {}
+        self.counts = Counter()
+        self.sums = Counter()
+        if path is None:
+            return
+        for file in (path.with_suffix(".previous.jsonl"), path):
+            if not file.is_file():
+                continue
+            with file.open("rb") as stream:
+                for line in stream:
+                    if b'"move_' not in line:
+                        continue
+                    try:
+                        self.observe(json.loads(line))
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        continue
+
+    @property
+    def samples(self):
+        return len(self.results)
+
+    @classmethod
+    def move_vector(cls, action):
+        parts = str(action or "").split("+") if not isinstance(action, (tuple, list)) else list(action)
+        if not parts or any(p not in cls._DIR_MAP for p in parts):
+            return None
+        dx = sum(cls._DIR_MAP[p][0] for p in parts)
+        dy = sum(cls._DIR_MAP[p][1] for p in parts)
+        norm = float(np.hypot(dx, dy))
+        return (dx / norm, dy / norm) if norm > 0. else None
+
+    @staticmethod
+    def _alignment_bucket(dot):
+        return "toward" if dot >= .5 else "away" if dot <= -.5 else "ortho"
+
+    def observe(self, row):
+        if (row.get("source") != "score_policy" or row.get("ack") is not True
+                or row.get("screen") not in ("field", "hideout", "town")
+                or row.get("bars") or row.get("event") not in ("result", "delayed_result", "terminal_correction")):
+            return
+        m_vec = self.move_vector(row.get("action"))
+        if m_vec is None:
+            return
+        stalled = float(row.get("stalled") or 0.) > 0.
+        blocked = row.get("blocked_dir")
+        if stalled and isinstance(blocked, (list, tuple)) and len(blocked) == 2:
+            b_norm = float(np.hypot(blocked[0], blocked[1]))
+            if b_norm > 0.:
+                dot = (m_vec[0] * blocked[0] + m_vec[1] * blocked[1]) / b_norm
+                group = ("stalled", "same" if dot >= .7 else "side")
+            else:
+                return
+        else:
+            steer = row.get("start_offset")
+            if not isinstance(steer, (list, tuple)) or len(steer) != 2:
+                return
+            s_norm = float(np.hypot(steer[0], steer[1]))
+            if s_norm < 4.:
+                return
+            dot = (m_vec[0] * steer[0] + m_vec[1] * steer[1]) / s_norm
+            group = ("clear", self._alignment_bucket(dot))
+        key = row["session"], row["captured"]
+        reward = sum(row["scores"].values())
+        if not np.isfinite(reward):
+            return
+        if row["event"] == "result":
+            if key in self.results:
+                return
+            if self.samples >= 2048:
+                old, value = self.results.pop(next(iter(self.results)))
+                self.sums[old] -= np.tanh(6. * value)
+                self.counts[old] -= 1
+            self.counts[group] += 1
+        else:
+            if key not in self.results or self.results[key][0] != group:
+                return
+            original = self.results[key][1]
+            self.sums[group] -= np.tanh(6. * original)
+            reward += original
+        self.results[key] = group, reward
+        self.sums[group] += np.tanh(6. * reward)
+
+    def _bucket_score(self, group, mean):
+        return (self.sums[group] - self.counts[group] * mean) / (self.counts[group] + 8.)
+
+    def values(self, options, steer, *, blocked=None, stalled=False, combat=False, screen=""):
+        if combat or screen not in ("field", "hideout", "town") or not self.samples:
+            return ()
+        s_vec = None
+        if isinstance(steer, (list, tuple, np.ndarray)) and len(steer) == 2:
+            s_norm = float(np.hypot(steer[0], steer[1]))
+            if s_norm >= 4.:
+                s_vec = (float(steer[0]) / s_norm, float(steer[1]) / s_norm)
+        b_vec = None
+        if stalled and isinstance(blocked, (list, tuple, np.ndarray)) and len(blocked) == 2:
+            b_norm = float(np.hypot(blocked[0], blocked[1]))
+            if b_norm > 0.:
+                b_vec = (float(blocked[0]) / b_norm, float(blocked[1]) / b_norm)
+        if s_vec is None and b_vec is None:
+            return ()
+        mean = sum(self.sums.values()) / max(1, self.samples)
+        clear_vals = {b: self._bucket_score(("clear", b), mean) for b in ("toward", "ortho", "away")}
+        stalled_vals = {b: self._bucket_score(("stalled", b), mean) for b in ("same", "side")}
+        has_clear = s_vec is not None and (max(clear_vals.values()) - min(clear_vals.values())) >= 1e-4
+        has_stalled = b_vec is not None and (abs(stalled_vals["side"] - stalled_vals["same"]) >= 1e-4)
+        if not has_clear and not has_stalled:
+            return ()
+        out = np.zeros(len(options), np.float32)
+        move_indices = []
+        for i, opt in enumerate(options):
+            if opt.kind != "play":
+                continue
+            m_vec = self.move_vector(opt.keys)
+            if m_vec is None:
+                continue
+            move_indices.append(i)
+            val = 0.
+            if has_stalled:
+                b_dot = m_vec[0] * b_vec[0] + m_vec[1] * b_vec[1]
+                val += stalled_vals["same"] if b_dot >= .7 else stalled_vals["side"]
+                if has_clear:
+                    s_dot = m_vec[0] * s_vec[0] + m_vec[1] * s_vec[1]
+                    s_val = ((1. - s_dot) * clear_vals["ortho"] + s_dot * clear_vals["toward"]
+                             if s_dot >= 0. else (1. + s_dot) * clear_vals["ortho"] - s_dot * clear_vals["away"])
+                    val += .25 * s_val
+            elif has_clear:
+                s_dot = m_vec[0] * s_vec[0] + m_vec[1] * s_vec[1]
+                val = ((1. - s_dot) * clear_vals["ortho"] + s_dot * clear_vals["toward"]
+                       if s_dot >= 0. else (1. + s_dot) * clear_vals["ortho"] - s_dot * clear_vals["away"])
+            out[i] = float(np.clip(val, -1., 1.))
+        if not move_indices:
+            return ()
+        weight = .80 * self.samples / (self.samples + 8.)
+        return out, float(weight)
 
 
 class CombatValue:

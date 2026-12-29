@@ -276,6 +276,7 @@ public static class AgComputerUseNative
                 hasRefCursor = false;
             }
             SyncKeyboardEdgeBaseline();
+            GetAsyncKeyState(VK_ESCAPE);
             userKeySeqValue = 0;
             userMouseSustainedSeqValue = 0;
             userMouseTouchSeqValue = 0;
@@ -289,14 +290,14 @@ public static class AgComputerUseNative
         {
             while (watching)
             {
-                if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
+                if ((GetAsyncKeyState(VK_ESCAPE) & 0x8001) != 0)
                     EmergencyStopped = true;
                 try { PollUserInput(); } catch { }
                 try { WatchIce(); } catch { ReleaseIce(); }
                 try { WatchChannel(); } catch { ReleaseChannel(); }
                 try { WatchMove(); } catch { ReleaseMove(); }
                 try { WatchVisionHold(); } catch { ReleaseVisionHold(); }
-                Thread.Sleep(15);
+                Thread.Sleep(10);
             }
         });
         thread.IsBackground = true;
@@ -524,6 +525,7 @@ public static class AgComputerUseNative
                 hasRefCursor = false;
             }
             SyncKeyboardEdgeBaseline();
+            GetAsyncKeyState(VK_ESCAPE);
             mouseStreakActive = false;
             mouseStreakStartTs = 0;
             mouseLastActiveTs = 0;
@@ -2085,7 +2087,7 @@ public static class AgComputerUseNative
     {
         var hooks = visionHooks;
         if (hooks != null && hooks.IsEmergencyStopped != null) return hooks.IsEmergencyStopped();
-        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) EmergencyStopped = true;
+        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8001) != 0) EmergencyStopped = true;
         return EmergencyStopped;
     }
 
