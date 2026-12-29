@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,6 +26,7 @@ import numpy as np
 
 
 SYNC_REPO = "chdnl0420-svg/poe2-guide-sync"
+_REPO_OWNER = SYNC_REPO.split("/", 1)[0]
 TAG_RECORDINGS = "recordings-inbox"
 TAG_AUDIT = "audit-inbox"
 TAG_MODELS = "models-latest"
@@ -32,6 +34,10 @@ MAX_ZIP_BYTES = 450 * 1024 * 1024
 _GITHUB_API = "https://api.github.com"
 _AUTH_FILENAME = "github_sync_auth.dat"
 _SYNC_STATE_FILENAME = "github_sync_cache.json"
+_DEFAULT_AUDIT_LOCK = threading.Lock()
+_AUTH_LOCK = threading.Lock()
+_MODEL_SYNC_LOCK = threading.Lock()
+_RECORDING_UPLOAD_LOCK = threading.Lock()
 DEFAULT_MODEL_SYNC_INTERVAL_SEC = 600.0
 DEFAULT_AUDIT_BATCH_SIZE = 20
 DEFAULT_AUDIT_INTERVAL_SEC = 360.0
@@ -121,38 +127,140 @@ def load_sync_token_dpapi(auth_path: Path | str | None = None) -> str:
         return ""
 
 
+def _find_cli_exe(name: str, extra_relpaths: tuple[tuple[str, ...], ...]) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    roots = (
+        os.environ.get("ProgramFiles") or r"C:\Program Files",
+        str(Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Programs"),
+        os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)",
+    )
+    for base in roots:
+        if not base:
+            continue
+        for rel in extra_relpaths:
+            cand = Path(base).joinpath(*rel)
+            if cand.is_file():
+                return str(cand)
+    return ""
+
+
 def _gh_cli_token() -> str:
-    gh = shutil.which("gh")
+    gh = _find_cli_exe("gh", (("GitHub CLI", "gh.exe"),))
     if not gh:
         return ""
     kwargs = {
         "capture_output": True,
         "text": True,
         "timeout": 3.0,
+        "stdin": subprocess.DEVNULL,
     }
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    attempts = (
+        [gh, "auth", "token", "-h", "github.com", "-u", _REPO_OWNER],
+        [gh, "auth", "token", "-h", "github.com"],
+        [gh, "auth", "token"],
+    )
+    for cmd in attempts:
+        try:
+            proc = subprocess.run(cmd, **kwargs)
+        except Exception:
+            continue
+        if proc.returncode == 0:
+            tok = (proc.stdout or "").strip()
+            if tok:
+                return tok
+    return ""
+
+
+def _git_credential_token() -> str:
+    git_exe = _find_cli_exe("git", (("Git", "cmd", "git.exe"), ("Git", "bin", "git.exe")))
+    if not git_exe:
+        return ""
+    env = dict(os.environ)
+    env["GCM_INTERACTIVE"] = "never"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = ""
+    env["SSH_ASKPASS"] = ""
+    env["DISPLAY"] = ""
+    kwargs = {
+        "capture_output": True,
+        "text": True,
+        "timeout": 3.0,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    queries = (
+        f"protocol=https\nhost=github.com\nusername={_REPO_OWNER}\n\n",
+        "protocol=https\nhost=github.com\n\n",
+    )
+    for query in queries:
+        try:
+            proc = subprocess.run([git_exe, "-c", "core.askPass=", "credential", "fill"], input=query, **kwargs)
+        except Exception:
+            continue
+        if proc.returncode != 0:
+            continue
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("password="):
+                tok = line.split("=", 1)[1].strip()
+                if tok:
+                    return tok
+    return ""
+
+
+def _cache_discovered_token(tok: str, auth_path: Path | str | None = None) -> None:
     try:
-        proc = subprocess.run([gh, "auth", "token"], **kwargs)
+        save_sync_token_dpapi(tok, auth_path)
     except Exception:
-        return ""
-    if proc.returncode != 0:
-        return ""
-    return (proc.stdout or "").strip()
+        pass
 
 
-def resolve_sync_token(auth_path: Path | str | None = None) -> tuple[str, str]:
-    for key in ("POE2_GITHUB_SYNC_TOKEN", "GITHUB_TOKEN"):
-        val = (os.environ.get(key) or "").strip()
-        if val:
-            return val, "env"
-    dpapi_val = load_sync_token_dpapi(auth_path)
-    if dpapi_val:
-        return dpapi_val, "dpapi"
-    gh_val = _gh_cli_token()
-    if gh_val:
-        return gh_val, "gh"
-    return "", "none"
+def resolve_sync_token(
+    auth_path: Path | str | None = None,
+    *,
+    refresh: bool = False,
+    exclude_tokens=(),
+) -> tuple[str, str]:
+    excluded = {str(t).strip() for t in (exclude_tokens or ()) if str(t).strip()}
+    with _AUTH_LOCK:
+        for key in ("POE2_GITHUB_SYNC_TOKEN", "GITHUB_TOKEN"):
+            val = (os.environ.get(key) or "").strip()
+            if val and val not in excluded:
+                return val, "env"
+        if not refresh:
+            dpapi_val = load_sync_token_dpapi(auth_path)
+            if dpapi_val and dpapi_val not in excluded:
+                return dpapi_val, "dpapi"
+        gh_val = _gh_cli_token()
+        if gh_val and gh_val not in excluded:
+            _cache_discovered_token(gh_val, auth_path)
+            return gh_val, "gh"
+        git_val = _git_credential_token()
+        if git_val and git_val not in excluded:
+            _cache_discovered_token(git_val, auth_path)
+            return git_val, "git"
+        return "", "none"
+
+
+def _refresh_token_after_401(
+    failed_token: str,
+    source: str,
+    auth_path: Path | str | None = None,
+    tried_tokens: set[str] | None = None,
+) -> tuple[str, str]:
+    if source == "explicit":
+        return "", source
+    blocked = set(tried_tokens or ())
+    if failed_token:
+        blocked.add(failed_token)
+    new_tok, new_src = resolve_sync_token(auth_path, refresh=True, exclude_tokens=blocked)
+    if new_tok and new_tok not in blocked:
+        return new_tok, new_src
+    return "", new_src
 
 
 def _github_headers(token: str, *, accept: str = "application/vnd.github+json", content_type: str | None = None) -> dict[str, str]:
@@ -563,7 +671,20 @@ def upload_recording_session(
     if cur:
         chunks.append(cur)
 
-    release = _get_or_create_release(repo, TAG_RECORDINGS, resolved_token, cache_path=resolved_cache)
+    release = None
+    tried_tokens = {resolved_token}
+    for attempt in range(3):
+        try:
+            release = _get_or_create_release(repo, TAG_RECORDINGS, resolved_token, cache_path=resolved_cache)
+            break
+        except RuntimeError as exc:
+            if attempt < 2 and getattr(exc, "http_code", None) == 401:
+                new_tok, new_src = _refresh_token_after_401(resolved_token, source, auth_path, tried_tokens)
+                if new_tok:
+                    resolved_token, source = new_tok, new_src
+                    tried_tokens.add(resolved_token)
+                    continue
+            raise
     uploaded_assets: list[str] = []
     base_name = f"rec_{created_utc}_{machine}_{sid[:12]}"
     with tempfile.TemporaryDirectory() as tmp_str:
@@ -623,44 +744,55 @@ def upload_pending_recordings(
     repo: str = SYNC_REPO,
     active_sessions=None,
 ) -> dict:
-    root = Path(training_root)
-    sessions_dir = root / "sessions"
-    if not sessions_dir.is_dir():
-        return {"uploaded": 0, "skipped": 0, "errors": 0}
-    resolved_token, _ = (token, "explicit") if token else resolve_sync_token(auth_path)
-    if not resolved_token:
-        return {"uploaded": 0, "skipped": 0, "errors": 0, "reason": "no_token"}
-    cache_path = _default_sync_cache_path(root)
-    active_set = set(active_sessions or ())
-    uploaded = 0
-    skipped = 0
-    errors = 0
-    assets: list[str] = []
-    for folder in sorted(sessions_dir.iterdir()):
-        if not folder.is_dir() or folder.is_symlink():
-            continue
-        if folder.name in active_set or (folder / ".recording_active").is_file():
-            skipped += 1
-            continue
-        if (folder / ".uploaded_github.json").is_file():
-            skipped += 1
-            continue
-        try:
-            res = upload_recording_session(folder, token=resolved_token, repo=repo, cache_path=cache_path)
-        except RuntimeError as exc:
-            errors += 1
-            if getattr(exc, "http_code", None) in (403, 429):
-                break
-            continue
-        except Exception:
-            errors += 1
-            continue
-        if res.get("uploaded"):
-            uploaded += 1
-            assets.extend(res.get("assets") or ())
-        else:
-            skipped += 1
-    return {"uploaded": uploaded, "skipped": skipped, "errors": errors, "assets": assets}
+    if not _RECORDING_UPLOAD_LOCK.acquire(blocking=False):
+        return {"uploaded": 0, "skipped": 0, "errors": 0, "reason": "upload_in_progress"}
+    try:
+        root = Path(training_root)
+        sessions_dir = root / "sessions"
+        if not sessions_dir.is_dir():
+            return {"uploaded": 0, "skipped": 0, "errors": 0}
+        resolved_token, _ = (token, "explicit") if token else resolve_sync_token(auth_path)
+        if not resolved_token:
+            return {"uploaded": 0, "skipped": 0, "errors": 0, "reason": "no_token"}
+        cache_path = _default_sync_cache_path(root)
+        active_set = set(active_sessions or ())
+        uploaded = 0
+        skipped = 0
+        errors = 0
+        assets: list[str] = []
+        for folder in sorted(sessions_dir.iterdir()):
+            if not folder.is_dir() or folder.is_symlink():
+                continue
+            if folder.name in active_set or (folder / ".recording_active").is_file():
+                skipped += 1
+                continue
+            if (folder / ".uploaded_github.json").is_file():
+                skipped += 1
+                continue
+            try:
+                res = upload_recording_session(
+                    folder,
+                    token=token,
+                    auth_path=auth_path,
+                    repo=repo,
+                    cache_path=cache_path,
+                )
+            except RuntimeError as exc:
+                errors += 1
+                if getattr(exc, "http_code", None) in (403, 429):
+                    break
+                continue
+            except Exception:
+                errors += 1
+                continue
+            if res.get("uploaded"):
+                uploaded += 1
+                assets.extend(res.get("assets") or ())
+            else:
+                skipped += 1
+        return {"uploaded": uploaded, "skipped": skipped, "errors": errors, "assets": assets}
+    finally:
+        _RECORDING_UPLOAD_LOCK.release()
 
 
 def sync_latest_models(
@@ -672,8 +804,32 @@ def sync_latest_models(
     force: bool = True,
     min_interval_sec: float = DEFAULT_MODEL_SYNC_INTERVAL_SEC,
 ) -> dict:
+    if not _MODEL_SYNC_LOCK.acquire(blocking=bool(force)):
+        return {"updated": False, "reason": "sync_in_progress"}
+    try:
+        return _sync_latest_models_locked(
+            training_root,
+            token=token,
+            auth_path=auth_path,
+            repo=repo,
+            force=force,
+            min_interval_sec=min_interval_sec,
+        )
+    finally:
+        _MODEL_SYNC_LOCK.release()
+
+
+def _sync_latest_models_locked(
+    training_root: Path | str,
+    *,
+    token: str | None = None,
+    auth_path: Path | str | None = None,
+    repo: str = SYNC_REPO,
+    force: bool = True,
+    min_interval_sec: float = DEFAULT_MODEL_SYNC_INTERVAL_SEC,
+) -> dict:
     import time as _time
-    resolved_token, _ = (token, "explicit") if token else resolve_sync_token(auth_path)
+    resolved_token, tok_source = (token, "explicit") if token else resolve_sync_token(auth_path)
     if not resolved_token:
         return {"updated": False, "reason": "no_token"}
     root = Path(training_root)
@@ -702,25 +858,37 @@ def sync_latest_models(
     etag = str(cache.get("models_etag") or "").strip() if local_ok else ""
     extra = {"If-None-Match": etag} if etag else None
     rel_url = f"{_GITHUB_API}/repos/{repo}/releases/tags/{urllib.parse.quote(TAG_MODELS, safe='')}"
-    try:
-        status, raw_body, resp_headers = _guarded_request(
-            rel_url,
-            cache_path=cache_path,
-            method="GET",
-            token=resolved_token,
-            timeout=15.0,
-            extra_headers=extra,
-        )
-    except RuntimeError as exc:
-        code = getattr(exc, "http_code", None)
-        cache = _load_sync_cache(cache_path)
-        cache["models_checked_at"] = now_ts
-        _save_sync_cache(cache_path, cache)
-        if "HTTP 404" in str(exc):
-            return {"updated": False, "reason": "no_release"}
-        if code in (403, 429):
-            return {"updated": False, "reason": f"rate_limited_{code}"}
-        raise
+    status = 0
+    raw_body = b""
+    resp_headers = {}
+    tried_tokens = {resolved_token}
+    for attempt in range(3):
+        try:
+            status, raw_body, resp_headers = _guarded_request(
+                rel_url,
+                cache_path=cache_path,
+                method="GET",
+                token=resolved_token,
+                timeout=15.0,
+                extra_headers=extra,
+            )
+            break
+        except RuntimeError as exc:
+            code = getattr(exc, "http_code", None)
+            if attempt < 2 and code == 401:
+                new_tok, new_src = _refresh_token_after_401(resolved_token, tok_source, auth_path, tried_tokens)
+                if new_tok:
+                    resolved_token, tok_source = new_tok, new_src
+                    tried_tokens.add(resolved_token)
+                    continue
+            cache = _load_sync_cache(cache_path)
+            cache["models_checked_at"] = now_ts
+            _save_sync_cache(cache_path, cache)
+            if "HTTP 404" in str(exc):
+                return {"updated": False, "reason": "no_release"}
+            if code in (403, 429):
+                return {"updated": False, "reason": f"rate_limited_{code}"}
+            raise
 
     cache = _load_sync_cache(cache_path)
     cache["models_checked_at"] = now_ts
@@ -897,7 +1065,7 @@ def upload_pending_audits(
     )
     if len(sample_dirs) < max(1, int(min_batch)):
         return {"uploaded": 0, "queued": len(sample_dirs)}
-    resolved_token, _ = (token, "explicit") if token else resolve_sync_token(auth_path)
+    resolved_token, aud_source = (token, "explicit") if token else resolve_sync_token(auth_path)
     if not resolved_token:
         return {"uploaded": 0, "queued": len(sample_dirs), "reason": "no_token"}
 
@@ -921,7 +1089,20 @@ def upload_pending_audits(
     uploaded_assets: list[str] = []
     uploaded_count = 0
     try:
-        release = _get_or_create_release(repo, TAG_AUDIT, resolved_token, cache_path=resolved_cache)
+        release = None
+        tried_tokens = {resolved_token}
+        for attempt in range(3):
+            try:
+                release = _get_or_create_release(repo, TAG_AUDIT, resolved_token, cache_path=resolved_cache)
+                break
+            except RuntimeError as exc:
+                if attempt < 2 and getattr(exc, "http_code", None) == 401:
+                    new_tok, new_src = _refresh_token_after_401(resolved_token, aud_source, auth_path, tried_tokens)
+                    if new_tok:
+                        resolved_token, aud_source = new_tok, new_src
+                        tried_tokens.add(resolved_token)
+                        continue
+                raise
         stamp = _utc_stamp()
         machine = _sanitize_node_name()
         batch_id = uuid.uuid4().hex[:8]

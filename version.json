@@ -1,5 +1,5 @@
 {
-  "version": "1.1.486",
-  "release_notes": "기존 30초 자동 모방학습·API 자동판정 타이머와 .enabled 마커, 구형 AI 학습/재학습/모방 시험 UI를 제거하고, PyTorch·candidate.pt 없이도 순수 NumPy/OpenCV ScoreRun(ScorePolicy + VisionRewardNet) 단일 경로로 [AI 플레이]가 즉시 동작하도록 통합했습니다. 또한 녹화 중 EvasionDemo 연산을 제거하고 녹화·AI 플레이 중 일반 가이드 팝업·백그라운드 캡처·본체 창 화면 가림을 전면 차단했습니다.",
-  "notes": "v1.1.486 구형 중첩 모방/자동판정/팝업·캡처 제거 및 ScoreRun 단일화"
+  "version": "1.1.487",
+  "release_notes": "화면의 GitHub 연결·녹화 전송·최신 모델 받기 버튼 줄과 토큰 입력 팝업을 완전히 제거하고, PATH에 gh·git이 없는 작업 스케줄러/바로가기 환경에서도 표준 경로와 Git Credential Manager(비대화형)로 계정을 자동 탐색·DPAPI 암호화 캐싱 및 401 만료 자동 복구하며 앱 시작·10분 주기·녹화 중지·AI 플레이 전후로 무설정 백그라운드 자동 동기화가 동작하도록 개선했습니다.",
+  "notes": "v1.1.487 GitHub UI 완전 제거 및 100% 무설정 백그라운드 자동 동기화"
 }
