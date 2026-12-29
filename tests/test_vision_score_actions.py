@@ -802,6 +802,35 @@ def test_artificer_workbench_gold_filigree_garbled_title_recovers_and_never_fals
     monkeypatch.setattr(vss, "_WORKBENCH_READER", _DisassemblyStub(), raising=False)
     assert demo._pause_menu(fg2_42px_2btn)
 
+    dis_desc_57 = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(dis_desc_57, 290, 192, h=155)
+    dis_desc_57[209:267, 300:580] = 25
+    dis_desc_57[[209, 267], 300:580] = 95
+    dis_desc_57[224:248, 380:540:5] = 155
+    assert vss.workbench_modal_close(dis_desc_57, None) is not None
+    assert not demo._pause_menu(dis_desc_57)
+
+    dis_real = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2_disassembly_2560.png")
+    if dis_real.exists():
+        raw_d = cv2.imread(str(dis_real))
+        frm_d = cv2.resize(raw_d, (960, 576), interpolation=cv2.INTER_LINEAR)
+        rd_d = Reader()
+        rd_d.bind(frm_d, raw_d, None)
+        assert vss.workbench_modal_close(frm_d, rd_d) is not None
+        assert not demo._pause_menu(frm_d)
+        sc_d = rd_d.read(frm_d, "hideout", "", None, False, False, private_hub=True)
+        assert sc_d is not None and "workbench_modal" in sc_d.signals
+        assert [t.name for t in sc_d.targets] == ["close"]
+
+    fg2_split62 = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(fg2_split62, 348, 188)
+    fg2_split62[198:296, 408:552] = 25
+    fg2_split62[[198, 296], 408:552] = 130
+    fg2_split62[220:232, 430:525:3] = 95
+    cv2.rectangle(fg2_split62, (416, 261), (470, 285), (120, 120, 120), 1)
+    cv2.rectangle(fg2_split62, (490, 261), (544, 285), (120, 120, 120), 1)
+    assert demo._pause_menu(fg2_split62)
+
     esc_menu = np.zeros((576, 960, 3), np.uint8)
     for idx in range(6):
         top = 132 + idx * 30
