@@ -441,6 +441,89 @@ def _stash_grid_chat_override(frame, panels):
         return False
 
 
+def _left_ui_panel_open(probe: np.ndarray) -> bool:
+    try:
+        if _stash_grid_explains_chat(probe):
+            return True
+    except (ValueError, ArithmeticError, cv2.error):
+        return False
+    try:
+        from .panels import _has_7tab_waypoint_close, close_point
+        if (
+            close_point(probe, 327, 51)
+            or close_point(probe, 475, 105)
+            or close_point(probe, 475, 120)
+            or close_point(probe, 612, 32)
+            or _has_7tab_waypoint_close(probe)
+        ):
+            return True
+    except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
+        pass
+    try:
+        from .vision_score_scene import _close_button, _stash_close, stash_border_only
+        s_close = _stash_close(probe)
+        if s_close and (stash_border_only(probe, s_close) or _close_button(probe, (929, 23, 953, 54))):
+            return True
+        if _close_button(probe, (460, 90, 495, 135)):
+            return True
+    except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
+        pass
+    try:
+        from ui_header_detector import detect_ui_headers
+        panels = set(detect_ui_headers(probe).visible_panels or ())
+    except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
+        panels = set()
+    if panels - {"inventory"}:
+        return True
+    if "inventory" in panels:
+        try:
+            from .inventory import vendor_open
+            if vendor_open(probe, panels):
+                return True
+        except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
+            pass
+    try:
+        from .vision_io_core import _has_panel_title, detect_world_or_waypoint_ui_bgr
+        hsv = cv2.cvtColor(probe, cv2.COLOR_BGR2HSV)
+        if (
+            _has_panel_title(hsv, 0.18, 0.09)
+            or _has_panel_title(hsv, 0.32, 0.11)
+            or detect_world_or_waypoint_ui_bgr(probe, hsv)
+        ):
+            return True
+    except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
+        pass
+    return False
+
+
+def mask_chat_only_bgr(img_bgr: np.ndarray, *, copy: bool = True, fail_closed: bool = True) -> tuple[np.ndarray, bool]:
+    out = img_bgr.copy() if (copy and isinstance(img_bgr, np.ndarray)) else img_bgr
+    if (
+        img_bgr is None
+        or not isinstance(img_bgr, np.ndarray)
+        or img_bgr.ndim != 3
+        or img_bgr.shape[2] != 3
+    ):
+        return out, False
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 120:
+        return out, False
+    y0 = 250 if (h, w) == (576, 960) else max(0, min(h, int(round(h * 250.0 / 576.0))))
+    y1 = 408 if (h, w) == (576, 960) else max(y0, min(h, int(round(h * 408.0 / 576.0))))
+    x1 = 380 if (h, w) == (576, 960) else max(0, min(w, int(round(w * 380.0 / 960.0))))
+    try:
+        probe = img_bgr if (h, w) == (576, 960) else cv2.resize(img_bgr, (960, 576), interpolation=cv2.INTER_AREA)
+        if _left_ui_panel_open(probe):
+            return out, False
+        if not _chat(probe):
+            return out, False
+    except Exception:
+        if not fail_closed:
+            raise
+    out[y0:y1, :x1] = 0
+    return out, True
+
+
 def _human_screen(bot, frame):
     if _esc_pause_menu(frame):
         raise _End("unsafe_screen", "일시정지 메뉴", "pause_menu")

@@ -534,13 +534,13 @@ def _mask_jpeg_bytes_for_upload(src_path: Path) -> bytes:
     raw = src_path.read_bytes()
     arr = np.frombuffer(raw, np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None or img.ndim != 3:
+    if img is None or img.ndim != 3 or img.shape[2] != 3:
         return raw
-    h, w = img.shape[:2]
-    y0 = 245 if (h, w) == (576, 960) else max(0, min(h, int(round(h * 245.0 / 576.0))))
-    x1 = 435 if (h, w) == (576, 960) else max(0, min(w, int(round(w * 435.0 / 960.0))))
-    img[y0:, :x1] = 0
-    ok, enc = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    from .demo_recording import mask_chat_only_bgr
+    masked_img, changed = mask_chat_only_bgr(img, copy=False, fail_closed=True)
+    if not changed:
+        return raw
+    ok, enc = cv2.imencode(".jpg", masked_img, [cv2.IMWRITE_JPEG_QUALITY, 82])
     return enc.tobytes() if ok else raw
 
 

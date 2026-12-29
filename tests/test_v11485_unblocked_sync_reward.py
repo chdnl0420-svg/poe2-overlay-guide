@@ -197,10 +197,12 @@ def test_v11485_vision_judge_accepts_unmasked_and_masks_chat_for_api():
     frame = np.full((576, 960, 3), 80, dtype=np.uint8)
     frame[494:549, 869:922] = (240, 10, 10)
     frame[-20::2, 448:652] = 255
+    frame[430:560, 20:140] = (25, 30, 210)
     frame[350, 16:348] = 180
     with patch.object(vision_judge, "_panel", return_value=False):
         cleaned, masked, _ = vision_judge._masked_image(frame, read_bar=lambda *_: None)
-    assert int(cleaned[245:, :435].max()) == 0
+    assert int(cleaned[250:408, :380].max()) == 0
+    assert int(cleaned[430:560, 20:140].mean()) > 80
     assert int(masked[245:, :435].max()) == 0
 
 
@@ -294,7 +296,7 @@ def test_v11485_github_sync_dpapi_split_zip_model_and_audit_flow(tmp_path, monke
     assert res_up["uploaded"] is True and (sess / ".uploaded_github.json").is_file()
     with zipfile.ZipFile(io.BytesIO(uploaded_assets[res_up["assets"][0]]), "r") as up_zf:
         up_jpg = cv2.imdecode(np.frombuffer(up_zf.read("frames/frame_00000000.jpg"), np.uint8), cv2.IMREAD_COLOR)
-        assert int(up_jpg[256:, :424].max()) == 0 and float(up_jpg[245:, :435].mean()) < 1.0
+        assert int(up_jpg[430:560, 20:140].mean()) >= 40
         assert int(up_jpg[:200, 500:].mean()) >= 40
     local_jpg = cv2.imread(str(sess / "frames" / "frame_00000000.jpg"))
     assert int(local_jpg[245:, :435].max()) > 10

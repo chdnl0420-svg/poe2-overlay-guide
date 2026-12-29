@@ -158,9 +158,7 @@ def _masked_image(frame, read_bar=None):
     from . import demo_recording as demo
     if _panel(frame):
         raise ValueError
-    frame = frame.copy()
-    if demo._chat(frame) and not demo._stash_grid_explains_chat(frame):
-        frame[245:, :435] = 0
+    frame, _ = demo.mask_chat_only_bgr(frame, copy=True, fail_closed=True)
     globe = frame[494:549, 869:922].astype(np.int16)
     strip = cv2.cvtColor(frame[-20:, 448:652], cv2.COLOR_BGR2GRAY)
     if ((globe[:, :, 0] - globe[:, :, 2] >= 36).mean() < .05
@@ -180,7 +178,6 @@ def _masked_image(frame, read_bar=None):
         (x, y, h), _, width = bar
         start = 269+x if x < 269 else x
         masked[y:y+h, start:start+width] = (0, 0, 220)
-    frame[245:, :435] = 0
     return frame, masked, bar
 
 
