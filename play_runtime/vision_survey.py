@@ -81,6 +81,28 @@ def _reachable_surface(mask,offset):
     return _surface(1-walls,(189,162),(189+offset[0]/4,162+offset[1]/4),3)
 
 
+def _close_unobstructed(mask, origin, visible, max_dist=88.):
+    dist = math.hypot(*visible)
+    if dist > max_dist:
+        return False
+    steps = max(4, math.ceil(dist / 2.))
+    h, w = mask.shape[:2]
+    ox, oy = origin
+    px = py = None
+    for i in range(steps + 1):
+        t = i / steps
+        if not .15 <= t <= .80:
+            continue
+        mx = round(ox + visible[0] / 4. * t)
+        my = round(oy + visible[1] / 4. * t)
+        if not (0 <= mx < w and 0 <= my < h) or mask[my, mx]:
+            return False
+        if px is not None and mx != px and my != py and mask[py, mx] and mask[my, px]:
+            return False
+        px, py = mx, my
+    return True
+
+
 def _clear_line(dist, x0, y0, x1, y1):
     dx, dy = x1 - x0, y1 - y0
     steps = max(abs(dx), abs(dy)) * 2
@@ -219,6 +241,9 @@ def _surface(reach,origin,target,radius):
 
 class Survey:
     SWITCH_STREAK = 4
+    RETIRE_CLOSE_DIST = 96.
+    RETIRE_CLOSE_STREAK = 2
+    RETIRE_WORLD_RADIUS = 68.
 
     def __init__(self, folder):
         self.path=Path(folder)/"survey_v1.npz"
@@ -228,10 +253,14 @@ class Survey:
         self.pending=None
         self.pair=()
         self.goals=[]
+        self.retired_goals=[]
         self.pair_id=self.goal=None
         self.boss_world = None
         self.boss_death_stamp = 0.
         self._switch_cand=None
+        self._goal_progress=None
+        self._pending_close=None
+        self._retired_local=[]
 
     def _open(self, zone, shape):
         self.zone=zone
@@ -239,10 +268,14 @@ class Survey:
         self.pending=None
         self.pair=()
         self.goals=[]
+        self.retired_goals=[]
         self.pair_id=self.goal=None
         self.boss_world = None
         self.boss_death_stamp = 0.
         self._switch_cand=None
+        self._goal_progress=None
+        self._pending_close=None
+        self._retired_local=[]
         if not self.path.exists():
             return
         try:
@@ -263,6 +296,9 @@ class Survey:
                         and 0<=index<len(goals)):
                     self.goals=goals.tolist()
                     self.pair_id=index
+                    retired = saved.get("retired_goals", np.empty((0, 2)))
+                    if retired.ndim == 2 and retired.shape[1] == 2 and np.isfinite(retired).all():
+                        self.retired_goals = retired.tolist()
                     boss = saved.get("boss_world", np.empty(0))
                     stamp = np.asarray(saved.get("boss_death_stamp", 0.))
                     if stamp.shape == () and np.isfinite(stamp) and stamp >= 0:
@@ -287,11 +323,25 @@ class Survey:
         if self.links:
             refs,offsets=zip(*self.links)
             extra=dict(links=np.packbits(refs,axis=2),offsets=offsets)
+        retired = np.asarray(self.retired_goals, np.float32) if self.retired_goals else np.zeros((0, 2), np.float32)
         with temp.open("wb") as out:
             np.savez_compressed(out,zone=self.zone,masks=np.packbits(masks,axis=2),points=points,
-                                goals=self.goals,pair_id=self.pair_id,boss_world=self.boss_world or (),
-                                boss_death_stamp=self.boss_death_stamp,**extra)
+                                goals=self.goals,retired_goals=retired,pair_id=self.pair_id,
+                                boss_world=self.boss_world or (),boss_death_stamp=self.boss_death_stamp,**extra)
         temp.replace(self.path)
+
+    def _is_retired_world(self, world_pt):
+        return any(math.dist(world_pt, rg) <= self.RETIRE_WORLD_RADIUS for rg in self.retired_goals)
+
+    def _retire_current(self):
+        if self.pair_id is None or not 0 <= self.pair_id < len(self.goals):
+            return
+        g = self.goals[self.pair_id]
+        if not any(math.dist(g, rg) <= 48. for rg in self.retired_goals):
+            self.retired_goals.append([float(g[0]), float(g[1])])
+            self._save()
+        self._goal_progress = None
+        self._switch_cand = None
 
     def remember_boss_death(self, zone, frame, stamp):
         if (zone != self.zone or self.pair_id is None or frame.shape != (576, 960, 3)
@@ -390,6 +440,54 @@ class Survey:
                 self.goal = "boss_retry"
                 return retry
             self.finish_boss_return()
+        retired_active = False
+        if self._retired_local:
+            kept = []
+            local_blocked = []
+            located_promote = (
+                self._locate(mask)
+                if (self.pair and self.pair_id is not None and 0 <= self.pair_id < len(self.goals))
+                else None
+            )
+            for rm, rp in self._retired_local:
+                lsh = registration(rm, mask)
+                if lsh is not None:
+                    pt = tuple(map(int, np.rint(np.add(rp, lsh))))
+                    local_blocked.append(pt)
+                    if located_promote is not None:
+                        wp = np.add(self.goals[self.pair_id], np.subtract(pt, located_promote))
+                        if not any(math.dist(wp, rg) <= 48. for rg in self.retired_goals):
+                            self.retired_goals.append([float(wp[0]), float(wp[1])])
+                            self._save()
+                    else:
+                        kept.append((mask, pt))
+            self._retired_local = kept
+            if local_blocked:
+                if candidates:
+                    candidates = tuple(
+                        c for c in candidates
+                        if all(math.dist(c, b) > self.RETIRE_WORLD_RADIUS for b in local_blocked)
+                    )
+                if visible is not None and any(math.dist(visible, b) <= self.RETIRE_WORLD_RADIUS for b in local_blocked):
+                    visible = min(candidates, key=lambda pt: math.hypot(*pt)) if candidates else None
+        if self.retired_goals and self.pair and self.pair_id is not None and 0 <= self.pair_id < len(self.goals):
+            retired_active = self._is_retired_world(self.goals[self.pair_id])
+            located_ref = self._locate(mask)
+            if located_ref is None and self.pending is self.pair[-1]:
+                sh_est = registration(self.pending[0], mask)
+                if sh_est is not None:
+                    located_ref = tuple(map(int, np.rint(np.add(self.pending[1], sh_est))))
+            if located_ref is not None:
+                base_world = self.goals[self.pair_id]
+                if candidates:
+                    candidates = tuple(
+                        c for c in candidates
+                        if not self._is_retired_world(np.add(base_world, np.subtract(c, located_ref)))
+                    )
+                if visible is not None and self._is_retired_world(np.add(base_world, np.subtract(visible, located_ref))):
+                    visible = min(candidates, key=lambda pt: math.hypot(*pt)) if candidates else None
+                    if retired_active:
+                        self._switch_cand = None
         shift=None
         matched_pending=False
         if self.pending is not None and (visible is None and candidates or
@@ -442,7 +540,7 @@ class Survey:
                 elif matched_pending or restored_anchor:
                     self._switch_cand=None
                 elif (self.pair and self.pending is self.pair[-1]
-                        and candidates):
+                        and candidates and not retired_active):
                     if self._switch_cand is not None and math.dist(self._switch_cand[0],visible)<=64.0:
                         streak=self._switch_cand[1]+1
                     else:
@@ -464,9 +562,58 @@ class Survey:
             if self.pair and self.pending is self.pair[-1] and self.pair_id is not None:
                 self.goal=self.pair_id
             self.cost=cost_surface(mask,origin,(origin[0]+visible[0]/4,origin[1]+visible[1]/4))
+            cur_dist = self.cost.distance if self.cost is not None else None
+            reached = (
+                (cur_dist is not None and cur_dist <= self.RETIRE_CLOSE_DIST)
+                or (self.cost is None and _close_unobstructed(mask, origin, visible))
+            )
+            if self.goal is not None and self.pair_id is not None and 0 <= self.pair_id < len(self.goals):
+                self._pending_close = None
+                if self._goal_progress is None or self._goal_progress[0] != self.pair_id:
+                    close_steps = 1 if reached else 0
+                else:
+                    close_steps = (self._goal_progress[1] + 1) if reached else 0
+                self._goal_progress = (self.pair_id, close_steps)
+                if close_steps >= self.RETIRE_CLOSE_STREAK:
+                    surviving = tuple(c for c in candidates if math.dist(c, visible) > self.RETIRE_WORLD_RADIUS)
+                    if surviving:
+                        self._retire_current()
+                        alt = min(surviving, key=lambda pt: math.hypot(*pt))
+                        self.pending = (mask, alt)
+                        self.goal = None
+                        self.cost = cost_surface(mask, origin, (origin[0] + alt[0] / 4, origin[1] + alt[1] / 4))
+                        return alt
+            elif reached:
+                if self._pending_close is not None and (matched_pending or math.dist(self._pending_close[0], visible) <= 56.):
+                    close_steps = self._pending_close[1] + 1
+                else:
+                    close_steps = 1
+                self._pending_close = (visible, close_steps)
+                if close_steps >= self.RETIRE_CLOSE_STREAK:
+                    surviving = tuple(c for c in candidates if math.dist(c, visible) > self.RETIRE_WORLD_RADIUS)
+                    if surviving:
+                        located_now = (
+                            self._locate(mask)
+                            if (self.pair and self.pair_id is not None and 0 <= self.pair_id < len(self.goals))
+                            else None
+                        )
+                        if located_now is not None:
+                            wp = np.add(self.goals[self.pair_id], np.subtract(visible, located_now))
+                            if not any(math.dist(wp, rg) <= 48. for rg in self.retired_goals):
+                                self.retired_goals.append([float(wp[0]), float(wp[1])])
+                                self._save()
+                        else:
+                            self._retired_local = [(mask, visible), *self._retired_local[:3]]
+                        self._pending_close = None
+                        alt = min(surviving, key=lambda pt: math.hypot(*pt))
+                        self.pending = (mask, alt)
+                        self.cost = cost_surface(mask, origin, (origin[0] + alt[0] / 4, origin[1] + alt[1] / 4))
+                        return alt
+            else:
+                self._pending_close = None
             return visible
         self._switch_cand=None
-        if not self.pair:
+        if not self.pair or retired_active:
             return None
         location=self._locate(mask)
         if location is None:

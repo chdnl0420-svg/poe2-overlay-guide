@@ -520,7 +520,7 @@ def test_credit_crosses_bootstrap_blocked_entry_without_recalibrating_blocked_ro
     policy = ScorePolicy(tmp_path, 3, 3, seed=5)
     policy.update(s0, a[0], 0., s1, a)
     normal_ref = policy.replay[-1][:2]
-    policy.update(s1, a[1], -1.0, None, None)
+    policy.update(s1, a[1], -1.0, None, None, bootstrap_blocked=True)
     blocked_ref = policy.replay[-1][:2]
 
     assert not policy.credit(*blocked_ref, .5)
@@ -528,4 +528,39 @@ def test_credit_crosses_bootstrap_blocked_entry_without_recalibrating_blocked_ro
     assert policy.credit(*normal_ref, .5)
     assert policy.replay[-2][2] == pytest.approx(.5)
     assert policy.replay[-1][2] == pytest.approx(-1.0)
+
+
+def test_credit_stops_at_episode_trace_start_and_terminal_boundary(tmp_path):
+    s0, a = inputs()
+    s1 = np.array([-.2, .5, -.4], np.float32)
+    s2 = np.array([.1, -.6, .3], np.float32)
+    policy = ScorePolicy(tmp_path, 3, 3, seed=6)
+    policy.update(s0, a[0], 0., s1, a)
+    ep1_ref = policy.replay[-1][:2]
+    policy.update(s1, a[1], -12.0, None, None)
+    policy.update(s2, a[2], 0., s0, a)
+    assert not policy.credit(*ep1_ref, .5)
+
+    policy2 = ScorePolicy(tmp_path / "trace", 3, 3, seed=6)
+    policy2.update(s0, a[0], 0., s1, a)
+    old_ref = policy2.replay[-1][:2]
+    policy2.update(s1, a[1], -12.0, None, None)
+    policy2.learn_terminal()
+    policy2.update(s2, a[2], 0., s0, a)
+    ep2_ref = policy2.replay[-1][:2]
+    policy2.update(s0, a[0], -1.0, None, None, bootstrap_blocked=True)
+    assert not policy2.credit(*old_ref, .5)
+    assert policy2.credit(*ep2_ref, .5)
+
+    policy3 = ScorePolicy(tmp_path / "area", 3, 3, seed=6)
+    policy3.update(s0, a[0], 0., s1, a)
+    cross_area_ref = policy3.replay[-1][:2]
+    policy3.begin_area()
+    policy3.update(s2, a[2], 0., s0, a)
+    assert not policy3.credit(*cross_area_ref, .5)
+    assert policy3.credit(*cross_area_ref, .5, allow_cross_area=True)
+    policy3.update(s0, a[0], -12.0, None, None)
+    policy3.learn_terminal()
+    policy3.update(s1, a[1], 0., s2, a)
+    assert not policy3.credit(*cross_area_ref, .5, allow_cross_area=True)
 

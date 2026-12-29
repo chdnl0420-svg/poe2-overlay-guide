@@ -190,6 +190,72 @@ def _narrow_corridor(edges,ends):
     return False
 
 
+def _open_corridor_gaps(edges, fog, half_width, half_height, globe_top, half_span, existing):
+    sh, sw = edges.shape[0] // 4, edges.shape[1] // 4
+    ox, oy = half_width // 4, half_height // 4
+    if sh < 32 or sw < 32:
+        return ()
+    e_mask = edges.copy()
+    f_mask = fog.copy()
+    if half_span < half_width:
+        e_mask[globe_top:, :half_width - half_span] = 0
+        e_mask[globe_top:, half_width + half_span:] = 0
+        f_mask[globe_top:, :half_width - half_span] = 0
+        f_mask[globe_top:, half_width + half_span:] = 0
+    e4 = (cv2.resize(e_mask, (sw, sh), interpolation=cv2.INTER_AREA) >= 25).astype(np.uint8)
+    f4 = (cv2.resize(f_mask, (sw, sh), interpolation=cv2.INTER_AREA) >= 25).astype(np.uint8)
+    top_h, left_w, right_x = round(.26 * sh), round(.23 * sw), round(.88 * sw)
+    if top_h and left_w:
+        e4[:top_h, :left_w] = 0
+        f4[:top_h, :left_w] = 0
+    if right_x < sw:
+        e4[:, right_x:] = 0
+        f4[:, right_x:] = 0
+    lines = e4 | f4
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    exp = cv2.dilate(lines, k)
+    padded = np.pad(exp, 1, constant_values=0)
+    cv2.floodFill(padded, None, (0, 0), 2)
+    outside = (padded[1:-1, 1:-1] == 2).astype(np.uint8)
+    hull = cv2.erode((1 - outside).astype(np.uint8), k)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(hull & (1 - lines), connectivity=4)
+    near = labels[max(0, oy - 8):oy + 9, max(0, ox - 8):ox + 9]
+    valid = (stats[:, 4] >= 600) & (stats[:, 4] < hull.size * .55)
+    valid[0] = False
+    cands = [labels[oy, ox]] if valid[labels[oy, ox]] else np.unique(near[valid[near]])
+    if len(cands) != 1:
+        return ()
+    reg = (labels == cands[0]).astype(np.uint8)
+    hull_border = reg - cv2.erode(reg, np.ones((3, 3), np.uint8))
+    ext_shell = cv2.dilate(outside, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (27, 27)))
+    sealed = cv2.dilate(lines, np.ones((5, 5), np.uint8))
+    fog_near = cv2.dilate(f4, np.ones((15, 15), np.uint8))
+    open_gap = hull_border & ext_shell & (1 - sealed) & (1 - fog_near)
+    open_gap = cv2.dilate(open_gap, np.ones((3, 3), np.uint8)) & hull_border
+    num, _, gstats, gcent = cv2.connectedComponentsWithStats(open_gap, connectivity=8)
+    raw_gaps = []
+    for gi in range(1, num):
+        area = int(gstats[gi, 4])
+        if area < 9:
+            continue
+        dx = int(round((gcent[gi][0] - ox) * 4))
+        dy = int(round((gcent[gi][1] - oy) * 4))
+        if np.hypot(dx, dy) < 80.:
+            continue
+        raw_gaps.append((area, dx, dy))
+    raw_gaps.sort(reverse=True)
+    gaps = []
+    for _, dx, dy in raw_gaps:
+        if any(np.hypot(dx - px, dy - py) <= 64. for px, py in existing):
+            continue
+        if any(np.hypot(dx - gx, dy - gy) <= 96. for gx, gy in gaps):
+            continue
+        gaps.append((dx, dy))
+        if len(gaps) >= 6:
+            break
+    return tuple(gaps)
+
+
 def frontier_offsets(raw):
     if raw is None or raw.shape[0]<576 or raw.shape[1]<960:
         return ()
@@ -243,6 +309,7 @@ def frontier_offsets(raw):
             if np.mean((hue>=99)&(hue<=105)) < .88:
                 continue
         points.append(tuple(map(int,np.rint(center-(half_width,half_height)))))
+    points.extend(_open_corridor_gaps(edges, fog, half_width, half_height, globe_top, half_span, points))
     return tuple(points)
 
 

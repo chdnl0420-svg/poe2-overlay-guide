@@ -273,3 +273,95 @@ def test_travel_cost_waypoint_bypasses_u_barrier_within_short_range():
     assert cost.distance > 680
     assert wp[1] > 40 and abs(wp[0]) < wp[1]
     assert math.hypot(*wp) <= 161.
+
+
+def test_survey_retires_reached_or_stalled_fake_goal_and_persists_switch(tmp_path):
+    world = np.zeros((420, 720), np.uint8)
+    cv2.rectangle(world, (240, 100), (480, 260), 1, 2)
+    rng = np.random.default_rng(77)
+    for x, y in rng.integers((255, 115), (445, 235), (28, 2)):
+        cv2.line(world, (int(x), int(y)), (int(x + 18), int(y + 6)), 1, 1)
+
+    def view(sx, sy):
+        return world[sy:sy + 338, sx:sx + 640].copy()
+
+    fake_pt = (140, 0)
+    open_pt = (440, 200)
+    m = Survey(tmp_path)
+    m.observe("MapCaldera:1", view(0, 0), fake_pt, (fake_pt, open_pt))
+    m.observe("MapCaldera:1", view(10, 0), (100, 0), ((100, 0), (400, 200)))
+    assert m.pair_id == 0
+    m.observe("MapCaldera:1", view(20, 0), (60, 0), ((60, 0), (360, 200)))
+    switched = m.observe("MapCaldera:1", view(22, 0), (52, 0), ((52, 0), (352, 200)))
+    assert switched == (352, 200)
+    assert len(m.retired_goals) == 1
+
+    restored = Survey(tmp_path)
+    assert restored.observe("MapCaldera:1", view(22, 0), (52, 0), ((52, 0), (352, 200))) == (352, 200)
+    assert len(restored.retired_goals) == 1
+
+    m2 = Survey(tmp_path / "safe_distant")
+    m2.observe("MapCaldera:2", view(0, 0), (360, 0), ((360, 0), (440, 200)))
+    m2.observe("MapCaldera:2", view(10, 0), (320, 0), ((320, 0), (400, 200)))
+    for _ in range(22):
+        assert m2.observe("MapCaldera:2", view(10, 0), (320, 0), ((320, 0), (400, 200))) == (320, 0)
+    assert not m2.retired_goals
+
+    m3 = Survey(tmp_path / "stationary_close")
+    assert m3.observe("MapCaldera:3", view(22, 0), (52, 0), ((52, 0), (352, 200))) == (52, 0)
+    assert m3.goal is None
+    assert m3.observe("MapCaldera:3", view(22, 0), (52, 0), ((52, 0), (352, 200))) == (352, 200)
+    assert m3.observe("MapCaldera:3", view(22, 0), (52, 0), ((52, 0), (352, 200))) == (352, 200)
+
+    m4 = Survey(tmp_path / "radius_and_sole")
+    m4.observe("MapCaldera:4", view(0, 0), (140, 0), ((140, 0), (225, 0)))
+    m4.observe("MapCaldera:4", view(10, 0), (100, 0), ((100, 0), (185, 0)))
+    m4.observe("MapCaldera:4", view(20, 0), (60, 0), ((60, 0), (145, 0)))
+    assert m4.observe("MapCaldera:4", view(22, 0), (52, 0), ((52, 0), (137, 0))) == (137, 0)
+    assert len(m4.retired_goals) == 1
+    assert m4.observe("MapCaldera:4", view(28, 0), (113, 0), ((113, 0),)) == (113, 0)
+    assert m4.observe("MapCaldera:4", view(42, 0), (57, 0), ((57, 0),)) == (57, 0)
+    assert m4.observe("MapCaldera:4", view(42, 0), (57, 0), ((57, 0),)) == (57, 0)
+    assert len(m4.retired_goals) == 1
+
+
+def test_survey_retires_chained_close_goal_when_goal_is_none_and_handles_open_coastline_without_wall_leak(tmp_path):
+    world = np.zeros((420, 720), np.uint8)
+    cv2.rectangle(world, (240, 100), (480, 260), 1, 2)
+    rng = np.random.default_rng(77)
+    for x, y in rng.integers((255, 115), (445, 235), (28, 2)):
+        cv2.line(world, (int(x), int(y)), (int(x + 18), int(y + 6)), 1, 1)
+
+    def view(sx, sy):
+        return world[sy:sy + 338, sx:sx + 640].copy()
+
+    m = Survey(tmp_path / "chain")
+    m.observe("MapCaldera:10", view(0, 0), (140, 0), ((140, 0), (140, 72), (440, 200)))
+    m.observe("MapCaldera:10", view(10, 0), (100, 0), ((100, 0), (100, 72), (400, 200)))
+    m.observe("MapCaldera:10", view(20, 0), (60, 0), ((60, 0), (60, 72), (360, 200)))
+    first_switch = m.observe("MapCaldera:10", view(22, 0), (52, 0), ((52, 0), (52, 72), (352, 200)))
+    assert first_switch == (52, 72)
+    assert m.pair_id is not None and m.goal is None
+
+    assert m.observe("MapCaldera:10", view(22, 0), (52, 72), ((52, 72), (352, 200))) == (52, 72)
+    assert m.pair_id is not None and m.goal is None
+    second_switch = m.observe("MapCaldera:10", view(22, 0), (52, 72), ((52, 72), (352, 200)))
+    assert second_switch == (352, 200)
+    assert len(m.retired_goals) == 2
+    assert m.observe("MapCaldera:10", view(22, 0), (52, 72), ((52, 72), (352, 200))) == (352, 200)
+
+    open_coast = np.zeros((338, 640), np.uint8)
+    open_coast[160:170, 336] = 1
+    m_open = Survey(tmp_path / "open_coast")
+    assert m_open.observe("MapCaldera:11", open_coast, (-80, 0), ((-80, 0), (260, 140))) == (-80, 0)
+    assert m_open.cost is None
+    assert m_open.observe("MapCaldera:11", open_coast, (-40, 0), ((-40, 0), (260, 140))) == (260, 140)
+
+    walled = np.zeros((338, 640), np.uint8)
+    cv2.line(walled, (328, 120), (328, 210), 1, 2)
+    m_wall = Survey(tmp_path / "behind_wall")
+    assert m_wall.observe("MapCaldera:12", walled, (60, 0), ((60, 0), (260, 140))) == (60, 0)
+    assert m_wall.cost is None
+    assert m_wall.observe("MapCaldera:12", walled, (60, 0), ((60, 0), (260, 140))) == (60, 0)
+    assert m_wall.observe("MapCaldera:12", walled, (60, 0), ((60, 0), (260, 140))) == (60, 0)
+    assert not m_wall.retired_goals

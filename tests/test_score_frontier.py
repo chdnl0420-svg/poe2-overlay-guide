@@ -150,3 +150,64 @@ def test_lower_left_direction_can_be_aimed_without_entering_chat_and_hold_is_cho
     shots=[p.point for p in pool if p.keys==("mouse_right",)]
     assert not any(x<435 and y>=245 for x,y in shots)
     assert any(437<=x<472 and y>257 for x,y in shots)
+
+
+def test_open_inland_corridor_gap_without_fog_is_detected_while_closed_walls_are_not():
+    raw, (cx, cy) = sample()
+    pts_outer = np.array([
+        (cx - 260, cy - 160), (cx + 260, cy - 160),
+        (cx + 260, cy + 52), (cx + 260, cy + 108),
+        (cx + 260, cy + 200), (cx - 260, cy + 200),
+    ], np.int32)
+    cv2.polylines(raw, [pts_outer], True, (158, 131, 131), 3)
+    raw[cy + 52:cy + 108, cx + 250:cx + 270] = 0
+    cv2.line(raw, (cx - 260, cy - 60), (cx - 260, cy + 60), (180, 139, 68), 3)
+    found = frontier_offsets(raw)
+    assert any(210 <= px <= 300 and 50 <= py <= 110 for px, py in found)
+    assert any(px <= -220 and abs(py) <= 40 for px, py in found)
+
+    sealed = raw.copy()
+    cv2.line(sealed, (cx + 260, cy + 48), (cx + 260, cy + 112), (158, 131, 131), 3)
+    found_sealed = frontier_offsets(sealed)
+    assert not any(210 <= px <= 300 and 50 <= py <= 110 for px, py in found_sealed)
+
+
+def test_open_corridor_handles_wide_gaps_corner_walls_and_small_aspect_crops():
+    for gap_px in (80, 100):
+        raw, (cx, cy) = sample()
+        half_g = gap_px // 2
+        pts = np.array([
+            (cx - 260, cy - 160), (cx + 260, cy - 160),
+            (cx + 260, cy + 80 - half_g), (cx + 260, cy + 80 + half_g),
+            (cx + 260, cy + 200), (cx - 260, cy + 200),
+        ], np.int32)
+        cv2.polylines(raw, [pts], True, (158, 131, 131), 3)
+        raw[cy + 80 - half_g:cy + 80 + half_g, cx + 248:cx + 272] = 0
+        found = frontier_offsets(raw)
+        assert any(200 <= px <= 290 and 50 <= py <= 110 for px, py in found)
+
+    raw_corner, (cx, cy) = sample()
+    pts_c = np.array([
+        (cx - 260, 3), (cx + 260, 3),
+        (cx + 260, cy + 40), (cx + 260, cy + 120),
+        (cx + 260, cy + 220), (cx - 260, cy + 220),
+    ], np.int32)
+    cv2.polylines(raw_corner, [pts_c], True, (158, 131, 131), 3)
+    raw_corner[cy + 40:cy + 120, cx + 248:cx + 272] = 0
+    found_c = frontier_offsets(raw_corner)
+    assert any(200 <= px <= 290 and 50 <= py <= 110 for px, py in found_c)
+
+    small = np.zeros((576, 960, 3), np.uint8)
+    sx, sy = 480, round(0.485 * 576)
+    small[sy - 1:sy + 2, sx - 2:sx + 2] = (0, 130, 213)
+    pts_s = np.array([
+        (sx - 110, sy - 70), (sx + 110, sy - 70),
+        (sx + 110, sy + 18), (sx + 110, sy + 50),
+        (sx + 110, sy + 90), (sx - 110, sy + 90),
+    ], np.int32)
+    cv2.polylines(small, [pts_s], True, (158, 131, 131), 2)
+    small[sy + 18:sy + 50, sx + 104:sx + 116] = 0
+    cv2.rectangle(small, (10, 10), (70, 50), (158, 131, 131), 2)
+    cv2.rectangle(small, (900, 40), (950, 160), (158, 131, 131), 2)
+    found_s = frontier_offsets(small)
+    assert any(200 <= px <= 300 and 40 <= py <= 120 for px, py in found_s)

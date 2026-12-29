@@ -684,7 +684,7 @@ class ScoreRun:
             if row is None:
                 recovered.append((offer,kind,amount))
                 continue
-            elif not self.policy.credit(*row, amount):
+            elif not self.policy.credit(*row, amount, allow_cross_area=True):
                 continue
             self.totals[kind] += amount
             self._log(offer,"delayed_result",True,{kind:amount})
@@ -1723,7 +1723,7 @@ class ScoreRun:
                     and portal_opener and portal_opener[0] is not previous
                     and self._portal_cancel_penalized is not portal_opener[0]
                     and portal_opener[0].zone == zone
-                    and 0 < captured - portal_opener[1] <= 1.7
+                    and 0 < previous.captured - portal_opener[1] <= 1.7
                     and not any(t.name == "ring" for t in scene.targets) and "portal_visible" not in self.rewards
                     and previous.action.kind != "wait" and previous.action.label not in ("button", "ring")
                     and not previous.bars and not scene.bars and self.enemy == 0
@@ -1750,15 +1750,25 @@ class ScoreRun:
                     and 0<captured-self.ack_time<=2.8 and self.ack_time>self._ready_since):
                 self.rewards["setup_lost"] = -(.35 + self._uninserted_setup_bonus)
                 self._uninserted_setup_bonus = 0.
+            act_ev = self.ui_actions.get("activated")
+            activating_device = bool(
+                (self.activation is not None and self.activation[0] == zone
+                 and 0. < captured - self.activation[1] <= 3.5)
+                or ("activated" in self.book.stages and act_ev is not None
+                    and act_ev[0].zone == zone and 0. < captured - act_ev[1] <= 3.0)
+            )
+            unsupplied_device = (
+                not self.book.supplied and "supply_check_device" not in previous.signals
+                and ("bag_unmarked" in previous.signals or "supply_seek_vendor" in previous.signals)
+                and self.book.stages.isdisjoint(("inserted", "activated"))
+                and ("supply_seek_vendor" in previous.signals or self.supply_device_confirmed()
+                     or self.supply.device_at >= 0 or self._device_checked_unsupplied == zone)
+                and not any(k == "atlas" for _, k, _ in recovered)
+            )
             if (not terminal and previous.zone == zone == self.book.private_hub and previous.screen == "hideout"
                     and previous.action.kind == "click" and previous.action.label == "device" and previous.offered > 1
-                    and not self.book.supplied and "supply_check_device" not in previous.signals
-                    and ("bag_unmarked" in previous.signals or "supply_seek_vendor" in previous.signals)
-                    and self.book.stages.isdisjoint(("inserted", "activated"))
-                    and ("supply_seek_vendor" in previous.signals or self.supply_device_confirmed()
-                         or self.supply.device_at >= 0 or self._device_checked_unsupplied == zone)
-                    and scene.screen in ("hideout", "atlas") and not self.rewards
-                    and not any(k == "atlas" for _, k, _ in recovered)):
+                    and (unsupplied_device or activating_device)
+                    and scene.screen in ("hideout", "atlas") and not self.rewards):
                 self.rewards["interface_waste"] = -.35
             if (not terminal and previous.screen in self.interface.screens and scene.screen in self.interface.screens
                     and not self.rewards and previous.offered > 1):
@@ -1791,7 +1801,8 @@ class ScoreRun:
                     q_cur = float(self.policy.values(previous.state, [previous.vector])[0])
                     total_reward = max(-16., min(total_reward, q_cur + total_reward))
                 self.policy.update(previous.state, previous.vector, total_reward,
-                                   None if bootstrap_blocked else state, None if bootstrap_blocked else vectors)
+                                   None if bootstrap_blocked else state, None if bootstrap_blocked else vectors,
+                                   bootstrap_blocked=bool(bootstrap_blocked and not terminal))
                 self.resolved = None if bootstrap_blocked else (previous, *self.policy.replay[-1][:2])
                 for stage,(offer,stamp,row) in self.ui_actions.items():
                     if offer is previous:

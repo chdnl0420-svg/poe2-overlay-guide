@@ -4192,6 +4192,57 @@ def test_overtime_portal_cast_self_cancel_penalized_without_punishing_combat_dod
     assert run._portal_cancel_penalized is not None
     step_z(zone3, 47.0, safe_btn, "move_up", d=1)
     assert run._portal_cancel_penalized is None
+
+    zone4 = "MapOver:10"
+    run.book.seen.add(zone4)
+    run.book.play_seconds[zone4] = 120.
+    step_z(zone4, 55.0, safe_btn, "button")
+    step_z(zone4, 56.2, safe_btn, "dodge")
+    step_z(zone4, 57.2, safe_btn, "move_up")
+    assert run.last_rewards.get("portal_waste", 0.) <= -0.25
+    run.close()
+
+
+def test_device_reclick_during_activation_or_portal_spawn_gets_interface_waste(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "activation-device-waste")
+    hub = run.book.private_hub = run.book.zone = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.supplied = True
+    frame = np.zeros((576, 960, 3), np.uint8)
+
+    s_atlas_occ = Scene("atlas", (Target("activate", (460, 380)), Target("close", (600, 16))),
+                        signals=("atlas", "selected", "occupied", "inserted", "slot_tier_one"))
+    opts_act = options(s_atlas_occ, ())
+    act_idx = next(i for i, o in enumerate(opts_act) if o.label == "activate")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: act_idx)
+    off_act = run.offer(frame, scene=s_atlas_occ, captured=10.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off_act, True, 10.03)
+    assert run.activation is not None
+
+    s_hideout = Scene("hideout", (Target("device", (450, 220)),), signals=("supplied",), inventory_closed=True)
+    opts_dev = options(s_hideout, ())
+    assert any(o.label == "device" for o in opts_dev)
+    dev_idx = next(i for i, o in enumerate(opts_dev) if o.label == "device")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: dev_idx)
+    off_dev = run.offer(frame, scene=s_hideout, captured=10.8, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off_dev, True, 10.83)
+
+    s_atlas_reopen = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas",))
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    run.offer(frame, scene=s_atlas_reopen, captured=11.4, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("interface_waste", 0.) <= -0.25
+
+    run.book.stages.add("activated")
+    run.activation = None
+    run.ui_actions["activated"] = (off_act, 10.03, None)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: dev_idx)
+    off_dev2 = run.offer(frame, scene=s_hideout, captured=12.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off_dev2, True, 12.03)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    run.offer(frame, scene=s_hideout, captured=12.6, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("interface_waste", 0.) <= -0.25
     run.close()
 
 

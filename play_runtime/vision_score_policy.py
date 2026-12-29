@@ -211,7 +211,10 @@ class ScorePolicy:
         if self.path.exists():
             allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
             self._restore(allowed_dims, previous_action_dim)
-        self.trace_start=self.updates
+        self.skips = deque((False for _ in self.replay), maxlen=2048)
+        self.trace_start = self.updates
+        self.episode_start = self.updates
+        self.carry_start = self.updates
 
     @staticmethod
     def _hidden(x, encoder):
@@ -219,6 +222,7 @@ class ScorePolicy:
 
     def begin_area(self):
         self.trace_start=self.updates
+        self.episode_start=self.updates
 
     def values(self, state, actions):
         x = _matrix([state], self.state_dim)
@@ -254,7 +258,7 @@ class ScorePolicy:
         self.chosen_probability=float(p[index])
         return index
 
-    def update(self, state, action, reward, next_state, next_actions):
+    def update(self, state, action, reward, next_state, next_actions, *, bootstrap_blocked=False):
         x = _matrix([state], self.state_dim)[0]
         a = _matrix([action], self.action_dim)[0]
         if not np.isfinite(reward) or (next_state is None) != (next_actions is None):
@@ -267,6 +271,7 @@ class ScorePolicy:
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
         self.replay.append(transition)
+        self.skips.append(bool(next_state is None and bootstrap_blocked))
         self._train([transition])
         if len(self.replay) >= 12:
             indices = self.rng.integers(len(self.replay), size=12)
@@ -288,6 +293,8 @@ class ScorePolicy:
             rows.append((x,action,total,final,options))
             state=x
         self.trace_start=self.updates
+        self.episode_start=self.updates
+        self.carry_start=self.updates
         if rows:
             self._train(rows)
         return len(rows)
@@ -334,16 +341,21 @@ class ScorePolicy:
         self._train([corrected])
         return True
 
-    def credit(self, state, action, amount):
-        for offset in range(1, min(len(self.replay), 12) + 1):
+    def credit(self, state, action, amount, *, allow_cross_area=False):
+        start = self.carry_start if allow_cross_area else self.episode_start
+        limit = min(len(self.replay), 12, max(0, self.updates - start))
+        for offset in range(1, limit + 1):
             x, a, reward, nx, options = self.replay[-offset]
             if not len(options):
-                continue
+                if self.skips[-offset]:
+                    continue
+                break
             if state is x and action is a:
                 if amount < 0:
                     q_cur = float(self.values(x, [a])[0])
                     total = max(-16., min(reward + amount, q_cur + amount))
                     row = x, a, total, np.zeros_like(nx), options[:0]
+                    self.skips[-offset] = True
                 else:
                     row = x, a, min(5., reward + amount), nx, options
                 self.replay[-offset] = row
