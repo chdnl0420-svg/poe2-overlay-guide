@@ -338,7 +338,7 @@ class ScorePolicy:
         for offset in range(1, min(len(self.replay), 12) + 1):
             x, a, reward, nx, options = self.replay[-offset]
             if not len(options):
-                break
+                continue
             if state is x and action is a:
                 if amount < 0:
                     q_cur = float(self.values(x, [a])[0])

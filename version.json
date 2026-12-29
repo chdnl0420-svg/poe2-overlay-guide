@@ -1,5 +1,5 @@
 {
-  "version": "1.1.472",
-  "release_notes": "빈 가방 중복 click/device 및 atlas_checked 반복 open_atlas_tree 시 TD 역강화를 막고 무포탈 은신처에서 InterfaceValue를 활성화했으며, 은신처 3D 칼날형·홀 끊김 5포탈 회피와 야외 시간 초과 포탈 시전 조기 자가취소 감점(지연 확인 시 상쇄)을 보완했습니다. 또한 보스전(boss_visible) 8방향 fallback 사격 후보와 체력바 damage 보상 연결 및 투기장·아레나 입구(ladder) 관측·존당 1회 입장 보상을 추가했습니다.",
-  "notes": "v1.1.472 은신처 재보급 TD 차단·5포탈 회피·포탈 시전 유지 및 보스전 8방향 사격·투기장 입구 보완"
+  "version": "1.1.473",
+  "release_notes": "아틀라스 스킬 창 위 중앙 노드 툴팁이 제목 하단을 가려도 엔드게임 탭 부재·금지어 배제·아틀라스 노드 툴팁 판별을 통해 닫기 버튼(atlas_tree)과 정적 허브 UI를 정상 복구하도록 개선했습니다. 또한 credit() 역방향 탐색이 bootstrap_blocked 기록에서 조기 중단되지 않게 보완하고, 투기장·아레나 입구 split_pair 병합 박스 우선순위·OCR 가로 여백 확보 및 사망·만료 시 포탈 자가캔슬 상태를 즉시 정리했습니다.",
+  "notes": "v1.1.473 아틀라스 스킬 툴팁 가림 인식 복구·credit 역방향 탐색·투기장 split_pair·포탈 캔슬 상태 정리"
 }

@@ -1291,15 +1291,53 @@ class Reader:
                 and 20 <= r["x"] <= 95
                 and 6 <= r["y"] <= 24
             ]
-            if len(matches) != 1:
+            if len(matches) == 1:
+                r = matches[0]
+                x0 = max(220, 420 + r["x"] - 190)
+                x1 = min(505, 420 + r["x"] + 2)
+                if x1 <= x0:
+                    return None
+                tooltip = frame[28:172, x0:x1]
+                if tooltip.size == 0 or (cv2.cvtColor(tooltip, cv2.COLOR_BGR2GRAY) < 45).mean() < .65:
+                    return None
+                return Scene("atlas_tree", (Target("close", close),), signals=("atlas_close_ready", "covered_title"))
+            if any(
+                any(tok in t for tok in ("세계", "순간", "시브", "world", "waypoint", "teleport"))
+                for t, _ in normalized
+            ):
                 return None
-            r = matches[0]
-            x0 = max(220, 420 + r["x"] - 190)
-            x1 = min(505, 420 + r["x"] + 2)
-            if x1 <= x0:
+            if not any(20 <= r["x"] <= 95 and 4 <= r["y"] <= 24 and r["w"] >= 12 for _, r in normalized):
                 return None
-            tooltip = frame[28:172, x0:x1]
-            if tooltip.size == 0 or (cv2.cvtColor(tooltip, cv2.COLOR_BGR2GRAY) < 45).mean() < .65:
+            tip_box = frame[24:172, 395:565]
+            if tip_box.size == 0 or (cv2.cvtColor(tip_box, cv2.COLOR_BGR2GRAY) < 45).mean() < .65:
+                return None
+            tabs = ["".join(r["text"].lower().split()) for r in self.region(frame, (571, 26, 622, 51), 4.)]
+            if any(tok in t for t in tabs for tok in ("엔드게임", "endgame")):
+                return None
+            tip_texts = ["".join(r["text"].lower().split()) for r in self.region(frame, (350, 20, 610, 185), 2.)]
+            if not tip_texts or any(
+                tok in t
+                for t in tip_texts
+                for tok in (
+                    "패시브", "캐릭터", "반환", "초기화", "할당취소", "무기세트", "무기전문화",
+                    "passive", "refund", "respec", "unallocate", "weaponset",
+                )
+            ):
+                return None
+            joined = "".join(tip_texts)
+            has_domain = any(
+                tok in joined
+                for tok in (
+                    "아틀라스", "경로석", "서판", "지도보스", "지도에서", "지역에적용",
+                    "균열", "의식", "탐험", "환영", "우두머리", "선도자", "성소", "금고", "에센스", "타락",
+                    "atlas", "waystone", "tablet", "mapboss", "inareas", "breach", "ritual", "expedition", "delirium", "precursor",
+                )
+            )
+            has_state = any(
+                tok in joined
+                for tok in ("미할당", "할당", "적용", "증가", "allocated", "unallocated", "increased", "more")
+            )
+            if not (has_domain and has_state):
                 return None
             return Scene("atlas_tree", (Target("close", close),), signals=("atlas_close_ready", "covered_title"))
         rows = self.region(frame, (410, 1, 540, 36), 3.)
@@ -1990,6 +2028,7 @@ class Reader:
                     top = min(left[1], right[1])
                     bottom = max(left[1] + left[3], right[1] + right[3])
                     boxes.append((left[0], top, span_w, bottom - top))
+        boxes.sort(key=lambda b: -(b[2] * b[3]))
         cands = []
         for l, t, w, h in boxes:
             patch = gray[t - 3:t + h + 4, l - 4:l + w + 4]
@@ -1998,12 +2037,13 @@ class Reader:
             x, y = l + w // 2 + 65, t + h // 2 + 45
             if (x < 260 and y >= 330) or (x >= 725 and y < 290):
                 continue
-            if any(abs(x - lx) <= 24 and abs(y - ly) <= 12 for _, _, lx, ly in cands):
+            if any(abs(x - lx) <= 24 and abs(y - ly) <= 12 for _, _, lx, ly, _ in cands):
                 continue
-            cands.append(((x - 480) ** 2 + (y - 245) ** 2, -(w * h), x, y))
+            cands.append(((x - 480) ** 2 + (y - 245) ** 2, -(w * h), x, y, w))
         cands.sort()
-        for _, _, x, y in cands[:3]:
-            rows = self.region(frame, (x - 28, y - 10, x + 28, y + 10), 4.)
+        for _, _, x, y, w in cands[:3]:
+            pad = max(28, w // 2 + 12)
+            rows = self.region(frame, (max(0, x - pad), y - 10, min(960, x + pad), y + 10), 4.)
             text = "".join("".join(r["text"].split()) for r in rows)
             if re.fullmatch(r"\W*(?:투기장|아레나)\W*", text):
                 targets.append(Target("ladder", (x, y)))

@@ -1471,6 +1471,7 @@ class ScoreRun:
             if (deaths or not zone or zone!=opener[0].zone or scene.screen!="field"
                     or not 0<captured-opener[1]<=8.):
                 self.ui_actions.pop("portal_visible",None)
+                self._portal_cancel_penalized = None
             elif "ring" in visible:
                 signals.add("new_portal")
         if (atlas and not deaths and self.pending and self.pending.zone == zone

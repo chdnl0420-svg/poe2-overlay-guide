@@ -486,3 +486,63 @@ def test_left_covered_atlas_tree_title_with_close_button_recovers_without_extra_
     reader.close()
 
 
+def test_bottom_tooltip_covered_atlas_tree_title_recovers_with_close_and_static_hub(monkeypatch):
+    from play_runtime import vision_score_scene as vision, vision_atlas_mapping as mapping
+
+    frame = np.full((576, 960, 3), 92, np.uint8)
+    frame[24:172, 380:580] = 16
+    reader = vision.Reader()
+    reader.bind(frame, frame, 1.)
+    monkeypatch.setattr(mapping, "_detect_atlas_top_chrome", lambda *args: True)
+    monkeypatch.setattr(mapping, "_detect_inventory_panel_header", lambda *a, **k: False)
+    monkeypatch.setattr(vision, "_close_button", lambda _f, box=None: (600, 16) if box == (585, 5, 632, 43) else None)
+
+    rows_4x = [row("이드기A", 33, 12, 33, 7)]
+    tab_rows = []
+    tip_rows = [
+        row("특출난 자들의 환경", 81, 13, 78, 11),
+        row("75레벨 이상 지역에 적용", 89, 38, 65, 7),
+        row("무기 및 방어구가 특출난 아이템으로 발견 가능", 14, 65, 153, 9),
+        row("지도 보스가 떨어뜨리는 경로석의 수량 15% 증가", 14, 78, 163, 9),
+        row("미할당", 14, 104, 21, 9),
+    ]
+
+    def region(_f, box, scale):
+        if box == (420, 1, 540, 36) and scale == 4.:
+            return list(rows_4x)
+        if box == (571, 26, 622, 51) and scale == 4.:
+            return list(tab_rows)
+        if box == (350, 20, 610, 185) and scale == 2.:
+            return list(tip_rows)
+        return []
+
+    monkeypatch.setattr(reader, "region", region)
+    observed = reader.read(frame, "hideout", "", None, False, False, private_hub=True)
+    assert observed is not None
+    assert observed.screen == "atlas_tree"
+    assert observed.targets == (vision.Target("close", (600, 16)),)
+    assert set(observed.signals) == {"atlas_close_ready", "covered_title"}
+    assert reader.static_hub_screen(frame, "hideout", private_hub=True, raw=frame) == "atlas_tree"
+
+    tab_rows[:] = [row("엔드게임", 10, 9, 26, 7)]
+    assert reader.read(frame, "hideout", "", None, False, False, private_hub=True) is None
+    tab_rows[:] = []
+
+    for bad_tip in (
+        [row("패시브 스킬 포인트 반환", 20, 20, 90, 10), row("경로석", 20, 40, 40, 10)],
+        [row("캐릭터 패시브", 20, 20, 70, 10), row("미할당", 20, 40, 25, 10)],
+        [row("무기 세트 1", 20, 20, 50, 10), row("아틀라스", 20, 40, 40, 10)],
+        [row("화폐 보관함", 20, 20, 50, 10)],
+    ):
+        tip_rows[:] = bad_tip
+        assert reader.read(frame, "hideout", "", None, False, False, private_hub=True) is None
+        assert reader.static_hub_screen(frame, "hideout", private_hub=True, raw=frame) is None
+
+    tip_rows[:] = [row("지도 보스가 떨어뜨리는 경로석의 수량 15% 증가", 14, 78, 163, 9), row("미할당", 14, 104, 21, 9)]
+    bright = frame.copy()
+    bright[24:172, 380:580] = 95
+    assert reader.read(bright, "hideout", "", None, False, False, private_hub=True) is None
+
+    reader.close()
+
+

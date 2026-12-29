@@ -4162,6 +4162,36 @@ def test_overtime_portal_cast_self_cancel_penalized_without_punishing_combat_dod
     step(21.0, danger_btn, "dodge")
     step(22.0, danger_btn, "move_up")
     assert run.last_rewards.get("portal_waste", 0.) == 0.
+
+    zone2 = "MapOver:8"
+    run.book.seen.add(zone2)
+    run.book.play_seconds[zone2] = 120.
+
+    def step_z(z, t, sc, label_or_key, d=0):
+        opts = options(sc, bounds)
+        idx = next(i for i, o in enumerate(opts) if o.label == label_or_key or label_or_key in o.keys)
+        monkeypatch.setattr(run.policy, "choose", lambda *a, i=idx: i)
+        off = run.offer(frame, scene=sc, captured=t, zone=z, kind="combat", atlas=True, deaths=d, bound=bounds)
+        if off is not None and not d:
+            run.ack(off, True, t + .03)
+        return off
+
+    step_z(zone2, 30.0, safe_btn, "button")
+    step_z(zone2, 30.7, safe_btn, "dodge")
+    step_z(zone2, 31.4, safe_btn, "move_up")
+    assert run._portal_cancel_penalized is not None
+    step_z(zone2, 39.0, safe_btn, "move_up")
+    assert run._portal_cancel_penalized is None
+
+    zone3 = "MapOver:9"
+    run.book.seen.add(zone3)
+    run.book.play_seconds[zone3] = 120.
+    step_z(zone3, 45.0, safe_btn, "button")
+    step_z(zone3, 45.7, safe_btn, "dodge")
+    step_z(zone3, 46.4, safe_btn, "move_up")
+    assert run._portal_cancel_penalized is not None
+    step_z(zone3, 47.0, safe_btn, "move_up", d=1)
+    assert run._portal_cancel_penalized is None
     run.close()
 
 

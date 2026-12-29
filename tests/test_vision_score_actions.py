@@ -1293,3 +1293,26 @@ def test_field_detects_arena_and_ladder_labels_without_false_positives(monkeypat
     split_targets = [t for t in reader2.field(split_frame, True, False).targets if t.name == "ladder"]
     assert len(calls) <= 3
     assert any(abs(t.point[0] - 780) <= 10 and abs(t.point[1] - 340) <= 6 for t in split_targets)
+
+
+def test_field_ladder_prefers_wide_split_pair_over_16_19px_fragment_and_pads_wide_ocr_box(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+
+    frame = np.full((576, 960, 3), 85, np.uint8)
+    frame[332:349, 754:806] = 15
+    frame[336:344, 759:776] = 220
+    frame[336:344, 782:799] = 220
+    calls = []
+    reader = Reader()
+
+    def spy_region(_f, box, _s):
+        calls.append(box)
+        if box[0] <= 759 and box[2] >= 799 and box[1] <= 340 <= box[3]:
+            return [{"text": "투기장"}]
+        return []
+
+    monkeypatch.setattr(reader, "region", spy_region)
+    ladders = [t for t in reader.field(frame, True, False).targets if t.name == "ladder"]
+    assert len(ladders) == 1
+    assert abs(ladders[0].point[0] - 779) <= 2
+    assert any(b[2] - b[0] >= 60 and b[0] <= 748 and b[2] >= 810 for b in calls)

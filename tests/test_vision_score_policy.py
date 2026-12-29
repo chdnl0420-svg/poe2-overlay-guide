@@ -513,3 +513,19 @@ def test_direct_and_projected_aim_and_flask_context_and_186_upgrade_compatibilit
     explicit = ScorePolicy(old_dir, STATE_DIM, ACTION_DIM, previous_state_dim=186, previous_action_dim=49)
     assert explicit.updates == 1
 
+
+def test_credit_crosses_bootstrap_blocked_entry_without_recalibrating_blocked_row(tmp_path):
+    s0, a = inputs()
+    s1 = np.array([-.2, .5, -.4], np.float32)
+    policy = ScorePolicy(tmp_path, 3, 3, seed=5)
+    policy.update(s0, a[0], 0., s1, a)
+    normal_ref = policy.replay[-1][:2]
+    policy.update(s1, a[1], -1.0, None, None)
+    blocked_ref = policy.replay[-1][:2]
+
+    assert not policy.credit(*blocked_ref, .5)
+    assert policy.replay[-1][2] == pytest.approx(-1.0)
+    assert policy.credit(*normal_ref, .5)
+    assert policy.replay[-2][2] == pytest.approx(.5)
+    assert policy.replay[-1][2] == pytest.approx(-1.0)
+
