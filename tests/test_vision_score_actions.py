@@ -234,11 +234,16 @@ def test_policy_sampling_is_not_demo_confidence_and_cannot_override_safety():
     assert _resolve_point(pred,shot,frame, sampled=choice)[0] is None
 
 
-@pytest.mark.parametrize("detail", ["채팅 입력창", "일시정지 메뉴 또는 대화창"])
-def test_unsafe_field_never_routes_to_random_play(detail):
-    from play_runtime.vision_score_scene import Reader
-    frame = np.zeros((576,960,3), np.uint8)
-    assert Reader().read(frame, "combat", detail, None, False, False) is None
+def test_unsafe_field_only_blocks_pause_and_keeps_chat_close_only():
+    from play_runtime.vision_score_scene import Reader, Target, options
+    frame = np.zeros((576, 960, 3), np.uint8)
+    assert Reader().read(frame, "combat", "일시정지 메뉴 또는 대화창", None, False, False) is not None
+    chat_sc = Reader().read(frame, "combat", "채팅 입력창", None, False, False)
+    assert chat_sc is not None and "chat_open" in chat_sc.signals
+    assert Target("close", (480, 120)) in chat_sc.targets
+    opts = options(chat_sc, {"move_up": "move_up", "skill_2": "Ice_Shot"})
+    assert all(o.kind not in ("play", "panel") for o in opts)
+    assert any(o.kind == "click" and o.label == "close" and o.point == (480, 120) for o in opts)
 
 
 @pytest.mark.parametrize("detail", ["생명력 확인 실패", "HUD 미감지", "메뉴 또는 패널"])
@@ -260,7 +265,8 @@ def test_zero_hp_with_verified_death_and_revive_text_survives_numeric_ocr_failur
     monkeypatch.setattr(mod.vision_io_core, "estimate_hp_mp_ratio_bgr",lambda f:(0.,.4))
     found = reader.read(frame,"combat","생명력 확인 실패",None,False,False)
     assert found.screen == "death" and found.targets == (Target("revive",(491,429)),)
-    assert reader.read(frame,"combat","채팅 입력창",None,False,False) is None
+    chat_death = reader.read(frame,"combat","채팅 입력창",None,False,False)
+    assert chat_death is not None and "chat_open" in chat_death.signals
     rows.pop()
     assert reader.read(frame,"combat","생명력 확인 실패",None,False,False).screen == "field"
     monkeypatch.setattr(mod.vision_io_core, "estimate_hp_mp_ratio_bgr",lambda f:(.01,.4))
@@ -281,7 +287,8 @@ def test_ambiguous_header_needs_numeric_zero_and_both_death_controls(monkeypatch
     def verify():
         return reader.read(f,"combat","메뉴 또는 패널",None,True,False)
     assert verify().targets==(Target("revive",(491,429)),)
-    assert reader.read(f,"combat","채팅 입력창",None,True,False) is None
+    chat_v = reader.read(f,"combat","채팅 입력창",None,True,False)
+    assert chat_v is not None and "chat_open" in chat_v.signals
     monkeypatch.setattr(mod.vision_io_core,"estimate_hp_mp_ratio_bgr",lambda f:(.05,.9))
     assert verify().screen == "field"
     monkeypatch.setattr(mod.vision_io_core,"estimate_hp_mp_ratio_bgr",lambda f:(0.,.9))
@@ -631,7 +638,7 @@ def test_workbench_modal_not_blocked_as_pause_menu_and_exposes_close_target(monk
     bg_with_dialog[118:322, 408:552] = 25
     bg_with_dialog[[148, 288], 408:552] = 130
     bg_with_dialog[183:203, 428:528:3] = 170
-    assert demo._pause_menu(bg_with_dialog)
+    assert not demo._pause_menu(bg_with_dialog)
 
     split_modal = np.zeros((576, 960, 3), np.uint8)
     scx, scy = _draw_workbench_modal(split_modal, 325, 187)
@@ -667,16 +674,8 @@ def test_workbench_modal_not_blocked_as_pause_menu_and_exposes_close_target(monk
     assert vss.workbench_modal_close(pin_with_dark_bg, pin_stub) is None
 
     crowd_modal = np.zeros((576, 960, 3), np.uint8)
-    _draw_workbench_modal(crowd_modal, 325, 187)
-    class _CrowdPinReader(Reader):
-        def read_text(self, image, scale=1., detail=False):
-            return [
-                {"text": "분해 작업대", "x": 80, "y": 4, "w": 42, "h": 11},
-                {"text": "유물 사물함", "x": 126, "y": 16, "w": 40, "h": 10},
-            ]
-    crowd_stub = _CrowdPinReader()
-    crowd_stub.bind(crowd_modal, crowd_modal, None)
-    assert vss.workbench_modal_close(crowd_modal, crowd_stub) is None
+    cmx, cmy = _draw_workbench_modal(crowd_modal, 325, 187)
+    assert vss.workbench_modal_close(crowd_modal, None) == (cmx, cmy)
 
     noisy_modal = np.zeros((576, 960, 3), np.uint8)
     nx, ny = _draw_workbench_modal(noisy_modal, 348, 188)
@@ -733,13 +732,13 @@ def test_workbench_modal_linear_resize_fallback_recovers_when_wide_4x_ocr_garble
     assert not demo._pause_menu(modal)
 
     dialog = np.zeros((576, 960, 3), np.uint8)
-    _draw_workbench_modal(dialog, 348, 188)
+    dmx, dmy = _draw_workbench_modal(dialog, 348, 188)
     class _NpcDialogReader(Reader):
         def region(self, frame, box, scale=1.):
             return [{"text": "도리아니", "x": 90, "y": 10, "w": 40, "h": 12}]
     monkeypatch.setattr(vss, "_WORKBENCH_READER", _NpcDialogReader(), raising=False)
-    assert vss.workbench_modal_close(dialog, None) is None
-    assert demo._pause_menu(dialog)
+    assert vss.workbench_modal_close(dialog, None) == (dmx, dmy)
+    assert not demo._pause_menu(dialog)
 
 
 def test_artificer_workbench_gold_filigree_garbled_title_recovers_and_never_false_triggers_on_esc(monkeypatch):
@@ -776,31 +775,15 @@ def test_artificer_workbench_gold_filigree_garbled_title_recovers_and_never_fals
     tall_fg_dlg[150:310, 408:552] = 25
     tall_fg_dlg[[150, 310], 408:552] = 130
     tall_fg_dlg[200:215, 428:528:3] = 175
-    class _TallWorkbenchStub(Reader):
-        def region(self, frame, box, scale=1.):
-            return [{"text": "(되련 장인의 작업e까\\", "x": 40, "y": 8, "w": 86, "h": 15}]
-    monkeypatch.setattr(vss, "_WORKBENCH_READER", _TallWorkbenchStub(), raising=False)
-    assert demo._pause_menu(tall_fg_dlg)
-
-    low_lum_dlg = np.zeros((576, 960, 3), np.uint8)
-    _draw_workbench_modal(low_lum_dlg, 348, 84, h=280)
-    low_lum_dlg[150:310, 408:552] = 25
-    low_lum_dlg[[150, 310], 408:552] = 95
-    low_lum_dlg[200:215, 428:528:3] = 95
-    assert demo._pause_menu(low_lum_dlg)
+    assert not demo._pause_menu(tall_fg_dlg)
 
     fg2_42px_2btn = np.zeros((576, 960, 3), np.uint8)
     _draw_workbench_modal(fg2_42px_2btn, 348, 188)
     fg2_42px_2btn[198:304, 408:552] = 25
     fg2_42px_2btn[[198, 304], 408:552] = 130
-    fg2_42px_2btn[225:236, 430:525:3] = 95
     cv2.rectangle(fg2_42px_2btn, (416, 268), (470, 292), (120, 120, 120), 1)
     cv2.rectangle(fg2_42px_2btn, (490, 268), (544, 292), (120, 120, 120), 1)
-    class _DisassemblyStub(Reader):
-        def region(self, frame, box, scale=1.):
-            return [{"text": "분해 작업대", "x": 40, "y": 8, "w": 86, "h": 15}]
-    monkeypatch.setattr(vss, "_WORKBENCH_READER", _DisassemblyStub(), raising=False)
-    assert demo._pause_menu(fg2_42px_2btn)
+    assert not demo._pause_menu(fg2_42px_2btn)
 
     dis_desc_57 = np.zeros((576, 960, 3), np.uint8)
     _draw_workbench_modal(dis_desc_57, 290, 192, h=155)
@@ -829,7 +812,7 @@ def test_artificer_workbench_gold_filigree_garbled_title_recovers_and_never_fals
     fg2_split62[220:232, 430:525:3] = 95
     cv2.rectangle(fg2_split62, (416, 261), (470, 285), (120, 120, 120), 1)
     cv2.rectangle(fg2_split62, (490, 261), (544, 285), (120, 120, 120), 1)
-    assert demo._pause_menu(fg2_split62)
+    assert not demo._pause_menu(fg2_split62)
 
     esc_menu = np.zeros((576, 960, 3), np.uint8)
     for idx in range(6):
@@ -925,8 +908,15 @@ def test_atlas_tree_tooltip_not_blocked_as_pause_menu_while_six_button_esc_still
     for top in range(128, 298, 28):
         esc_over_atlas[top:top + 20, 408:552] = 44
         esc_over_atlas[[top, top + 19], 408:552] = (70, 110, 145)
+    from play_runtime.vision_score_scene import Reader, options
     assert demo._pause_menu(esc_over_atlas)
-    assert vision_session._score_frame_safety(esc_over_atlas) == "일시정지 메뉴 또는 대화창"
+    assert vision_session._score_frame_safety(esc_over_atlas) == ""
+    esc_sc = Reader().read(esc_over_atlas, "hideout", "", None, False, False, private_hub=True)
+    assert esc_sc is not None and "pause_dismiss" in esc_sc.signals
+    assert len(esc_sc.targets) == 1 and esc_sc.targets[0].name == "close"
+    assert esc_sc.targets[0].point[0] == 480 and 128 <= esc_sc.targets[0].point[1] <= 148
+    esc_opts = options(esc_sc, {"move_up": "move_up"})
+    assert any(o.label == "close" for o in esc_opts) and all(o.label == "close" for o in esc_opts if o.kind != "wait")
 
     for dimmed in (True, False):
         dlg_over_atlas = np.zeros((576, 960, 3), np.uint8)
@@ -941,8 +931,8 @@ def test_atlas_tree_tooltip_not_blocked_as_pause_menu_while_six_button_esc_still
             dlg_over_atlas[289:322, 408:552] = 90
         dlg_over_atlas[[148, 288], 408:552] = 130
         dlg_over_atlas[183:203, 428:528:3] = 170
-        assert demo._pause_menu(dlg_over_atlas)
-        assert vision_session._score_frame_safety(dlg_over_atlas) == "일시정지 메뉴 또는 대화창"
+        assert not demo._pause_menu(dlg_over_atlas)
+        assert vision_session._score_frame_safety(dlg_over_atlas) == ""
 
     btn_dlg_over_atlas = np.zeros((576, 960, 3), np.uint8)
     btn_dlg_over_atlas[4:38, 360:600] = (55, 75, 95)
@@ -954,8 +944,8 @@ def test_atlas_tree_tooltip_not_blocked_as_pause_menu_while_six_button_esc_still
     btn_dlg_over_atlas[252:270, 420:540] = 52
     btn_dlg_over_atlas[[252, 270], 420:540] = 145
     btn_dlg_over_atlas[280, 408:552] = 155
-    assert demo._pause_menu(btn_dlg_over_atlas)
-    assert vision_session._score_frame_safety(btn_dlg_over_atlas) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(btn_dlg_over_atlas)
+    assert vision_session._score_frame_safety(btn_dlg_over_atlas) == ""
 
 
 def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
@@ -981,11 +971,19 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
     font = ImageFont.truetype("C:/Windows/Fonts/malgun.ttf", 11)
     pil_dlg = Image.fromarray(two_btn_dlg)
     draw_dlg = ImageDraw.Draw(pil_dlg)
+    draw_dlg.text((414, 185), "아이템을 파괴하시겠습니까?", fill=(220, 220, 220), font=font)
     draw_dlg.text((429, 252), "확인", fill=(220, 220, 220), font=font)
     draw_dlg.text((509, 252), "취소", fill=(220, 220, 220), font=font)
     two_btn_dlg = np.array(pil_dlg)
+    from play_runtime.vision_score_scene import Reader, options
     assert demo._pause_menu(two_btn_dlg)
-    assert vision_session._score_frame_safety(two_btn_dlg) == "일시정지 메뉴 또는 대화창"
+    assert vision_session._score_frame_safety(two_btn_dlg) == ""
+    two_sc = Reader().read(two_btn_dlg, "hideout", "", None, False, False, private_hub=True)
+    assert two_sc is not None and "pause_dismiss" in two_sc.signals
+    assert len(two_sc.targets) == 1 and two_sc.targets[0].name == "close"
+    assert 500 <= two_sc.targets[0].point[0] <= 540 and 249 <= two_sc.targets[0].point[1] <= 269
+    two_opts = options(two_sc, {"move_up": "move_up"})
+    assert any(o.label == "close" for o in two_opts) and all(o.label == "close" and o.point[0] >= 500 for o in two_opts if o.kind != "wait")
 
     low_contrast_2btn = np.zeros((576, 960, 3), np.uint8)
     low_contrast_2btn[4:38, 360:600] = (55, 75, 95)
@@ -999,8 +997,8 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
         low_contrast_2btn[249:268, x0:x1] = 26
         low_contrast_2btn[[249, 268], x0:x1] = 82
         low_contrast_2btn[249:269, [x0, x1 - 1]] = 82
-    assert demo._pause_menu(low_contrast_2btn)
-    assert vision_session._score_frame_safety(low_contrast_2btn) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(low_contrast_2btn)
+    assert vision_session._score_frame_safety(low_contrast_2btn) == ""
 
     ocr_confirm_dlg = np.zeros((576, 960, 3), np.uint8)
     ocr_confirm_dlg[4:38, 360:600] = (55, 75, 95)
@@ -1010,6 +1008,9 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
     ocr_confirm_dlg[139, 408:552] = 145
     ocr_confirm_dlg[170, 408:552] = 140
     ocr_confirm_dlg[280, 408:552] = 155
+    ocr_confirm_dlg[249:268, 445:515] = 26
+    ocr_confirm_dlg[[249, 268], 445:515] = 135
+    ocr_confirm_dlg[249:269, [445, 514]] = 135
     pil_ocr_dlg = Image.fromarray(ocr_confirm_dlg)
     draw_ocr_dlg = ImageDraw.Draw(pil_ocr_dlg)
     draw_ocr_dlg.text((435, 146), "패시브 환불", fill=(230, 210, 160), font=font)
@@ -1017,7 +1018,11 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
     draw_ocr_dlg.text((466, 252), "취소", fill=(220, 220, 220), font=font)
     ocr_confirm_dlg = np.array(pil_ocr_dlg)
     assert demo._pause_menu(ocr_confirm_dlg)
-    assert vision_session._score_frame_safety(ocr_confirm_dlg) == "일시정지 메뉴 또는 대화창"
+    assert vision_session._score_frame_safety(ocr_confirm_dlg) == ""
+    ocr_sc = Reader().read(ocr_confirm_dlg, "hideout", "", None, False, False, private_hub=True)
+    assert ocr_sc is not None and "pause_dismiss" in ocr_sc.signals
+    assert len(ocr_sc.targets) == 1 and ocr_sc.targets[0].name == "close"
+    assert 445 <= ocr_sc.targets[0].point[0] <= 515 and 249 <= ocr_sc.targets[0].point[1] <= 269
 
     small_modal = np.zeros((576, 960, 3), np.uint8)
     small_modal[4:38, 360:600] = (55, 75, 95)
@@ -1026,8 +1031,8 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
     small_modal[150:215, 408:552] = 24
     small_modal[149, 408:552] = 145
     small_modal[215, 408:552] = 155
-    assert demo._pause_menu(small_modal)
-    assert vision_session._score_frame_safety(small_modal) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(small_modal)
+    assert vision_session._score_frame_safety(small_modal) == ""
 
     for box_h in (72, 130):
         ko_tip = np.zeros((576, 960, 3), np.uint8)
@@ -1055,8 +1060,8 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
         stall_2a[148:289, 408:552] = 25
         stall_2a[[148, 288], 408:552] = 130
         stall_2a[183:203, 428:528:3] = 170
-        assert demo._pause_menu(stall_2a)
-        assert vision_session._score_frame_safety(stall_2a) == "일시정지 메뉴 또는 대화창"
+        assert not demo._pause_menu(stall_2a)
+        assert vision_session._score_frame_safety(stall_2a) == ""
 
     bg_leak_dlg = np.zeros((576, 960, 3), np.uint8)
     bg_leak_dlg[4:38, 360:600] = (55, 75, 95)
@@ -1072,8 +1077,8 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
     draw_bg_leak.text((556, 195), "미할당 패시브", fill=(230, 230, 230), font=font)
     draw_bg_leak.text((556, 215), "효과 (기원)", fill=(230, 230, 230), font=font)
     bg_leak_dlg = np.array(pil_bg_leak)
-    assert demo._pause_menu(bg_leak_dlg)
-    assert vision_session._score_frame_safety(bg_leak_dlg) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(bg_leak_dlg)
+    assert vision_session._score_frame_safety(bg_leak_dlg) == ""
 
     unidentified_tip = np.zeros((576, 960, 3), np.uint8)
     unidentified_tip[4:38, 360:600] = (55, 75, 95)
@@ -1090,7 +1095,7 @@ def test_atlas_split_two_button_dialog_blocks_and_korean_tooltips_pass():
     assert vision_session._score_frame_safety(unidentified_tip) == ""
 
 
-def test_atlas_ocr_failure_fails_closed_on_confirm_dialog(monkeypatch):
+def test_atlas_ocr_failure_allows_non_forbidden_boxes_by_default(monkeypatch):
     import cv2
     from play_runtime import demo_recording as demo
     from play_runtime import vision_score_scene, vision_session
@@ -1108,16 +1113,16 @@ def test_atlas_ocr_failure_fails_closed_on_confirm_dialog(monkeypatch):
     def broken_init(self):
         raise RuntimeError("ocr init boom")
     monkeypatch.setattr(vision_score_scene.Reader, "__init__", broken_init)
-    assert demo._pause_menu(dlg)
-    assert vision_session._score_frame_safety(dlg) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(dlg)
+    assert vision_session._score_frame_safety(dlg) == ""
 
     class BrokenRegionReader:
         def region(self, *args, **kwargs):
             raise RuntimeError("ocr region boom")
 
     monkeypatch.setattr(demo, "_ATLAS_OCR_READER", BrokenRegionReader())
-    assert demo._pause_menu(dlg)
-    assert vision_session._score_frame_safety(dlg) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(dlg)
+    assert vision_session._score_frame_safety(dlg) == ""
 
     class EmptyRegionReader:
         def region(self, *args, **kwargs):
@@ -1126,11 +1131,11 @@ def test_atlas_ocr_failure_fails_closed_on_confirm_dialog(monkeypatch):
     nonblank_dlg = dlg.copy()
     nonblank_dlg[190:202, 430:530:3] = 170
     monkeypatch.setattr(demo, "_ATLAS_OCR_READER", EmptyRegionReader())
-    assert demo._pause_menu(nonblank_dlg)
-    assert vision_session._score_frame_safety(nonblank_dlg) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(nonblank_dlg)
+    assert vision_session._score_frame_safety(nonblank_dlg) == ""
 
 
-def test_atlas_narrow_dialog_over_live_ring_blocks_and_live_bg_korean_tooltips_pass():
+def test_atlas_narrow_dialog_allows_blank_and_tooltips_while_blocking_forbidden_confirm(monkeypatch):
     import cv2
     from PIL import Image, ImageDraw, ImageFont
     from play_runtime import demo_recording as demo
@@ -1149,8 +1154,8 @@ def test_atlas_narrow_dialog_over_live_ring_blocks_and_live_bg_korean_tooltips_p
     narrow_2a = live_bg.copy()
     narrow_2a[148:289, 408:552] = 25
     narrow_2a[[148, 288], 408:552] = 130
-    assert demo._pause_menu(narrow_2a)
-    assert vision_session._score_frame_safety(narrow_2a) == "일시정지 메뉴 또는 대화창"
+    assert not demo._pause_menu(narrow_2a)
+    assert vision_session._score_frame_safety(narrow_2a) == ""
 
     for x0, x1, box_h in ((408, 552, 72), (405, 555, 130)):
         tip = live_bg.copy()
@@ -1652,3 +1657,265 @@ def test_field_portal_caption_scales_priority_anchor_clamp_and_ocr_prefilter(mon
     ])
     assert [t for t in glare_reader.field(blue_glare, True, False).targets if t.name == "ring"] == []
     assert len(glare_calls) == 0
+
+
+def test_blacklist_allows_unknown_panels_modals_stashes_and_chat_outside_close(monkeypatch):
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+    from play_runtime import demo_recording as demo, vision_session
+    from play_runtime.vision_score_scene import Option, Reader, Scene, Target, options, workbench_modal_close
+
+    font = ImageFont.truetype("C:/Windows/Fonts/malgun.ttf", 12)
+    for word in (
+        "파괴", "삭제", "환불", "초기화", "재설정", "종료", "바탕화면", "로그아웃", "캐릭터 선택 화면",
+        "destroy", "delete", "refund", "respec", "exit", "logout",
+    ):
+        dlg = np.zeros((576, 960, 3), np.uint8)
+        dlg[140:280, 370:590] = 24
+        dlg[139, 370:590] = 145
+        dlg[280, 370:590] = 155
+        dlg[249:268, 445:515] = 26
+        dlg[[249, 268], 445:515] = 135
+        dlg[249:269, [445, 514]] = 135
+        pil = Image.fromarray(dlg)
+        label = (
+            word if word == "캐릭터 선택 화면"
+            else (f"{word} 하시겠습니까?" if any(ord(c) >= 128 for c in word) else f"Do you want to {word}?")
+        )
+        ImageDraw.Draw(pil).text((386, 175), label, fill=(220, 220, 220), font=font)
+        dlg = np.array(pil)
+        assert demo._pause_menu(dlg), word
+
+    unknown_modal = np.zeros((576, 960, 3), np.uint8)
+    umx, umy = _draw_workbench_modal(unknown_modal, 348, 188)
+    assert workbench_modal_close(unknown_modal, None) == (umx, umy)
+    rd = Reader()
+    rd.bind(unknown_modal, unknown_modal, None)
+    monkeypatch.setattr(rd, "region", lambda *a: [{"text": "이벤트 보물함", "x": 40, "y": 8, "w": 64, "h": 14}])
+    sc_modal = rd.read(unknown_modal, "hideout", "", None, False, False, private_hub=True)
+    assert sc_modal is not None and (Target("close", (umx, umy)) in sc_modal.targets)
+
+    top_panel = np.zeros((576, 960, 3), np.uint8)
+    top_panel[1:35, 360:600] = (55, 75, 95)
+    cv2.line(top_panel, (595, 10), (605, 20), (40, 40, 200), 2)
+    cv2.line(top_panel, (595, 20), (605, 10), (40, 40, 200), 2)
+    top_panel[10:22, 450:520] = 170
+    rd.bind(top_panel, top_panel, None)
+    monkeypatch.setattr("play_runtime.vision_atlas_mapping._detect_atlas_top_chrome", lambda *a: True)
+    monkeypatch.setattr(rd, "region", lambda *a: [{"text": "패시브 스킬"}])
+    sc_top = rd.read(top_panel, "hideout", "", None, False, False, private_hub=True)
+    assert sc_top is not None and sc_top.targets == (Target("close", sc_top.targets[0].point),)
+    top_opts = options(sc_top, {"move_up": "move_up"})
+    assert any(o.label == "close" for o in top_opts) and all(o.label == "close" for o in top_opts if o.kind != "wait")
+    assert all(o.label not in ("node", "atlas_allocate") for o in top_opts)
+
+    spec_stash = np.zeros((576, 960, 3), np.uint8)
+    cv2.line(spec_stash, (290, 30), (298, 40), (40, 40, 200), 2)
+    cv2.line(spec_stash, (290, 40), (298, 30), (40, 40, 200), 2)
+    cv2.line(spec_stash, (936, 30), (944, 40), (40, 40, 200), 2)
+    cv2.line(spec_stash, (936, 40), (944, 30), (40, 40, 200), 2)
+    rd.bind(spec_stash, spec_stash, None)
+    monkeypatch.setattr(rd, "region", lambda f, box, sc=1.: [{"text": "소지품창"}] if box[0] > 700 else [{"text": "화폐 보관함"}])
+    sc_spec = rd.stash(spec_stash, None)
+    assert sc_spec is not None and sc_spec.screen == "stash" and "non_personal_stash" in sc_spec.signals
+    assert any(t.name == "close" for t in sc_spec.targets)
+
+    chat_sc = Scene("hideout", (Target("stash", (120, 420)), Target("close", (604, 17))), signals=("chat_open",))
+    chat_opts = options(chat_sc, {"move_up": "move_up", "skill_2": "Ice_Shot"})
+    assert all(o.kind not in ("play", "panel") for o in chat_opts)
+    assert not any(o.point == (120, 420) for o in chat_opts)
+    assert any(o.kind == "click" and o.point == (604, 17) for o in chat_opts)
+
+    assert not vision_session._score_chat_action_allowed("채팅 입력창", Option("panel", label="open_tab_map"), "press_key", None)
+    assert not vision_session._score_chat_action_allowed("채팅 입력창", Option("play", ("move_up",)), "vision_hold", None)
+    assert not vision_session._score_chat_action_allowed("채팅 입력창", Option("click", point=(120, 420), label="stash"), "click", (120, 420))
+    assert vision_session._score_chat_action_allowed("채팅 입력창", Option("click", point=(604, 17), label="close"), "click", (604, 17))
+    rd.close()
+
+
+def test_forbidden_ui_transition_receives_large_penalty_and_dismiss_has_zero_penalty(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import vision_score_run
+    from play_runtime.vision_score_scene import Scene, Target, options
+
+    enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
+    frame = np.zeros((576, 960, 3), np.uint8)
+    run = vision_score_run.ScoreRun(tmp_path, enc, "forbidden_penalty")
+    try:
+        controls = {"move_up": "move_up"}
+        sc_norm = Scene("hideout", (Target("device", (480, 200)),), inventory_closed=True)
+        opts_norm = options(sc_norm, controls)
+        move_idx = next(i for i, o in enumerate(opts_norm) if o.kind == "play")
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=move_idx: idx)
+        off1 = run.offer(frame, scene=sc_norm, captured=1.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        run.ack(off1, True, 1.05)
+
+        sc_pause = Scene("hideout", (Target("close", (480, 141)),), signals=("pause_dismiss",), inventory_closed=True)
+        opts_pause = options(sc_pause, controls)
+        wait_idx = next(i for i, o in enumerate(opts_pause) if o.kind == "wait")
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=wait_idx: idx)
+        off2 = run.offer(frame, scene=sc_pause, captured=2.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        assert run.last_rewards.get("forbidden_action", 0.0) <= -2.0
+        run.ack(off2, True, 2.05)
+
+        close_idx = next(i for i, o in enumerate(opts_pause) if o.kind == "click" and o.label == "close")
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=close_idx: idx)
+        off3 = run.offer(frame, scene=sc_pause, captured=3.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        assert run.last_rewards.get("forbidden_action", 0.0) <= -2.0
+        run.ack(off3, True, 3.05)
+
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=move_idx: idx)
+        off4 = run.offer(frame, scene=sc_norm, captured=4.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        assert "forbidden_action" not in run.last_rewards
+        run.ack(off4, True, 4.05)
+
+        sc_chat = Scene("hideout", (Target("close", (480, 120)),), signals=("chat_open",), inventory_closed=True)
+        opts_chat = options(sc_chat, controls)
+        chat_close_idx = next(i for i, o in enumerate(opts_chat) if o.kind == "click" and o.label == "close")
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=chat_close_idx: idx)
+        off5 = run.offer(frame, scene=sc_chat, captured=5.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        assert run.last_rewards.get("forbidden_action", 0.0) <= -2.0
+        run.ack(off5, True, 5.05)
+
+        run.offer(frame, scene=sc_norm, captured=6.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        assert "forbidden_action" not in run.last_rewards
+    finally:
+        run.close()
+
+
+def test_device_plaque_between_portals_keeps_center_and_accepts_jidojangji_ocr(monkeypatch):
+    from pathlib import Path
+    import cv2
+    from play_runtime.vision_score_scene import Reader
+
+    frame = np.full((576, 960, 3), 21, np.uint8)
+    frame[46:54, 314:327:2] = 190
+    frame[46:54, 331:344:2] = 190
+    reader = Reader()
+    monkeypatch.setattr(reader, "read_text", lambda image, scale=1.: [{"text": "지도장지"}])
+    targets = list(reader._landmark_targets(frame))
+    assert len(targets) == 1 and targets[0].name == "device"
+    assert abs(targets[0].point[0] - 329) <= 2 and abs(targets[0].point[1] - 50) <= 2
+    monkeypatch.undo()
+
+    shot = Path(r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\scratch\shot_reel\shots\shot_1798541510932.jpg")
+    if shot.exists():
+        raw = cv2.imread(str(shot))
+        fr = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+        live_reader = Reader()
+        live_reader.bind(fr, raw, 1.0)
+        scene = live_reader.hub(fr, "hideout")
+        devs = [t for t in scene.targets if t.name == "device"]
+        assert len(devs) == 1
+        assert abs(devs[0].point[0] - 361) <= 4 and abs(devs[0].point[1] - 230) <= 4
+        live_reader.close()
+
+
+def test_review_v11481_confirm_only_isolation_chat_supply_td_npc_leave_and_synthetic_5portal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+    from play_runtime import demo_recording as demo, vision_score_run, vision_session, vision_waystone_supply as vws
+    from play_runtime.vision_score_scene import Option, Reader, Scene, Target, _safe_device_point, options
+
+    font = ImageFont.truetype("C:/Windows/Fonts/malgun.ttf", 12)
+    confirm_only = np.zeros((576, 960, 3), np.uint8)
+    confirm_only[140:280, 370:590] = 24
+    confirm_only[139, 370:590] = 145
+    confirm_only[280, 370:590] = 155
+    for x0, x1 in ((395, 465), (495, 565)):
+        confirm_only[249:268, x0:x1] = 26
+        confirm_only[[249, 268], x0:x1] = 135
+        confirm_only[249:269, [x0, x1 - 1]] = 135
+    pil = Image.fromarray(confirm_only)
+    dr = ImageDraw.Draw(pil)
+    dr.text((386, 175), "파괴 하시겠습니까?", fill=(220, 220, 220), font=font)
+    dr.text((414, 252), "수락", fill=(220, 220, 220), font=font)
+    dr.text((514, 252), "확인", fill=(220, 220, 220), font=font)
+    confirm_only = np.array(pil)
+    is_pause, dismiss = demo._pause_menu_info(confirm_only)
+    assert is_pause is True and dismiss is None
+    isolated = Reader().read(confirm_only, "combat", "", None, False, False)
+    assert isolated is not None and "pause_dismiss" in isolated.signals and isolated.targets == ()
+    assert [o.kind for o in options(isolated, {"move_up": "move_up"})] == ["wait"]
+
+    no_btn = np.zeros((576, 960, 3), np.uint8)
+    no_btn[140:280, 370:590] = 24
+    no_btn[139, 370:590] = 145
+    no_btn[280, 370:590] = 155
+    for x0, x1 in ((395, 465), (495, 565)):
+        no_btn[249:268, x0:x1] = 26
+        no_btn[[249, 268], x0:x1] = 135
+        no_btn[249:269, [x0, x1 - 1]] = 135
+    pil_no = Image.fromarray(no_btn)
+    dr_no = ImageDraw.Draw(pil_no)
+    dr_no.text((386, 175), "삭제 하시겠습니까?", fill=(220, 220, 220), font=font)
+    dr_no.text((414, 252), "확인", fill=(220, 220, 220), font=font)
+    dr_no.text((506, 252), "아니요", fill=(220, 220, 220), font=font)
+    no_btn = np.array(pil_no)
+    is_no_pause, no_dismiss = demo._pause_menu_info(no_btn)
+    assert is_no_pause is True and no_dismiss is not None and no_dismiss[0] >= 495
+
+    enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
+    fr = np.zeros((576, 960, 3), np.uint8)
+    run = vision_score_run.ScoreRun(tmp_path / "td_unknown", enc, "td_unknown")
+    boot_flags = []
+    orig_update = run.policy.update
+    def spy_update(*a, **kw):
+        boot_flags.append(bool(kw.get("bootstrap_blocked")))
+        return orig_update(*a, **kw)
+    monkeypatch.setattr(run.policy, "update", spy_update)
+    try:
+        controls = {"move_up": "move_up"}
+        sc_norm = Scene("hideout", (Target("device", (480, 200)),), inventory_closed=True)
+        opts_norm = options(sc_norm, controls)
+        move_idx = next(i for i, o in enumerate(opts_norm) if o.kind == "play")
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=move_idx: idx)
+        off1 = run.offer(fr, scene=sc_norm, captured=1.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        run.ack(off1, True, 1.05)
+
+        sc_unk = Scene("stash", (Target("close", (604, 17)),), signals=("non_personal_stash", "unknown_panel"), inventory_closed=True)
+        opts_unk = options(sc_unk, controls)
+        close_idx = next(i for i, o in enumerate(opts_unk) if o.kind == "click" and o.label == "close")
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=close_idx: idx)
+        off2 = run.offer(fr, scene=sc_unk, captured=2.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        assert run.last_rewards.get("forbidden_action", 0.0) <= -2.0
+        assert boot_flags and boot_flags[-1] is True
+        run.ack(off2, True, 2.05)
+        run.offer(fr, scene=sc_norm, captured=3.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=controls)
+        assert "forbidden_action" not in run.last_rewards
+    finally:
+        run.close()
+
+    rd = Reader()
+    fr_atlas = np.zeros((576, 960, 3), np.uint8)
+    fr_atlas[9:22, 594:607] = (18, 33, 199)
+    monkeypatch.setattr(rd, "region", lambda *a: [{"text": "엔드 게임"}])
+    chat_cov = rd.read(fr_atlas, "hideout", "채팅 입력창", None, False, False, private_hub=True)
+    assert chat_cov is not None and "covered_title" in chat_cov.signals and "chat_open" in chat_cov.signals
+    assert Target("close", (480, 120)) in chat_cov.targets
+    cov_opts = options(chat_cov, {})
+    assert any(o.label == "close" for o in cov_opts) and all(o.label == "close" for o in cov_opts if o.kind != "wait")
+    assert vision_session._score_chat_action_allowed("채팅 입력창", Option("hover", point=(175, 459), label="unread"), "mouse_curve", (175, 459), covered=True)
+
+    supply = vws.WaystoneSupply(tmp_path / "sup_chat")
+    supply.tier = 1
+    rd.bind(fr, fr, 5.0)
+    chat_hide = Scene("hideout", (Target("close", (480, 120)),), signals=("chat_open",), inventory_closed=True)
+    kept_chat = vws.observe_supply_scene(supply, rd, fr, chat_hide, None, "채팅 입력창", True, "HideoutShrine:1", 6.0)
+    assert kept_chat == chat_hide
+
+    monkeypatch.setattr(vws, "_dialog_rows", lambda *a: ())
+    monkeypatch.setattr(vws, "_generic_npc_leave_point", lambda *a: (667, 456))
+    npc_scene = vws.observe_supply_scene(supply, rd, fr, Scene("hideout", (), inventory_closed=True), None, "", True, "HideoutShrine:1", 7.0)
+    assert npc_scene is not None and npc_scene.screen == "vendor_dialog" and npc_scene.targets == (Target("close", (667, 456)),)
+    rd.close()
+
+    lit_5portal = np.full((576, 960, 3), 82, np.uint8)
+    blue = np.zeros((576, 960), bool)
+    ell = ()
+    for px, py in ((312, 298), (433, 273), (398, 126), (290, 210), (430, 195)):
+        blue[max(0, py - 24):py + 25, max(0, px - 14):px + 15] = True
+    lit_5portal[222:238, 342:380] = 18
+    lit_5portal[226:234, 346:376] = 220
+    assert _safe_device_point(361, 230, ell, blue, lit_5portal) == (361, 230)

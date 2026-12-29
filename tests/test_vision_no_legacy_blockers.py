@@ -24,9 +24,13 @@ def test_reader_read_ignores_legacy_hud_and_menu_detail_strings_but_blocks_pause
         sc_hub = reader.read(frame, "hideout", detail, None, False, False, private_hub=True)
         assert sc_hub is not None and sc_hub.screen == "hideout"
 
-    assert reader.read(frame, "field", "일시정지 메뉴 또는 대화창", None, False, False) is None
-    assert reader.read(frame, "field", "채팅 입력창", None, False, False) is None
-    assert reader.read(frame, "hideout", "일시정지 메뉴 또는 대화창", None, False, False, private_hub=True) is None
+    assert reader.read(frame, "field", "일시정지 메뉴 또는 대화창", None, False, False) is not None
+    chat_field = reader.read(frame, "field", "채팅 입력창", None, False, False)
+    assert chat_field is not None and "chat_open" in chat_field.signals
+    chat_opts = vision_score_scene.options(chat_field, {"move_up": "move_up"})
+    assert all(o.kind not in ("play", "panel") for o in chat_opts)
+    assert any(o.kind == "click" and o.label == "close" and o.point == (480, 120) for o in chat_opts)
+    assert reader.read(frame, "hideout", "일시정지 메뉴 또는 대화창", None, False, False, private_hub=True) is not None
 
 
 def test_score_ui_skips_double_view_ocr_for_normal_clicks_and_keeps_spend_recheck(monkeypatch):

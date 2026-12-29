@@ -428,8 +428,7 @@ def _absolute_rows(reader,frame,box):
     return [dict(r,x=box[0]+r["x"],y=box[1]+r["y"]) for r in reader.region(frame,box,4.)]
 
 
-def _dialog_rows(reader,frame):
-    from .inventory import _dialog_exit_point
+def _dialog_panel_anchor(frame):
     from .vision_score_scene import _glyph
     name = _glyph(38,"0 0 0 7e7911008 400929008 400905008 407905808 7e4105008 4121008 7d391c8 ff0101008 101008 0 0")
     gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
@@ -447,6 +446,32 @@ def _dialog_rows(reader,frame):
         framed=(edges[21:27].max()>=.70 and edges[153:162].max()>=.70
                 and np.count_nonzero(edges[153:162]>=.59)>=2
                 and np.mean(panel[40:141,11:255]<55)>.86)
+    return framed, int(x), int(y)
+
+
+def _generic_npc_leave_point(reader, frame):
+    from .inventory import _dialog_exit_point
+    framed, x, y = _dialog_panel_anchor(frame)
+    if framed:
+        box = x + 55, y + 81, min(960, x + 160), min(576, y + 155)
+        rows = _absolute_rows(reader, frame, box)
+        leave = _unique_point(rows, {"떠나기", "leave"}, (x + 126, y + 138, x + 142, y + 150))
+        if leave:
+            check = [dict(r, x=r["x"] + box[0], y=r["y"] + box[1]) for r in reader.region(frame, box, 3.)]
+            second_leave = _unique_point(check, {"떠나기", "leave"}, box)
+            if second_leave and math.dist(leave, second_leave) <= 3:
+                return leave
+    pt = _dialog_exit_point(frame)
+    if pt is not None:
+        box = max(0, pt[0] - 48), max(0, pt[1] - 18), min(960, pt[0] + 48), min(576, pt[1] + 18)
+        rows = _absolute_rows(reader, frame, box)
+        return _unique_point(rows, {"떠나기", "leave"}, box)
+    return None
+
+
+def _dialog_rows(reader,frame):
+    from .inventory import _dialog_exit_point
+    framed, x, y = _dialog_panel_anchor(frame)
     if framed:
         title = _absolute_rows(reader,frame,(x-9,y-7,x+49,y+22))
         speaker = _unique_point(title,{"도리아니"},(x+13,y+1,x+25,y+14))
@@ -728,7 +753,7 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             supply.zone = ""
         return None if chat else scene
     screen = scene.screen if scene is not None else ""
-    if (screen == "stash" and "non_personal_stash" in scene.signals) or (scene is not None and "workbench_modal" in scene.signals):
+    if (screen == "stash" and "non_personal_stash" in scene.signals) or (scene is not None and ("workbench_modal" in scene.signals or "pause_dismiss" in scene.signals)):
         supply.quote = None
         supply.armed_at = -math.inf
         return scene
@@ -738,6 +763,9 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         if zone!=supply.zone:
             supply._reset()
             supply.zone = zone
+        if scene is not None and screen != "stash" and (
+                "covered_title" in scene.signals or any(t.name == "close" for t in scene.targets)):
+            return scene
         if (screen!="stash" or "personal" not in scene.signals or "covered" in scene.signals
                 or not math.isfinite(captured) or captured<=supply.last_frame):
             return None
@@ -755,7 +783,12 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
                     supply.dialog_at = -math.inf
                     return Scene("vendor_dialog", targets)
             elif rows is None:
-                return Scene("vendor_dialog")
+                leave_pt = _generic_npc_leave_point(reader, frame)
+                return Scene("vendor_dialog", (Target("close", leave_pt),) if leave_pt else ())
+            else:
+                leave_pt = _generic_npc_leave_point(reader, frame)
+                if leave_pt:
+                    return Scene("vendor_dialog", (Target("close", leave_pt),))
         return None
     def purchased():
         close=(475,105) if _combined_shop(reader,frame) else inventory.vendor_close(frame)
@@ -934,7 +967,7 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             if close_pt and not any(t.name == "close" for t in targets):
                 targets = (*targets, Target("close", close_pt))
         return Scene("vendor",targets,signals=(f"supply_lower_tier_{lower}",) if lower else ())
-    if scene is None or screen in ("hideout","vendor_dialog"):
+    if screen == "hideout" or screen == "vendor_dialog" or scene is None:
         rows = _dialog_rows(reader,frame)
         if rows or rows is None:
             targets = supply.observe("vendor_dialog",zone,captured,merchant_confirmed=bool(rows),rows=rows or ())
@@ -943,7 +976,14 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             else:
                 supply.dialog_at = -math.inf
             signals = ("supply_empty_tier",) if (rows and supply.shop_empty(captured) and not any(t.name == "supply_shop" for t in targets)) else ()
+            if not targets:
+                leave_pt = _generic_npc_leave_point(reader, frame)
+                if leave_pt:
+                    targets = (Target("close", leave_pt),)
             return Scene("vendor_dialog",targets,signals=signals)
+        leave_pt = _generic_npc_leave_point(reader, frame)
+        if leave_pt:
+            return Scene("vendor_dialog", (Target("close", leave_pt),))
     if screen == "hideout" and scene.inventory_closed and not detail:
         supply.observe(screen,zone,captured)
         if device_confirmed and not supply.slot_occupied and captured - supply.device_at > 180. and captured - supply.stash_at <= 180.:

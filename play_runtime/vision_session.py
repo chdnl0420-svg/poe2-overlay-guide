@@ -3899,8 +3899,6 @@ def _score_frame_safety(frame):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_inventory_panel_header
     from .vision_score_scene import _close_button, _stash_close, stash_border_only
-    if demo._pause_menu(frame):
-        return "일시정지 메뉴 또는 대화창"
     if demo._chat(frame):
         panels = set(detect_ui_headers(frame).visible_panels)
         if not demo._stash_grid_chat_override(frame, panels):
@@ -3913,6 +3911,23 @@ def _score_frame_safety(frame):
             ):
                 return "채팅 입력창"
     return ""
+
+
+def _in_chat_box(point):
+    return point is not None and point[0] < 350 and 390 <= point[1] <= 475
+
+
+def _score_chat_action_allowed(detail, choice, command=None, point=None, *, covered=False):
+    if detail != "채팅 입력창":
+        return False
+    if covered and choice is not None and choice.kind == "hover" and choice.label == "unread":
+        return True
+    if command in ("press_key", "vision_hold"):
+        return False
+    if choice is not None and choice.kind in ("panel", "play"):
+        return False
+    pt = point if point is not None else (choice.point if choice is not None else None)
+    return pt is not None and not _in_chat_box(pt)
 
 
 def _score_aim_safe(bot,frame,point,right=False,panel_veto=None,*,pool=None,check=None):
@@ -3936,7 +3951,9 @@ def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto=None
     from .vision_score_scene import has_tab_overlay_map
     if guard is None:
         return scene
-    if (scene is None or raw is None or detail in ("일시정지 메뉴 또는 대화창", "채팅 입력창")
+    if (scene is None or raw is None or detail == "일시정지 메뉴 또는 대화창"
+            or "pause_dismiss" in scene.signals
+            or ("chat_open" in scene.signals and "covered" not in scene.signals)
             or scene.screen not in ("field","hideout")
             or (scene.screen=="hideout" and not scene.inventory_closed)):
         guard.reset_streak()
@@ -4358,6 +4375,8 @@ def _play(
                 if cancel.wait(min(0.05, remaining)):
                     raise _cancel_stop(cancel, stop_label, mode_label)
 
+        score_run = None
+
         def check(*, allow_mouse_release=False):
             check_fatal(deep=False)
             if lost.is_set():
@@ -4366,7 +4385,10 @@ def _play(
                     raise _Stop(info[0], code=info[1], category=info[2], detail=info[3])
                 raise _Stop("세션 보호 상태가 변경되어 대기합니다.", code="lost_state", category="guard")
             try:
-                demo._guard()
+                if demo._down(27):
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
+                if score_run is None:
+                    demo._guard()
             except demo._End:
                 if demo._down(27):
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
@@ -4446,7 +4468,8 @@ def _play(
                         if session is not None and not session.cancelled.is_set():
                             session.stop(reason="escape")
                         return
-                    demo._guard()
+                    if score_run is None:
+                        demo._guard()
                 except Exception:
                     release_held_inputs()
                     if demo._down(27):
@@ -4963,10 +4986,13 @@ def _play(
                     raise _Stop("POE2 게임 창 전환을 기다립니다.", code="focus_waiting_unrelated", category="focus")
                 preflight_window_safe(fg[0], fg[1], fg[2])
                 target = fg
-            if _mouse_down() or _modifier_down():
+            if (_mouse_down() if score_run is not None else (_mouse_down() or _modifier_down())):
                 raise _Stop("사용자 입력이 해제되기를 기다립니다.", code="hands_off", category="guard")
             try:
-                demo._guard()
+                if demo._down(27):
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
+                if score_run is None:
+                    demo._guard()
             except demo._End:
                 if demo._down(27):
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
@@ -5242,6 +5268,8 @@ def _play(
                     completed_command = start
                     sent = []
                     wire = getattr(diag, "_walk_wire", None)
+                    covered_stash = "covered" in scene.signals
+                    dismissing_pause = choice is not None and choice.kind == "click" and choice.label == "close" and "pause_dismiss" in scene.signals
                     def fresh():
                         nonlocal after, last_frame, rejection
                         guard()
@@ -5259,6 +5287,15 @@ def _play(
                         score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect), current["captureStart"])
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
+                        if demo._pause_menu(last_frame) and not dismissing_pause:
+                            rejection = "unsafe_screen"
+                            return None
+                        safety_detail = _score_frame_safety(last_frame)
+                        if safety_detail and not _score_chat_action_allowed(
+                            safety_detail, choice, None, choice.point, covered=covered_stash
+                        ):
+                            rejection = "unsafe_screen"
+                            return None
                         return current
 
                     def view():
@@ -5278,8 +5315,14 @@ def _play(
                         if rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
                             rejection = "stale"
                             return False
+                        if demo._pause_menu(last_frame) and not dismissing_pause:
+                            rejection = "unsafe_screen"
+                            return False
                         detail = _score_frame_safety(last_frame)
-                        if detail:
+                        if detail and (
+                            detail != "채팅 입력창"
+                            or not _score_chat_action_allowed(detail, choice, point=choice.point, covered=covered_stash)
+                        ):
                             rejection = "unsafe_screen"
                             return False
                         if not choice.point:
@@ -5300,6 +5343,15 @@ def _play(
                             rejection = "stale"
                             return {"ok": False, "vetoed": "stale"}
                         verify_worker_and_read_seq(require_unchanged=True)
+                        if demo._pause_menu(last_frame) and not dismissing_pause:
+                            rejection = "unsafe_screen"
+                            return {"ok": False, "vetoed": "unsafe_screen"}
+                        safety_detail = _score_frame_safety(last_frame)
+                        if safety_detail and not _score_chat_action_allowed(
+                            safety_detail, choice, command, choice.point, covered=covered_stash
+                        ):
+                            rejection = "unsafe_screen"
+                            return {"ok": False, "vetoed": "unsafe_screen"}
                         m4 = command == "click" and params.get("button") == "x1"
                         begin = time.monotonic()
                         if command != "mouse_curve":

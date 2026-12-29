@@ -469,6 +469,16 @@ _ATLAS_DIALOG_BLOCK_WORDS = (
     "취소", "수락", "거부", "아니오", "아니요",
     "환불", "삭제", "파괴", "재설정", "초기화", "종료", "계속",
 )
+_PAUSE_FORBIDDEN_WORDS = (
+    "파괴", "삭제", "환불", "초기화", "재설정", "종료", "바탕화면", "로그아웃", "캐릭터선택",
+    "destroy", "delete", "refund", "respec", "exit", "logout",
+)
+_PAUSE_SAFE_BUTTON_WORDS = (
+    "취소", "아니오", "아니요", "돌아가기", "닫기", "cancel", "no", "back", "close", "resume",
+)
+_PAUSE_CONFIRM_WORDS = (
+    "확인", "예", "수락", "계속", "적용", "ok", "yes", "accept", "confirm", "apply",
+)
 _ATLAS_TOOLTIP_WORDS = (
     "할당", "미할당", "패시브", "노드", "아틀라스",
     "효과", "확률", "증가", "소환", "기원", "기운", "스킬",
@@ -479,11 +489,13 @@ _ATLAS_OCR_LOCK = threading.Lock()
 _ATLAS_OCR_READER = None
 
 
-def _has_atlas_button_rect(frame, top_y, bottom_y):
+def _atlas_button_rects(frame, top_y, bottom_y):
     if bottom_y - top_y < 16:
-        return False
-    roi = frame[max(0, top_y):min(frame.shape[0], bottom_y + 1), 380:580].max(axis=2).astype(np.int16)
+        return ()
+    y0 = max(0, top_y)
+    roi = frame[y0:min(frame.shape[0], bottom_y + 1), 380:580].max(axis=2).astype(np.int16)
     h, w = roi.shape
+    rects = []
     for y1 in range(1, h - 13):
         t_on = (roi[y1] - roi[y1 - 1]) > 10
         if t_on.sum() < 24:
@@ -503,8 +515,14 @@ def _has_atlas_button_rect(frame, top_y, bottom_y):
                 left_closed = c0 > 1 and (np.abs(roi[y1:y2 + 1, c0] - roi[y1:y2 + 1, c0 - 1]) > 10).mean() >= .7
                 right_closed = c1 < w - 1 and (np.abs(roi[y1:y2 + 1, c1 - 1] - roi[y1:y2 + 1, c1]) > 10).mean() >= .7
                 if left_closed and right_closed:
-                    return True
-    return False
+                    rect = (380 + int(c0), y0 + int(y1), 380 + int(c1), y0 + int(y2) + 1)
+                    if not any(abs(r[0] - rect[0]) <= 8 and abs(r[1] - rect[1]) <= 8 and abs(r[2] - rect[2]) <= 8 for r in rects):
+                        rects.append(rect)
+    return tuple(sorted(rects, key=lambda r: (r[0], r[1])))
+
+
+def _has_atlas_button_rect(frame, top_y, bottom_y):
+    return bool(_atlas_button_rects(frame, top_y, bottom_y))
 
 
 def _atlas_box_x_bounds(frame, top_y, bottom_y):
@@ -626,7 +644,47 @@ def _is_atlas_tooltip_box(frame, down, flat, lines, top, bottom, ocr_cache=None)
     return False
 
 
-def _pause_menu(frame):
+def _has_pause_forbidden_words(texts):
+    compact = "".join(" ".join(texts).lower().split())
+    return any(w in compact for w in _PAUSE_FORBIDDEN_WORDS)
+
+
+def _button_ocr_text(frame, rect):
+    global _ATLAS_OCR_READER
+    from .vision_score_scene import Reader
+    x0, y0, x1, y1 = rect
+    with _ATLAS_OCR_LOCK:
+        try:
+            if _ATLAS_OCR_READER is None:
+                _ATLAS_OCR_READER = Reader()
+            rows = _ATLAS_OCR_READER.region(
+                frame,
+                (max(0, x0 - 2), max(0, y0 - 2), min(frame.shape[1], x1 + 2), min(frame.shape[0], y1 + 2)),
+                4.,
+            )
+            return "".join("".join(r.get("text", "").lower().split()) for r in rows)
+        except Exception:
+            return ""
+
+
+def _safe_dialog_dismiss_point(frame, top_y, ext_bot):
+    rects = _atlas_button_rects(frame, top_y, ext_bot)
+    for rect in rects:
+        compact = _button_ocr_text(frame, rect)
+        if not compact:
+            continue
+        if any(w in compact for w in _PAUSE_FORBIDDEN_WORDS) or any(w in compact for w in _PAUSE_CONFIRM_WORDS):
+            continue
+        if any(w in compact for w in _PAUSE_SAFE_BUTTON_WORDS):
+            return (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+    from .vision_score_scene import _close_button
+    close_pt = _close_button(frame, (320, max(6, top_y - 16), 650, min(560, top_y + 28)))
+    if close_pt is not None:
+        return close_pt
+    return None
+
+
+def _pause_menu_info(frame):
     menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
     edges = np.diff(menu, axis=0)
     # Opposite transitions on textured ground must never add up to a line.
@@ -640,37 +698,40 @@ def _pause_menu(frame):
         if flat[max(0, y-2):y+4].any() and (not borders or y - borders[-1] > 3):
             borders.append(y)
     if len(borders) >= 6 and up.sum() >= 3 and down.sum() >= 3 and flat.mean() >= .35:
-        return True
-    atlas_panel = None
-    modal = None
+        pair = None
+        for d in np.flatnonzero(down):
+            if d > borders[0] + 6:
+                break
+            u = next((int(v) for v in np.flatnonzero(up) if 10 <= v - d <= 36), None)
+            if u is not None:
+                pair = (int(d), u)
+                break
+        if pair is None:
+            pair = next(((int(a), int(b)) for a, b in zip(borders, borders[1:]) if 10 <= b - a <= 36), None)
+        cy = 118 + ((pair[0] + pair[1]) // 2 if pair is not None else borders[0] + 10)
+        return True, (480, min(560, max(12, int(cy))))
     ocr_cache = {}
     for top in np.flatnonzero(down):
         for bottom in np.flatnonzero(up[top+38:]) + top + 38:
             if flat[top+1:bottom+1].mean() >= .65:
-                if atlas_panel is None:
-                    from .vision_atlas_mapping import _detect_atlas_top_chrome
-                    from .vision_score_scene import _close_button, workbench_modal_close
-                    atlas_panel = bool(_detect_atlas_top_chrome(frame, frame.shape[0], frame.shape[1])
-                                       and _close_button(frame, (585, 5, 632, 43)))
-                if atlas_panel and _is_atlas_tooltip_box(frame, down, flat, lines, top, bottom, ocr_cache):
+                top_y = 118 + top
+                bottom_y = 118 + bottom
+                ext_bot = min(frame.shape[0] - 1, bottom_y + 48)
+                if not _has_atlas_button_rect(frame, top_y, ext_bot):
                     continue
-                if modal is None:
-                    modal = workbench_modal_close(frame) or False
-                inner = frame[118 + top + 2:118 + bottom - 1, 408:552].max(axis=2)
-                if (modal and modal[0] + 20 >= 408 and modal[0] - 280 <= 552
-                        and not _has_atlas_button_rect(
-                            frame, 118 + top, min(frame.shape[0] - 1, 118 + bottom + 48)
-                        )
-                        and ((modal[1] - 6 <= 118 + top <= modal[1] + 28
-                              and 118 + bottom <= modal[1] + 125
-                              and bottom - top <= 64)
-                             or (modal[1] - 6 <= 118 + top <= modal[1] + 64
-                                 and 118 + bottom <= modal[1] + 240
-                                 and int((inner > 120).sum()) < 24
-                                 and int(((inner[:, 12:-12] > 85).sum(axis=1) >= 10).sum()) < 6))):
-                    continue
-                return True
-    return False
+                bounds = _atlas_box_x_bounds(frame, top_y, bottom_y)
+                texts = _atlas_box_ocr_text(frame, top_y, bottom_y, ocr_cache, bounds=bounds)
+                if texts and _has_pause_forbidden_words(texts):
+                    return True, _safe_dialog_dismiss_point(frame, top_y, ext_bot)
+    return False, None
+
+
+def _pause_menu(frame):
+    return _pause_menu_info(frame)[0]
+
+
+def _pause_dismiss_point(frame):
+    return _pause_menu_info(frame)[1]
 
 
 def _rearm_count(stable, actions):

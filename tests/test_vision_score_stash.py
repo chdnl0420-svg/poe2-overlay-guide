@@ -33,10 +33,16 @@ def test_identify_map_tab_but_do_not_transfer_before_tier_verification(monkeypat
 def test_stash_title_must_be_unambiguous(monkeypatch,title):
     reader=Reader()
     monkeypatch.setattr(reader,"region",lambda frame,box,scale:[{"text":title}])
-    assert reader.stash(stash_frame(), None) is None
+    st = reader.stash(stash_frame(), None)
+    assert st is not None and st.screen == "stash" and "non_personal_stash" in st.signals
+    assert st.targets == (Target("close",(325,35)),)
+    assert not any(o.kind == "transfer" for o in options(st, ()))
     scene = reader.read(stash_frame(),"hideout","메뉴 또는 패널",None,False,False,
                         private_hub=False)
-    assert scene is None or scene.screen != "stash"
+    assert scene is None or scene.screen != "stash" or (
+        scene.targets == (Target("close",(943,35)),)
+        and not any(o.kind == "transfer" for o in options(scene, ()))
+    )
 
 
 def test_atlas_can_be_closed_even_if_no_identified_stones(monkeypatch):
@@ -61,7 +67,8 @@ def test_covered_world_title_only_offers_hover_to_reveal_the_map(monkeypatch):
     assert scene.screen == "atlas" and scene.targets == (Target("unread",(600,15)),)
     assert scene.signals == ("covered_title",)
     assert {o.kind for o in options(scene, ("move_up",))} == {"hover","wait"}
-    assert reader.read(frame,"hideout","채팅 입력창",None,False,False,private_hub=True) is None
+    chat_covered = reader.read(frame,"hideout","채팅 입력창",None,False,False,private_hub=True)
+    assert chat_covered is not None and chat_covered.screen == "atlas" and "chat_open" in chat_covered.signals
     for kind in ("hideout","town"):
         other = reader.read(frame,kind,"",(403,75),False,False,private_hub=False)
         assert other is None or other.screen != "atlas"
@@ -83,7 +90,9 @@ def test_inventory_left_open_after_atlas_has_only_a_verified_close_button(monkey
     assert {o.kind for o in options(scene,())} == {"wait","click"}
     assert all(not o.point or o.point[1] < 60 for o in options(scene,()))
     monkeypatch.setattr(reader,"region",lambda *a: [{"text":"설정"}])
-    assert reader.stash(frame,None) is None
+    inv_only = reader.stash(frame,None)
+    assert inv_only and inv_only.targets == (Target("close",(943,35)),)
+    assert {o.kind for o in options(inv_only,())} == {"wait","click"}
 
 
 def test_typo_with_verified_inventory_header_can_only_close_and_never_transfer(monkeypatch):
@@ -91,9 +100,13 @@ def test_typo_with_verified_inventory_header_can_only_close_and_never_transfer(m
     reader=Reader()
     frame=stash_frame()
     monkeypatch.setattr(reader,"region",lambda *a: [{"text":"소지품상"}])
-    assert reader.stash(frame,None) is None
+    s1 = reader.stash(frame,None)
+    assert s1 and s1.targets == (Target("close",(325,35)),)
+    assert not any(o.kind == "transfer" for o in options(s1,()))
     monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *a, **kw: True)
-    assert reader.stash(frame,None) is None
+    s2 = reader.stash(frame,None)
+    assert s2 and s2.targets == (Target("close",(325,35)),)
+    assert not any(o.kind == "transfer" for o in options(s2,()))
     frame[:,:480]=0
     assert reader.stash(frame,None).targets == (Target("close",(943,35)),)
 
@@ -343,16 +356,19 @@ def test_covered_stash_title_only_exposes_hover_after_inventory_search_and_borde
     monkeypatch.setattr(reader,"region",region)
     def read(private=True):
         return reader.read(f,"hideout","채팅 입력창",None,False,False,private_hub=private)
-    assert read(False) is None
+    non_priv = read(False)
+    assert non_priv is None or (non_priv.targets == (Target("close",(943,35)),) and {o.kind for o in options(non_priv,("move_up","mouse_right"))} == {"click","wait"})
     scene=read()
     assert scene is not None and scene.screen=="stash" and "personal" not in scene.signals
     assert {o.kind for o in options(scene,("move_up","mouse_right"))}=={"hover","wait"}
     assert scene.targets[0].point[1]>435
     f[420:422,10:346]=155
-    assert read() is None
+    s_border = read()
+    assert s_border is None or (s_border.targets == (Target("close",(943,35)),) and not any(o.kind in ("hover","transfer") for o in options(s_border,())))
     f[420:422]=0
     text="채팅 입력창"
-    assert read() is None
+    s_chat = read()
+    assert s_chat is None or (s_chat.targets == (Target("close",(943,35)),) and not any(o.kind in ("hover","transfer") for o in options(s_chat,())))
 
 
 def test_stash_bevel_with_separate_dim_sidebar_does_not_match_a_chat_box():

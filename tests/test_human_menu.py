@@ -48,7 +48,7 @@ class HumanMenu(unittest.TestCase):
         self.menu[:] = 25
         self.menu[[30, 170]] = 130
         self.menu[65:85, 20:120:3] = 170
-        self.assertTrue(demo._pause_menu(self.frame))
+        self.assertFalse(demo._pause_menu(self.frame))
 
     @patch("play_runtime.vision_io_core.death_banner", return_value=False)
     @patch("ui_header_detector.detect_ui_headers")

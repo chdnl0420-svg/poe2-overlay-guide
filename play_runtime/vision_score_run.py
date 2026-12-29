@@ -83,6 +83,10 @@ class Offer:
     offset: tuple | None = None
 
 
+def _in_forbidden_ui(signals):
+    return "pause_dismiss" in signals or "unknown_panel" in signals or ("chat_open" in signals and "covered" not in signals)
+
+
 class ScoreRun:
     def __init__(self, root, encoder, session):
         folder = Path(root) / "score_rl"
@@ -1312,7 +1316,7 @@ class ScoreRun:
                 and not activating_now and "activated" not in self.book.stages):
             self._clear_valid_portal()
         supply = (scene.screen=="hideout" and self.is_private_hub(scene, zone)
-                  and "workbench_modal" not in scene.signals
+                  and "workbench_modal" not in scene.signals and not _in_forbidden_ui(scene.signals)
                   and {"supply_check_device","supply_seek_vendor","supply_empty_tier","supply_empty_t1"}.isdisjoint(scene.signals)
                   and "activated" not in self.book.stages
                   and self.needs_supply
@@ -1321,7 +1325,7 @@ class ScoreRun:
             scene = replace(scene,offset=scene.supply_offset)
         device_goal = (scene.screen == "hideout" and self.is_private_hub(scene, zone)
                        and not supply and "supply_seek_vendor" not in scene.signals
-                       and "workbench_modal" not in scene.signals
+                       and "workbench_modal" not in scene.signals and not _in_forbidden_ui(scene.signals)
                        and ("supply_check_device" in scene.signals
                             or not {"supply_empty_tier", "supply_empty_t1"}.isdisjoint(scene.signals)
                             or (self.book.supplied and "activated" not in self.book.stages)))
@@ -1330,7 +1334,7 @@ class ScoreRun:
                else zone+"/device" if device_goal
                else zone)
         if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
-                and "workbench_modal" not in scene.signals
+                and "workbench_modal" not in scene.signals and not _in_forbidden_ui(scene.signals)
                 and (("activated" in self.book.stages and self.book.slot_tier==self.book.desired_tier)
                      or (not stale_portal and not self._stale_portal_state()
                          and (self._valid_portal_zone == zone
@@ -1342,7 +1346,7 @@ class ScoreRun:
                 scene=replace(scene,offset=offset)
                 key=zone+"/entry"
         if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
-                and "workbench_modal" not in scene.signals
+                and "workbench_modal" not in scene.signals and not _in_forbidden_ui(scene.signals)
                 and not {"supply_empty_tier", "supply_empty_t1"}.isdisjoint(scene.signals)
                 and scene.offset is None and key == zone + "/device"):
             scene = replace(scene, offset=(12, -210))
@@ -1840,6 +1844,12 @@ class ScoreRun:
                     and (unsupplied_device or activating_device)
                     and scene.screen in ("hideout", "atlas") and not self.rewards):
                 self.rewards["interface_waste"] = -.35
+            before_forbidden = _in_forbidden_ui(previous.signals)
+            after_forbidden = _in_forbidden_ui(scene.signals)
+            if (not terminal and after_forbidden and previous.offered > 1
+                    and ((not before_forbidden and previous.action.kind != "wait")
+                         or (before_forbidden and not (previous.action.kind == "click" and previous.action.label == "close")))):
+                self.rewards["forbidden_action"] = -2.75
             if (not terminal and previous.screen in self.interface.screens and scene.screen in self.interface.screens
                     and not self.rewards and previous.offered > 1):
                 before = previous.screen, frozenset(previous.signals), sorted(previous.targets)
@@ -1858,14 +1868,16 @@ class ScoreRun:
                 self._previous_ui = before
             else:
                 self._previous_ui = None
-            if not terminal and scene.screen=="hideout" and not self.rewards.keys()-{"delay","approach"}:
+            if (not terminal and scene.screen=="hideout"
+                    and not _in_forbidden_ui(previous.signals) and not _in_forbidden_ui(scene.signals)
+                    and not self.rewards.keys()-{"delay","approach"}):
                 self._score_hub_motion(previous,scene,zone,captured,allow_recovery=self._hub_allow_recovery)
             else:
                 self._hub_delay=None
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:
-                bootstrap_blocked = terminal or bool({"interface_waste", "repeat_view"}.intersection(self.rewards))
+                bootstrap_blocked = terminal or bool({"interface_waste", "repeat_view", "forbidden_action"}.intersection(self.rewards))
                 total_reward = sum(self.rewards.values())
                 if bootstrap_blocked and not terminal and total_reward < 0.:
                     q_cur = float(self.policy.values(previous.state, [previous.vector])[0])
@@ -1904,8 +1916,9 @@ class ScoreRun:
             adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
         elif (scene.screen in self.interface.screens and (
                 scene.screen != "hideout"
-                or not {"stale_portal", "workbench_modal", "bag_unmarked", "supply_seek_vendor",
-                        "supply_empty_tier", "supply_empty_t1", "atlas_checked"}.isdisjoint(scene.signals))) or (
+                or not {"stale_portal", "workbench_modal", "pause_dismiss", "unknown_panel", "chat_open", "bag_unmarked",
+                        "supply_seek_vendor", "supply_empty_tier", "supply_empty_t1",
+                        "atlas_checked"}.isdisjoint(scene.signals))) or (
                 scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
                 and not scene.bars and "boss_visible" not in scene.signals):
             ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)

@@ -418,7 +418,7 @@ _DIRECTIONS = ((), ("move_up",), ("move_down",), ("move_left",), ("move_right",)
                ("move_up", "move_left"), ("move_up", "move_right"),
                ("move_down", "move_left"), ("move_down", "move_right"))
 _ALLOWED = {
-    "field": {"button", "ring", "ladder", "loot"},
+    "field": {"button", "ring", "ladder", "loot", "close"},
     "town": {"waypoint", "ring", "hideout", "close"},
     "hideout": {"device", "ring", "stash", "waypoint", "supply_vendor", "close"},
     "vendor_dialog": {"supply_shop", "close"},
@@ -456,15 +456,22 @@ def aim_relation(option,bars):
 
 
 def options(scene, bound):
+    chat_open = "chat_open" in scene.signals
+    dismiss_only = "pause_dismiss" in scene.signals
     choices = [Option("wait")]
-    if scene.screen in ("field","hideout") and "tab_map_closed" in scene.signals:
+    if not chat_open and not dismiss_only and scene.screen in ("field","hideout") and "tab_map_closed" in scene.signals:
         choices.append(Option("panel",label="open_tab_map"))
-    if scene.screen=="hideout" and "atlas_check_available" in scene.signals:
+    if not chat_open and not dismiss_only and scene.screen=="hideout" and "atlas_check_available" in scene.signals:
         choices.append(Option("panel",label="open_atlas_tree"))
-    if scene.screen=="atlas_tree" and "atlas_close_ready" in scene.signals:
+    if not chat_open and not dismiss_only and scene.screen=="atlas_tree" and "atlas_close_ready" in scene.signals:
         choices.append(Option("panel",label="close_atlas_tree"))
     for t in scene.targets:
         x, y = t.point
+        if chat_open and "covered" not in scene.signals:
+            if t.name != "close" or (x < 350 and 390 <= y <= 475):
+                continue
+        if dismiss_only and t.name != "close":
+            continue
         if t.name not in _ALLOWED.get(scene.screen, ()):
             continue
         if not (12 <= x <= 947 and 12 <= y <= 563):
@@ -476,15 +483,16 @@ def options(scene, bound):
                     and 65 <= x < 895 and 60 <= y < 435)
         vendor_plate = (scene.inventory_closed and scene.screen == "hideout"
                         and t.name == "supply_vendor" and 65 <= x <= 890 and 45 <= y <= 435)
+        wb_modal = (scene.inventory_closed and ("workbench_modal" in scene.signals or dismiss_only) and t.name == "close") or (chat_open and "covered" not in scene.signals and t.name == "close")
         inventory_close = scene.screen == "stash" and t.name == "close" and 929 <= x < 953 and 23 <= y < 54
         field_ring = scene.screen == "field" and scene.inventory_closed and t.name in ("ring", "ladder")
-        if not (field_ring or sidebar or landmark or vendor_plate or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
+        if not (field_ring or sidebar or landmark or vendor_plate or wb_modal or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "buy_t1": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
         if kind == "click":
             choices.append(Option(kind, point=(x, y), label=t.name, duration=2.2))
-    if scene.screen not in ("field", "town", "hideout"):
+    if chat_open or dismiss_only or scene.screen not in ("field", "town", "hideout"):
         return choices
     moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
     choices.extend(Option("play", m) for m in moves if m)
@@ -851,6 +859,21 @@ def _has_workbench_chrome(frame, cx, cy):
     return float(np.percentile(hdr, 90)) >= 95. and float(np.median(body)) < 60. and float((body < 60).mean()) >= .65
 
 
+def _has_workbench_title_box(rows):
+    kept = []
+    for r in rows:
+        part = "".join(re.findall(r"[가-힣a-z0-9]", r.get("text", "").lower()))
+        if r.get("w", 0) >= 14 and len(part) > 1 and 8 <= r.get("h", 0) <= 22:
+            kept.append(r)
+    if not kept:
+        return False
+    if len(kept) == 1:
+        return kept[0].get("w", 0) >= 28
+    top_y = min(r.get("y", 0) + r.get("h", 0) / 2. for r in kept)
+    same_line = [r for r in kept if abs((r.get("y", 0) + r.get("h", 0) / 2.) - top_y) <= 6.]
+    return sum(r.get("w", 0) for r in same_line) >= 28
+
+
 def workbench_modal_close(frame, reader=None):
     if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
         return None
@@ -859,34 +882,22 @@ def workbench_modal_close(frame, reader=None):
     red_mask = ((r - b > 40) & (r - g > 30) & (r >= 115)).astype(np.uint8)
     red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     n, _, stats, centroids = cv2.connectedComponentsWithStats(red_mask)
-    candidates = []
     for i in range(1, n):
         _, _, w, h, area = stats[i]
         if not (4 <= w <= 22 and 4 <= h <= 22 and 12 <= area <= 260):
             continue
         cx, cy = round(320 + float(centroids[i][0])), round(80 + float(centroids[i][1]))
         pt = _close_button(frame, (max(8, cx - 6), max(80, cy - 6), min(952, cx + 7), min(400, cy + 7)), max_y=400)
-        if pt is not None and _has_workbench_chrome(frame, pt[0], pt[1]):
-            candidates.append(pt)
-    if not candidates:
-        return None
-    candidates = list(dict.fromkeys(candidates))
-    global _WORKBENCH_READER
-    if reader is None:
-        with _WORKBENCH_LOCK:
-            if _WORKBENCH_READER is None:
-                _WORKBENCH_READER = Reader()
-            reader = _WORKBENCH_READER
-    for cx, cy in candidates:
-        probes = (
-            ((max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 4.),
-            ((max(0, cx - 190), max(0, cy - 12), cx - 16, cy + 12), 4.),
-            ((max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 5.),
-            ((max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 3.),
-        )
-        for box, scale in probes:
-            if box[2] - box[0] >= 40 and _is_workbench_title(reader.region(frame, box, scale)):
-                return cx, cy
+        if pt is None or not _has_workbench_chrome(frame, pt[0], pt[1]):
+            continue
+        patch = frame[max(0, pt[1] - 7):pt[1] + 8, max(0, pt[0] - 7):pt[0] + 8].astype(np.int16)
+        if np.count_nonzero(patch[:, :, 2] - patch[:, :, 1] > 60) < 18:
+            continue
+        if reader is not None:
+            box = (max(0, pt[0] - 260), max(0, pt[1] - 18), max(1, pt[0] - 16), min(576, pt[1] + 18))
+            if not any(_has_workbench_title_box(reader.region(frame, box, s)) for s in (2., 4.)):
+                continue
+        return pt
     return None
 
 
@@ -1053,7 +1064,9 @@ def _portal_avoid_ellipses(frame, ellipses, blue, mask):
 def _dark_portal_void(px, py, blue, frame):
     if frame is None or blue is None:
         return False
-    if frame[max(0, py - 6):py + 7, max(0, px - 6):px + 7].max(axis=2).mean() >= 55.:
+    h, w = frame.shape[:2]
+    patch = frame[max(0, py - 16):min(h, py + 17), max(0, px - 16):min(w, px + 17)]
+    if patch.size == 0 or patch.max(axis=2).mean() >= 55.:
         return False
     sides = (
         (np.count_nonzero(blue[max(0, py - 16):py + 16, max(0, px - 56):max(0, px - 16)]) >= 8)
@@ -1554,18 +1567,17 @@ class Reader:
             self._bag_tiers.update(bag_tiers)
 
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None):
-        if detail == "일시정지 메뉴 또는 대화창":
-            return None
-        if detail == "채팅 입력창":
-            if kind == "hideout" and private_hub:
-                from .vision_atlas_mapping import _detect_inventory_panel_header
-                if _detect_inventory_panel_header(frame,576,960,client_y=True):
-                    close = _stash_close(frame)
-                    if not close:
-                        return self.covered_stash(frame)
-                    if stash_border_only(frame,close):
-                        return self.stash(frame,cursor)
-            return None
+        chat_open = detail == "채팅 입력창"
+        scene = self._read_scene(frame, kind, cursor, atlas, poll_banner, private_hub=private_hub, map_pool=map_pool, chat_open=chat_open)
+        if chat_open and scene is not None:
+            signals = scene.signals if "chat_open" in scene.signals else scene.signals + ("chat_open",)
+            targets = scene.targets
+            if "covered" not in signals and not any(t.name == "close" for t in targets):
+                targets = targets + (Target("close", (480, 120)),)
+            return replace(scene, targets=targets, signals=signals)
+        return scene
+
+    def _read_scene(self, frame, kind, cursor, atlas, poll_banner, *, private_hub=False, map_pool=None, chat_open=False):
         if (kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
@@ -1580,6 +1592,12 @@ class Reader:
                     if 430 < p[0] < 542 and 414 < p[1] < 445:
                         return Scene("death", (Target("revive", p),))
                 return None
+        from . import demo_recording as demo
+        is_pause, dismiss = demo._pause_menu_info(frame)
+        if is_pause:
+            scr = "hideout" if kind == "hideout" else "town" if kind == "town" else "field"
+            targets = (Target("close", dismiss),) if dismiss is not None else ()
+            return Scene(scr, targets, signals=("pause_dismiss",), inventory_closed=True)
         if kind in ("town", "hideout"):
             from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
             top_chrome = _detect_atlas_top_chrome(frame, 576, 960)
@@ -1607,10 +1625,22 @@ class Reader:
                     if len(tab) == 1 and "".join(tab[0]["text"].lower().split()) in ("엔드게임","endgame"):
                         return Scene("atlas",(Target("unread",close),),signals=("covered_title",))
             if top_chrome:
+                close = _close_button(frame, (585, 5, 632, 43)) or _close_button(frame, (929, 23, 953, 54))
+                if close:
+                    inv_open = any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True))
+                    return Scene("stash", (Target("close", close),), signals=("non_personal_stash", "unknown_panel"),
+                                 inventory_closed=not inv_open)
                 return None
             if any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
                 if private_hub and kind == "hideout":
+                    if chat_open and not _stash_close(frame) and _detect_inventory_panel_header(frame, 576, 960, client_y=True):
+                        covered = self.covered_stash(frame)
+                        if covered is not None:
+                            return covered
                     return self.stash(frame,cursor)
+                inv_close = _close_button(frame, (929, 23, 953, 54))
+                if inv_close:
+                    return Scene("stash", (Target("close", inv_close),), signals=("inventory_only",))
                 return None
             workbench_close = workbench_modal_close(frame, self)
             if workbench_close is not None:
@@ -1728,17 +1758,14 @@ class Reader:
         if not inv_ok:
             if not (close and stash_border_only(frame, close)
                     and _detect_inventory_panel_header(frame, 576, 960, client_y=True)):
-                return None
+                return Scene("stash", (Target("close", close or inventory_close),),
+                             signals=("non_personal_stash" if close else "inventory_only",))
         if not close:
             return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
         titles = self.region(frame,(98,18,248,53),4.)
         title_text = "".join("".join(r["text"].split()) for r in titles)
         if len(titles) != 1 or title_text != "보관함":
-            if (stash_border_only(frame, close)
-                    or any(token in title_text.lower() for token in ("길드", "기드", "골드", "유물", "guild", "relic"))
-                    or (len(titles) > 1 and "보관" in title_text)):
-                return Scene("stash", (Target("close", close),), signals=("non_personal_stash",))
-            return None
+            return Scene("stash", (Target("close", close),), signals=("non_personal_stash",))
         targets = [Target("close",close)]
         if self.frame is frame:
             bag_stones = stamped_cells(self.original)
@@ -2026,11 +2053,7 @@ class Reader:
                 continue
             rows = self.region(frame,(x-25,y-10,x+25,y+10),4.)
             text = "".join("".join(r["text"].split()) for r in rows)
-            if re.fullmatch(r"\W*지도장[치차]\W*", text):
-                if "차" in text and not re.fullmatch(
-                        r"\W*지도장치\W*",
-                        "".join("".join(r["text"].split()) for r in self.region(frame, (x-25, y-10, x+25, y+10), 3.))):
-                    continue
+            if re.fullmatch(r"\W*지도장[치차지][1|!Il]?\W*", text):
                 if all(abs(x - dx) > 24 or abs(y - dy) > 12 for dx, dy in seen_devices):
                     seen_devices.append((x, y))
                     if ellipses is None:
