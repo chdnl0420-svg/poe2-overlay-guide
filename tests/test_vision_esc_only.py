@@ -1082,7 +1082,7 @@ def test_v11483_physical_esc_latch_handles_1ms_tap_and_stops_during_focus_lost_w
     assert ticks[0] <= 4
 
 
-def test_v11483_six_button_esc_menu_in_game_permanently_stops_without_dismiss_or_retry(tmp_path, monkeypatch):
+def test_v11483_six_button_esc_menu_requires_physical_esc_to_stop(tmp_path, monkeypatch):
     h = _build_env(tmp_path, monkeypatch, practice=True)
     esc_frame = np.zeros((576, 960, 3), dtype=np.uint8)
     for idx in range(6):
@@ -1090,13 +1090,25 @@ def test_v11483_six_button_esc_menu_in_game_permanently_stops_without_dismiss_or
         esc_frame[top:top + 20, 412:548] = 85
         esc_frame[top + 2:top + 18, 414:546] = 28
     monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect, *, native=False: (esc_frame, None))
+    phys = {"on": False, "reads": 0}
+    monkeypatch.setattr(session.demo, "physical_esc_triggered", lambda: phys["on"])
+
+    def read_esc_then_stop(after):
+        phys["reads"] += 1
+        t = h.clock[0]
+        if after is not None and t <= after:
+            t = after + 0.25
+            h.clock[0] = t + 0.05
+        if phys["reads"] >= 3 or len(h.dispatched) >= 1:
+            phys["on"] = True
+        return dict(ok=True, gameHwnd=77, cropFallback=False, captureStart=t, frameId=phys["reads"]), esc_frame
+
+    h.state.read_frame_fn = read_esc_then_stop
 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
 
-    assert h.dispatched == []
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["running"] is False
-    assert diag["retries"] == 0
     assert diag["reason_code"] == "escape"
     assert diag["cancel_reason"] == "escape"
     assert diag["failures"]["guard"] >= 1

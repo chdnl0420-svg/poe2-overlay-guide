@@ -2075,6 +2075,38 @@ class ScoreRun:
                     and (unsupplied_device or activating_device)
                     and scene.screen in ("hideout", "atlas") and not self.rewards):
                 self.rewards["interface_waste"] = -.35
+            if (not terminal and previous.screen == "atlas" and previous.zone == self.book.private_hub
+                    and previous.offered > 1
+                    and "travel_only" not in previous.signals
+                    and "tier_incompatible" not in previous.signals):
+                lost_atlas_setup = (
+                    scene.screen != "atlas"
+                    or ("selected" not in scene.signals and "occupied" not in scene.signals)
+                )
+                if ({"selected", "slot_empty"}.issubset(previous.signals)
+                        and "stone" in previous.targets
+                        and "bag_tier_mismatch" not in previous.signals):
+                    if previous.action.kind == "click" and previous.action.label == "close" and lost_atlas_setup:
+                        self.rewards["setup_lost"] = min(self.rewards.get("setup_lost", 0.), -2.25)
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
+                    elif (previous.action.kind == "wait"
+                          and scene.screen == "atlas"
+                          and {"selected", "slot_empty"}.issubset(scene.signals)
+                          and any(t.name == "stone" for t in scene.targets)):
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -0.85)
+                    elif (previous.action.kind == "transfer" and previous.action.label == "stone"
+                          and {"occupied", "inserted"}.intersection(scene.signals)):
+                        self.rewards["inserted"] = max(self.rewards.get("inserted", 0.), 0.75)
+                elif ({"selected", "occupied"}.issubset(previous.signals)
+                      and "activate" in previous.targets):
+                    if previous.action.kind == "click" and previous.action.label == "close" and lost_atlas_setup:
+                        self.rewards["setup_lost"] = min(self.rewards.get("setup_lost", 0.), -2.25)
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
+                    elif (previous.action.kind == "wait"
+                          and scene.screen == "atlas"
+                          and {"selected", "occupied"}.issubset(scene.signals)
+                          and any(t.name == "activate" for t in scene.targets)):
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -0.85)
             before_forbidden = _in_forbidden_ui(previous.signals)
             after_forbidden = _in_forbidden_ui(scene.signals)
             if (not terminal and after_forbidden and previous.offered > 1

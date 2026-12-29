@@ -72,6 +72,8 @@ def validate_click_point_safety(
         return False, "destroy_confirm_open"
     if not (0.02 <= float(norm_x) <= 0.98 and 0.02 <= float(norm_y) <= 0.98):
         return False, "click_out_of_bounds"
+    if float(norm_x) <= (80.0 / 960.0) and float(norm_y) <= (45.0 / 576.0):
+        return False, "system_menu_zone_blocked"
     if is_point_in_equipped_danger_zone(norm_x, norm_y, anchors):
         return False, "equipped_danger_zone_blocked"
     return True, "ok"

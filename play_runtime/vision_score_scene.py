@@ -477,6 +477,8 @@ def options(scene, bound):
             continue
         if not (12 <= x <= 947 and 12 <= y <= 563):
             continue
+        if x <= 80 and y <= 45:
+            continue
         sidebar = (scene.screen == "waypoint" and t.name in ("hideout", "unread")
                    and 903 <= x <= 947 and 84 <= y <= 443)
         landmark = (scene.inventory_closed and scene.screen in ("hideout","town")
@@ -505,10 +507,10 @@ def options(scene, bound):
         targets = tuple(dict.fromkeys(targets))
         if isinstance(bound,dict) and bound.get("mouse_left")=="Freezing_Mark":
             for x,y in targets:
-                if 12 <= x <= 947 and 12 <= y <= 563:
+                if 12 <= x <= 947 and 12 <= y <= 563 and not (x <= 80 and y <= 45):
                     choices.append(Option("play",("mouse_left",),(x,y)))
         projected = dict.fromkeys(aim_point(x,y) for x,y in targets)
-        visible = tuple((x,y) for x,y in projected if 12 <= x <= 947 and 12 <= y <= 563)
+        visible = tuple((x,y) for x,y in projected if 12 <= x <= 947 and 12 <= y <= 563 and not (x <= 80 and y <= 45))
         if not visible and "boss_visible" in scene.signals:
             visible = ((480,151),(550,175),(580,244),(550,315),
                        (480,339),(440,285),(380,244),(410,175))
@@ -1683,7 +1685,7 @@ class Reader:
                 if poll_banner:
                     return None
         from . import demo_recording as demo
-        if demo.physical_esc_triggered() or demo._esc_pause_menu(frame):
+        if demo.physical_esc_triggered():
             scr = "hideout" if kind == "hideout" else "town" if kind == "town" else "field"
             return Scene(scr, (), signals=("esc_pause",), inventory_closed=True)
         is_pause, dismiss = demo._pause_menu_info(frame, self)

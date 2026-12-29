@@ -839,11 +839,32 @@ def _esc_pause_menu(frame):
     return _six_button_esc_rows(menu)[0] is not None
 
 
+def _esc_resume_point(frame, borders, reader=None):
+    rows = [int(y) for y in borders]
+    pairs = [(rows[i], rows[i + 1]) for i in range(len(rows) - 1) if rows[i + 1] - rows[i] >= 12]
+    if not pairs:
+        return None
+    resume_words = _PAUSE_SAFE_BUTTON_WORDS + ("계속하기", "게임계속하기", "continue")
+    confirm_words = tuple(w for w in _PAUSE_CONFIRM_WORDS if w != "계속")
+    for b0, b1 in pairs:
+        top_y, bot_y = 118 + b0, 118 + b1
+        compact = _button_ocr_text(frame, (410, top_y, 550, bot_y), reader)
+        if not compact:
+            continue
+        if any(w in compact for w in _PAUSE_FORBIDDEN_WORDS):
+            continue
+        if any(w in compact for w in resume_words):
+            return (480, (top_y + bot_y) // 2)
+        if any(w in compact for w in confirm_words):
+            continue
+    return None
+
+
 def _pause_menu_info(frame, reader=None):
     menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
     borders, up, down, flat = _six_button_esc_rows(menu)
     if borders is not None:
-        return True, None
+        return True, _esc_resume_point(frame, borders, reader)
     ocr_cache = {}
     for top in np.flatnonzero(down):
         for bottom in np.flatnonzero(up[top+38:]) + top + 38:

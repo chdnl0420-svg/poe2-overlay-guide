@@ -4787,9 +4787,9 @@ def _play(
                         preview_no_frame_started = None
                         after = shot["captureStart"]
                         frame, _ = demo._crop(shot, image, rect)
-                        if esc_latch.triggered or demo.physical_esc_triggered() or demo._esc_pause_menu(frame):
+                        if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
-                            raise _Stop("Esc 일시정지 메뉴가 감지되어 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
+                            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         _require(frame.shape == (576, 960, 3) and frame.dtype == "uint8", "화면 프레임 형식이 올바르지 않습니다.", code="invalid_frame_shape", category="guard")
                         live_snap = liveness.observe(frame, shot.get("frameId"), after)
                         diag.record_liveness(live_snap)
@@ -5481,9 +5481,7 @@ def _play(
                         score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect), current["captureStart"])
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
-                        if esc_latch.triggered or demo.physical_esc_triggered() or (
-                            last_frame is not frame and demo._esc_pause_menu(last_frame)
-                        ):
+                        if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
                             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
@@ -5514,9 +5512,7 @@ def _play(
                         if rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
                             rejection = "stale"
                             return False
-                        if esc_latch.triggered or demo.physical_esc_triggered() or (
-                            last_frame is not frame and demo._esc_pause_menu(last_frame)
-                        ):
+                        if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
                             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
@@ -5547,9 +5543,7 @@ def _play(
                             rejection = "stale"
                             return {"ok": False, "vetoed": "stale"}
                         verify_worker_and_read_seq(require_unchanged=True)
-                        if esc_latch.triggered or demo.physical_esc_triggered() or (
-                            last_frame is not frame and demo._esc_pause_menu(last_frame)
-                        ):
+                        if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
                             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                         if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
@@ -5763,9 +5757,9 @@ def _play(
                     no_frame_started = None
                     after = shot["captureStart"]
                     frame, _ = demo._crop(shot, image, rect, native=score_run is not None)
-                    if esc_latch.triggered or demo.physical_esc_triggered() or demo._esc_pause_menu(frame):
+                    if esc_latch.triggered or demo.physical_esc_triggered():
                         trigger_physical_esc()
-                        raise _Stop("Esc 일시정지 메뉴가 감지되어 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
+                        raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                     if score_run is not None:
                         score_run.reader.bind(frame, demo.client_view(shot, image, rect), shot["captureStart"])
                     _require(
