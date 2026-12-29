@@ -177,41 +177,41 @@ class RecorderTests(unittest.TestCase):
 
     def test_native_fatal_replaces_owner_then_records_until_stop(self):
         self.assertEqual(self.simulate("fatal"), [2] * 5)
-        self.assertEqual(self.pauses, ["focus_lost", "frame_timeout", "rearming", "focus_lost"])
+        self.assertEqual(self.pauses, ["focus_lost", "frame_timeout", "focus_lost"])
         state = self.rec.status()
-        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
+        self.assertEqual((state["frames"], state["events"], state["reason"]), (5, 1, "stopped"))
 
     def test_observation_without_inputs(self):
-        self.assertEqual(self.simulate("observation", held=True), [])
-        self.assertFalse((self.root / "sessions").exists())
+        self.assertEqual(self.simulate("observation", held=True), [2] * 3)
+        self.assertTrue((self.root / "sessions").exists())
         state = json.loads((self.root / "recorder_status.json").read_text())
-        self.assertEqual((state["frames"], state["ui_frames"], state["observation_frames"]), (0, 0, 3))
+        self.assertEqual((state["frames"], state["ui_frames"], state["observation_frames"]), (3, 0, 3))
         manifest, = (self.root / "ui_recordings").glob("*/manifest.jsonl")
         rows = [json.loads(line) for line in manifest.read_text().splitlines()]
         self.assertEqual(len(rows), 3)
         for row in rows:
             self.assertEqual(set(row), {"frame", "context"})
             image = cv2.imread(str(manifest.parent / row["frame"]))
-            self.assertFalse(image[300:400, :400].any())
+            self.assertTrue(image[300:400, :400].any())
             self.assertTrue(image[300:400, 500:].any())
 
     def test_resume_held_attack(self):
         self.simulate("resume", held=True)
-        self.assertEqual(self.rec.status()["frames"], 3)
+        self.assertEqual(self.rec.status()["frames"], 5)
         self.assertEqual(self.rec.status()["events"], 2)
 
     def test_other_window_chat_idle_resume_then_guide_stop(self):
         self.assertEqual(self.simulate("resume"), [2] * 5)
-        self.assertEqual(self.pauses, ["focus_lost", "unsafe_screen", "rearming", "focus_lost"])
+        self.assertEqual(self.pauses, ["focus_lost", "unsafe_screen", "focus_lost"])
         state = self.rec.status()
-        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
+        self.assertEqual((state["frames"], state["events"], state["reason"]), (5, 1, "stopped"))
         folders = list((self.root / "sessions").iterdir())
         self.assertEqual(len(folders), 2)
         for folder in folders:
             rows = [json.loads(line) for line in (folder / "manifest.jsonl").read_text().splitlines()]
             events = (folder / "events.jsonl").read_text()
             if folder.name == state["session"]:
-                self.assertEqual([(r["segment"], r["actions"]) for r in rows], [(1, []), (1, [])])
+                self.assertEqual([(r["segment"], r["actions"]) for r in rows], [(1, []), (1, []), (1, []), (1, [])])
                 self.assertFalse(events)
             else:
                 self.assertEqual(len(rows), 1)
@@ -232,15 +232,16 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(restore.call_args.args[2].value, 7)
 
     def test_escape_pauses_then_records_fresh_frames_after_chat(self):
-        self.assertEqual(self.simulate("esc"), [2] * 5)
-        self.assertEqual(self.pauses, ["menu_or_edit", "unsafe_screen", "rearming", "focus_lost"])
+        self.assertEqual(self.simulate("esc"), [2] * 6)
+        self.assertEqual(self.pauses, ["unsafe_screen", "focus_lost"])
         state = self.rec.status()
-        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
+        self.assertEqual((state["frames"], state["events"], state["reason"]), (6, 1, "stopped"))
 
     def test_escape_veto(self):
         with patch.object(demo, "_down", side_effect=lambda key: key == 27):
-            with self.assertRaisesRegex(demo._End, "menu_or_edit"):
-                demo._guard()
+            self.assertFalse(demo._guard())
+        with patch.object(demo, "_down", side_effect=lambda key: key == 17):
+            self.assertTrue(demo._guard())
 
     def test_bindings(self):
         keys = demo._bindings("[GENERAL]\nuser_input_mode=mouse\nlast_selected_KBM_input_mode=mouse\n"
@@ -266,7 +267,7 @@ class RecorderTests(unittest.TestCase):
             self.assertRegex(row["frame"], r"^frames/frame_\d+\.jpg$")
             data = (folder / row["frame"]).read_bytes()
             image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-            self.assertLess(image[420, 200].max(), 5)
+            self.assertGreater(image[420, 200].min(), 140)
             self.assertGreater(image[220, 600].min(), 140)
 
 

@@ -331,6 +331,7 @@ _STATUS_REPEAT_INTERVAL_SEC = 1.0
 _STATUS_IDLE_CHANGE_INTERVAL_SEC = 0.6
 _ZONE_LOG_INITIAL_TAIL_BYTES = 524_288
 _ZONE_LOG_EXPANDED_TAIL_BYTES = 4_194_304
+_ZONE_LOG_MAX_BACKSCAN_BYTES = 16_777_216
 _ZONE_LOG_MAX_READ_BYTES = 131_072
 _ZONE_LOG_MAX_CARRY_BYTES = 8192
 _ZONE_LOG_HEAD_BYTES = 256
@@ -380,7 +381,11 @@ _ZONE_AREA_GEN_RE = re.compile(
     r'^Generating\s+level\s+\d+\s+area\s+"([^"\r\n]{1,96})"\s+with\s+seed\s+(\d{1,20})\b',
     re.IGNORECASE,
 )
+_ZONE_AREA_LEVEL_RE = re.compile(r'^Generating\s+level\s+(\d+)\s+area\b', re.IGNORECASE)
 _ZONE_SCENE_RE = re.compile(r"^\[SCENE\]\s+Set Source\s+\[([^\]\r\n]{1,96})\]\s*$", re.IGNORECASE)
+_ZONE_ATLAS_DISABLE_RE = re.compile(r"^Atlas input suspension DISABLED\s*$", re.IGNORECASE)
+_ZONE_DEAD_PORTAL_KO_RE = re.compile(r"^:\s*오류\s*발생:\s*죽은\s*후에는\s*이\s*지역에\s*다시\s*들어갈\s*수\s*없습니다")
+_ZONE_DEAD_PORTAL_EN_RE = re.compile(r"^:\s*Error:\s*Failed to join instance because:.*reenter this area after dying", re.IGNORECASE)
 _ZONE_LOADING_RE = re.compile(r"^\[LOADING SCREEN\]\s+\(([^)\r\n]{1,96})\)\s+Duration\s*=", re.IGNORECASE)
 _ZONE_ENTER_KO_RE = re.compile(
     r"^:\s*([^:@#%$<>\r\n]{1,96}?)(?:에|으로)\s*(?:진입했습니다|들어왔습니다|입장했습니다)\.?\s*$"
@@ -636,15 +641,46 @@ class _ZoneTracker:
         self._instance_key = ""
         self.instance_started_at = None
         self.last_atlas = None
+        self._area_level = None
+        self._area_tier = None
+        self._log_atlas_open = None
+        self._log_loading = False
+        self._log_loading_seen = False
         self._last_kind = "unknown"
         self._last_key = ""
         self._last_zone_name = ""
         self._death_count = 0
         self._currency_exalt_gained = 0.0
+        self._area_level = None
+        self._area_tier = None
+        self._log_atlas_open = None
+        self._log_loading = False
+        self._log_loading_seen = False
+        self._dead_portal_blocks = 0
 
     @property
     def death_count(self):
         return self._death_count
+
+    @property
+    def area_level(self):
+        return self._area_level
+
+    @property
+    def area_tier(self):
+        return self._area_tier
+
+    @property
+    def log_atlas_open(self):
+        return self._log_atlas_open
+
+    @property
+    def log_loading(self):
+        return self._log_loading
+
+    @property
+    def dead_portal_blocks(self):
+        return self._dead_portal_blocks
 
     @property
     def currency_exalt_gained(self):
@@ -696,6 +732,11 @@ class _ZoneTracker:
         self._instance_key = ""
         self.instance_started_at = None
         self.last_atlas = None
+        self._area_level = None
+        self._area_tier = None
+        self._log_atlas_open = None
+        self._log_loading = False
+        self._log_loading_seen = False
 
     def _read_controller_zone(self):
         ctrl = self._controller
@@ -800,17 +841,45 @@ class _ZoneTracker:
             if event_epoch > (wall_now + _ZONE_MAX_FUTURE_SKEW_SEC):
                 continue
             body = match.group("body")
+            if _ZONE_ATLAS_DISABLE_RE.match(body):
+                self._log_atlas_open = False
+                continue
             if track_deaths and _is_verified_player_death(body):
                 self._death_count += 1
                 continue
+            if track_deaths and (_ZONE_DEAD_PORTAL_KO_RE.match(body) or _ZONE_DEAD_PORTAL_EN_RE.match(body)):
+                self._dead_portal_blocks += 1
+                continue
+            scene_match = _ZONE_SCENE_RE.match(body)
+            if scene_match is not None:
+                scene_label = scene_match.group(1).strip().lower()
+                if scene_label in ("(null)", "null"):
+                    self._log_loading = True
+                    self._log_loading_seen = True
+                elif scene_label in ("아틀라스", "atlas"):
+                    self._log_atlas_open = True
+                    self._log_loading = False
+                    self._log_loading_seen = True
+                else:
+                    self._log_atlas_open = False
+                    self._log_loading = False
+                    self._log_loading_seen = True
+            elif _ZONE_LOADING_RE.match(body) is not None:
+                self._log_loading = False
+                self._log_loading_seen = True
             extracted = _extract_verified_area_transition(body)
             if extracted is None:
                 continue
             kind, norm_key = _classify_zone(extracted)
             generated = _ZONE_AREA_GEN_RE.match(body)
             if generated:
+                lvl = _ZONE_AREA_LEVEL_RE.match(body)
+                if lvl:
+                    self._area_level = int(lvl[1])
+                    self._area_tier = max(1, self._area_level - 64)
                 self._instance_key = f"{generated[1]}:{generated[2]}"
                 self.instance_started_at = event_epoch
+                self._log_atlas_open = False
             elif self._instance_key:
                 source = self._instance_key.partition(":")[0].lower()
                 if norm_key == self._log_zone_key:
@@ -855,17 +924,32 @@ class _ZoneTracker:
                     if start > 0:
                         nl = chunk.find(b"\n")
                         chunk = chunk[nl + 1 :] if nl != -1 else b""
+                    self._log_loading_seen = False
                     self._consume_log_chunk(chunk, track_deaths=False)
-                    if not self._instance_key and file_size > _ZONE_LOG_INITIAL_TAIL_BYTES:
+                    tail_carry = self._carry
+                    latest_atlas = self._log_atlas_open
+                    latest_loading = self._log_loading
+                    latest_loading_seen = self._log_loading_seen
+                    scan_pos = start
+                    while (not self._instance_key or self._log_zone_kind == "unknown") and scan_pos > 0 and (file_size - scan_pos) < _ZONE_LOG_MAX_BACKSCAN_BYTES:
+                        block_start = max(0, scan_pos - _ZONE_LOG_EXPANDED_TAIL_BYTES)
+                        block_len = scan_pos - block_start
+                        if block_len <= 0:
+                            break
                         self._carry = b""
-                        exp_start = max(0, file_size - _ZONE_LOG_EXPANDED_TAIL_BYTES)
-                        fh.seek(exp_start)
-                        exp_chunk = fh.read(_ZONE_LOG_EXPANDED_TAIL_BYTES)
-                        self._offset = exp_start + len(exp_chunk)
-                        if exp_start > 0:
+                        fh.seek(block_start)
+                        exp_chunk = fh.read(block_len)
+                        if block_start > 0:
                             nl = exp_chunk.find(b"\n")
                             exp_chunk = exp_chunk[nl + 1 :] if nl != -1 else b""
                         self._consume_log_chunk(exp_chunk, track_deaths=False)
+                        scan_pos = block_start
+                    self._carry = tail_carry
+                    if latest_atlas is not None:
+                        self._log_atlas_open = latest_atlas
+                    if latest_loading_seen:
+                        self._log_loading = latest_loading
+                    self._offset = file_size
                 else:
                     rolled = (
                         file_id != self._file_id
@@ -4885,6 +4969,7 @@ def _play(
             except Exception:
                 perf_events = None
         perf_prev_deaths = 0
+        perf_prev_dead_portals = 0
         perf_prev_zone_kind = "unknown"
         perf_prev_zone_key = ""
         perf_zone_transition_seq = 0
@@ -5200,6 +5285,8 @@ def _play(
                 hwnd, pid, created = target
                 zone_tracker.bind_target(pid, created)
                 zone_tracker.poll(force=True)
+                if score_run is not None:
+                    score_run.auto_upload_audits = True
                 cleanup = _movement_cleanup(score_run,zone_tracker.instance_key,bindings,created)
                 if score_run is not None and not had_recovery:
                     score_run.restore_arrival(zone_tracker.instance_key, zone_tracker.instance_started_at)
@@ -5232,20 +5319,35 @@ def _play(
                     prior = zone_tracker.last_atlas
                     score_run.reader.return_label = prior[1] if prior and prior[0]==score_run.book.unfinished else ""
                     raw_detail = _score_frame_safety(frame)
+                    resolved_zone = zone_tracker.instance_key
+                    resolved_kind = pre_kind
                     def read_scene(pixels, meta, detail, banner=False):
+                        nonlocal resolved_zone, resolved_kind
                         from .vision_atlas_progress import atlas_binding
                         from dataclasses import replace
                         cursor = (
                             round((meta.get("cursorX", rect[0] + rect[2] // 2) - rect[0]) * 960 / rect[2]),
                             round((meta.get("cursorY", rect[1] + rect[3] // 2) - rect[1]) * 576 / rect[3]),
                         )
-                        private = score_run.private_hub(zone_tracker.instance_key, after)
+                        hub_zone = zone_tracker.instance_key
+                        effective_kind = pre_kind
+                        private = score_run.private_hub(hub_zone, after)
                         observed = score_run.reader.read(
-                            pixels, pre_kind, detail, cursor, zone_tracker.is_atlas_map, banner,
-                            private_hub=private,
+                            pixels, effective_kind, detail, cursor, zone_tracker.is_atlas_map, banner,
+                            private_hub=private or (effective_kind == "unknown" and not hub_zone and bool(score_run.book.private_hub)),
                             map_pool=score_run.encode_pool if pixels is frame else None,
                         )
-                        if private and pre_kind=="hideout":
+                        if (observed is not None and effective_kind == "unknown" and not hub_zone
+                                and score_run.book.private_hub
+                                and (observed.screen in ("stash", "atlas", "vendor", "atlas_tree")
+                                     or (observed.screen == "hideout"
+                                         and bool(observed.targets or "workbench_modal" in observed.signals)))):
+                            hub_zone = score_run.book.private_hub
+                            effective_kind = "hideout"
+                            private = True
+                        resolved_zone = hub_zone
+                        resolved_kind = effective_kind
+                        if private and effective_kind=="hideout":
                             progress = score_run.atlas_progress
                             if progress.requested:
                                 return progress.panel(score_run.reader,pixels,observed,cursor,detail)
@@ -5255,11 +5357,11 @@ def _play(
                                     and score_run.activation is None and atlas_binding(config_text)):
                                 progress.panel(score_run.reader,pixels,observed,cursor,detail)
                                 observed = _attach_hideout_atlas_check(observed, progress)
-                        if private and pre_kind=="hideout":
+                        if private and effective_kind=="hideout":
                             from .vision_waystone_supply import observe_supply_scene
-                            score_run.supply.portal_available = score_run.has_portal_available(observed, zone_tracker.instance_key, after)
+                            score_run.supply.portal_available = score_run.has_portal_available(observed, hub_zone, after)
                             observed = observe_supply_scene(score_run.supply, score_run.reader, pixels, observed,
-                                                            cursor, detail, private, zone_tracker.instance_key,
+                                                            cursor, detail, private, hub_zone,
                                                             score_run.reader.captured,
                                                             device_confirmed=score_run.supply_device_confirmed(),
                                                             need_supply=score_run.needs_supply)
@@ -5282,7 +5384,7 @@ def _play(
                     if scene is None:
                         release_held_inputs()
                         return
-                    scene = score_run.verify_insertion(scene, zone_tracker.instance_key, after)
+                    scene = score_run.verify_insertion(scene, resolved_zone, after)
                     skill_frame = _score_skill_frame(frame,score_run.raw_frame) if scene.screen=="field" else frame
                     def available_controls():
                         bound = set(bindings.values())
@@ -5291,11 +5393,11 @@ def _play(
                             if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
                                 bound["flask"] = ""
                         return bound
-                    zone_id = zone_tracker.instance_key
+                    zone_id = resolved_zone
                     had_clear = zone_id in score_run.book.cleared
                     planning = time.monotonic()
                     decision = _score_decision(score_run,
-                        frame, scene=scene, captured=after, zone=zone_id, kind=pre_kind,
+                        frame, scene=scene, captured=after, zone=zone_id, kind=resolved_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
                         encoded=encoded,
                     )
@@ -5732,6 +5834,13 @@ def _play(
                         _perf_deaths_now = int(zone_tracker.death_count)
                         _perf_deaths_delta = max(0, _perf_deaths_now - perf_prev_deaths)
                         perf_prev_deaths = _perf_deaths_now
+                        _dead_portal_now = int(zone_tracker.dead_portal_blocks)
+                        if _dead_portal_now > perf_prev_dead_portals:
+                            perf_prev_dead_portals = _dead_portal_now
+                            score_run.mark_dead_portal_from_log(zone_tracker.instance_key)
+                        score_run.reader.log_atlas_open = zone_tracker.log_atlas_open
+                        score_run.reader.log_loading = zone_tracker.log_loading
+                        score_run.reader.log_area_tier = zone_tracker.area_tier
                         _perf_z_name = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
                         _trusted_pre_changed = bool(pre_changed and _perf_z_name and pre_kind != "unknown")
                         if _trusted_pre_changed and tab_map_guard is not None:

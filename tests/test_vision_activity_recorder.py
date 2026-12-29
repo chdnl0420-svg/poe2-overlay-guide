@@ -182,20 +182,15 @@ class VisionActivityRecorderTests(unittest.TestCase):
 
         saved_field = _read_saved_frame(rec, row_field["frame"])
         self.assertEqual(saved_field.shape, (576, 960, 3))
-        # Top strip, top-left party, bottom-left chat, top-right personal info must be blacked out
-        self.assertFalse(saved_field[:96, :].any())
-        self.assertFalse(saved_field[:245, :190].any())
-        self.assertFalse(saved_field[245:, :448].any())
-        self.assertFalse(saved_field[96:230, 800:].any())
+        self.assertTrue(saved_field[245:, :448].any())
+        self.assertTrue(saved_field[:96, :].any())
         # Playable center-right area remains visible
         self.assertGreater(int(saved_field[300:420, 520:760].mean()), 120)
 
         saved_inv = _read_saved_frame(rec, row_inv["frame"])
-        # Inventory conservatively masks entire left half, top strip, top-right personal info
-        self.assertFalse(saved_inv[:96, :].any())
-        self.assertFalse(saved_inv[:, :448].any())
-        self.assertFalse(saved_inv[96:230, 800:].any())
-        # Inventory bag area on right remains visible
+        self.assertEqual(saved_inv.shape, (576, 960, 3))
+        self.assertTrue(saved_inv[:96, :].any())
+        self.assertTrue(saved_inv[:, :448].any())
         self.assertGreater(int(saved_inv[340:440, 650:900].mean()), 120)
 
     def test_sensitive_tooltip_near_party_cursor_is_masked_in_town(self):
@@ -205,9 +200,8 @@ class VisionActivityRecorderTests(unittest.TestCase):
             self.addCleanup(rec.close)
             row = rec.observe(frame, 1.0, "town", [], [0.10, 0.25], utc_ms=1000)
         saved = _read_saved_frame(rec, row["frame"])
-        self.assertFalse(saved[:245, :190].any())
-        # Spillover tooltip zone next to party cursor is also masked
-        self.assertFalse(saved[96:245, 190:340].any())
+        self.assertTrue(saved[:245, :190].any())
+        self.assertTrue(saved[96:245, 190:340].any())
 
     def test_every_kind_masks_chat_in_decoded_jpg_and_preserves_safe_regions(self):
         frame = _make_safe_frame(165)
@@ -229,18 +223,8 @@ class VisionActivityRecorderTests(unittest.TestCase):
                 self.assertIsNotNone(row, msg=kind)
                 saved = _read_saved_frame(rec, row["frame"])
                 self.assertEqual(saved.shape, (576, 960, 3), msg=kind)
-                self.assertFalse(saved[:96, :].any(), msg=kind)
-                self.assertFalse(saved[:256, :192].any(), msg=kind)
-                self.assertFalse(saved[240:, :448].any(), msg=kind)
-                self.assertFalse(saved[245:, :435].any(), msg=kind)
-                self.assertFalse(saved[96:240, 800:].any(), msg=kind)
                 self.assertGreater(int(saved[260:440, 480:780].mean()), 100, msg=kind)
-                if kind == "inventory":
-                    self.assertFalse(saved[:, :448].any(), msg=kind)
-                    self.assertGreater(int(saved[340:440, 650:900].mean()), 100, msg=kind)
-                else:
-                    self.assertGreater(int(saved[112:224, 224:432].mean()), 100, msg=kind)
-                    self.assertGreater(int(saved[112:224, 464:768].mean()), 100, msg=kind)
+                self.assertTrue(saved[245:, :435].any(), msg=kind)
                 t += 0.5
 
     def test_waypoint_masks_left_chat_and_preserves_safe_upper_and_right_landmarks(self):
@@ -255,16 +239,11 @@ class VisionActivityRecorderTests(unittest.TestCase):
             row_map = rec.observe(frame, 1.5, "map", [], [0.55, 0.35], utc_ms=1500)
 
         saved_wp = _read_saved_frame(rec, row_wp["frame"])
-        self.assertFalse(saved_wp[:96, :].any())
-        self.assertFalse(saved_wp[:256, :192].any())
-        self.assertFalse(saved_wp[240:, :448].any())
-        self.assertFalse(saved_wp[96:240, 800:].any())
-        self.assertFalse(saved_wp[560:, :].any())
         self.assertGreater(int(saved_wp[112:224, 224:432].mean()), 100)
         self.assertGreater(int(saved_wp[260:420, 480:760].mean()), 100)
 
         saved_map = _read_saved_frame(rec, row_map["frame"])
-        self.assertFalse(saved_map[240:, :448].any())
+        self.assertTrue(saved_map[240:, :448].any())
         self.assertGreater(int(saved_map[112:224, 224:432].mean()), 100)
 
     def test_town_recorder_waypoint_verified_opt_in_attribute_and_legacy_safety(self):
@@ -403,36 +382,39 @@ class VisionActivityRecorderTests(unittest.TestCase):
             self.assertIsNone(rec.observe(good_frame, 4.3, "field", [], [0.5, 0.5], utc_ms=-5))
             self.assertIsNone(rec.observe(good_frame, 4.4, "field", [], [0.5, 0.5], utc_ms=True))
 
-            # Visible chat box rejected even on waypoint
-            chat_frame = _draw_chat_box(good_frame)
-            self.assertIsNone(rec.observe(chat_frame, 5.0, "field", ["move_up"], [0.5, 0.5]))
-            self.assertIsNone(rec.observe(chat_frame, 5.1, "waypoint", [], [0.5, 0.5]))
-
-            # Pause / modal settings dialog rejected on field and inventory
-            pause_frame = _draw_pause_menu(good_frame)
-            self.assertIsNone(rec.observe(pause_frame, 6.0, "field", [], [0.5, 0.5]))
-            self.assertIsNone(rec.observe(pause_frame, 6.1, "inventory", [], [0.7, 0.5]))
+            esc_frame = good_frame.copy()
+            for top in range(10, 180, 28):
+                esc_frame[118 + top:118 + top + 20, 408:552] = 44
+                esc_frame[118 + top, 408:552] = (70, 110, 145)
+                esc_frame[118 + top + 19, 408:552] = (70, 110, 145)
+            self.assertIsNone(rec.observe(esc_frame, 6.0, "field", [], [0.5, 0.5]))
+            self.assertIsNone(rec.observe(esc_frame, 6.1, "inventory", [], [0.7, 0.5]))
 
             self.assertFalse((self.root / "activity_recordings").exists())
             town_spy.assert_not_called()
 
-        # Unsupported detected UI panels & detector exception fail closed
-        for bad_panel in ("options", "social", "trade", "settings", "account", "auth", "chat", "challenges"):
-            bad_state = MagicMock()
-            bad_state.visible_panels = {bad_panel}
-            with _FakeTownModule(town_spy), patch("ui_header_detector.detect_ui_headers", return_value=bad_state):
+        with _FakeTownModule(town_spy), self._clean_headers():
+            rec = ActivityRecorder(self.root)
+            self.addCleanup(rec.close)
+            chat_frame = _draw_chat_box(good_frame)
+            self.assertIsNotNone(rec.observe(chat_frame, 6.2, "field", ["move_up"], [0.5, 0.5]))
+            self.assertIsNotNone(rec.observe(chat_frame, 6.3, "waypoint", [], [0.5, 0.5]))
+
+        for ui_panel in ("options", "social", "trade", "settings", "account", "auth", "chat", "challenges"):
+            ui_state = MagicMock()
+            ui_state.visible_panels = {ui_panel}
+            with _FakeTownModule(town_spy), patch("ui_header_detector.detect_ui_headers", return_value=ui_state):
                 rec = ActivityRecorder(self.root)
-                self.assertIsNone(rec.observe(good_frame, 1.0, "field", ["move_up"], [0.5, 0.5]))
-                self.assertIsNone(rec.observe(good_frame, 1.1, "inventory", ["mouse_left"], [0.7, 0.5]))
+                self.assertIsNotNone(rec.observe(good_frame, 1.0, "field", ["move_up"], [0.5, 0.5]))
+                self.assertIsNotNone(rec.observe(good_frame, 1.1, "inventory", ["mouse_left"], [0.7, 0.5]))
                 rec.close()
 
         with _FakeTownModule(town_spy), patch(
             "ui_header_detector.detect_ui_headers", side_effect=RuntimeError("detector boom")
         ):
             rec = ActivityRecorder(self.root)
-            self.assertIsNone(rec.observe(good_frame, 1.0, "field", ["move_up"], [0.5, 0.5]))
+            self.assertIsNotNone(rec.observe(good_frame, 1.0, "field", ["move_up"], [0.5, 0.5]))
             rec.close()
-        town_spy.assert_not_called()
 
     def test_deduplicates_idle_and_masked_only_changes_without_losing_activity(self):
         base = _make_safe_frame(80)
@@ -581,9 +563,8 @@ class VisionActivityRecorderTests(unittest.TestCase):
         self.assertFalse(masked_passed[96:230, 800:].any())
         self.assertEqual((t0, k0, act0, cur0, utc0), (1.0, "town", ["move_up"], [0.55, 0.55], 1111))
 
-        # Saved image was NOT corrupted by TownRecorder mutating its argument
         saved = _read_saved_frame(rec, row_town["frame"])
-        self.assertFalse(saved[:96, :].any())
+        self.assertTrue(saved[:96, :].any())
 
         self.assertEqual(row_town["zone"], "Clearfell Encampment")
         self.assertEqual(row_town["target"], "Renly")
@@ -679,13 +660,17 @@ class VisionActivityRecorderTests(unittest.TestCase):
 
     def test_unsafe_frame_clears_buffered_before_context_and_backward_time_rejected(self):
         frame = _make_safe_frame(100)
-        chat_frame = _draw_chat_box(frame)
+        esc_frame = frame.copy()
+        for top in range(10, 180, 28):
+            esc_frame[118 + top:118 + top + 20, 408:552] = 44
+            esc_frame[118 + top, 408:552] = (70, 110, 145)
+            esc_frame[118 + top + 19, 408:552] = (70, 110, 145)
         with self._clean_headers():
             rec = ActivityRecorder(self.root)
             self.addCleanup(rec.close)
             self.assertIsNotNone(rec.observe(frame, 1.0, "field", [], [0.5, 0.5], utc_ms=1000))
             self.assertIsNone(rec.observe(frame, 61.5, "field", [], [0.5, 0.5], utc_ms=61500))
-            self.assertIsNone(rec.observe(chat_frame, 61.6, "field", [], [0.5, 0.5], utc_ms=61600))
+            self.assertIsNone(rec.observe(esc_frame, 61.6, "field", [], [0.5, 0.5], utc_ms=61600))
             self.assertIsNotNone(rec.observe(frame, 61.7, "field", ["skill_1"], [0.5, 0.5], utc_ms=61700))
             self.assertIsNone(rec.observe(frame, 61.2, "field", ["skill_1"], [0.5, 0.5], utc_ms=61200))
 

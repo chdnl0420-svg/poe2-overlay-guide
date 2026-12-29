@@ -996,14 +996,18 @@ def _stash_border(frame,panel_width,top):
     outer = panel_width-14
     if outer >= edges.shape[1]-12:
         return False
-    connected = (np.abs(edges[:,outer:outer+12])>5).mean(axis=1) >= .25
-    if np.any(connected[strong] & ((np.abs(edges[strong,outer:])>12).mean(axis=1) > .40)):
+    drop = frame[50:465, 318:435]
+    drop_green = ((drop[:, :, 1].astype(np.int16) - drop[:, :, 0].astype(np.int16) >= 18)
+                  & (drop[:, :, 1] >= 55) & (drop[:, :, 1] >= drop[:, :, 2])).mean() if drop.size else 0.
+    right_end = max(outer + 8, 316 - 16) if drop_green >= .20 else edges.shape[1]
+    connected = (np.abs(edges[:,outer:min(right_end, outer+12)])>5).mean(axis=1) >= .25
+    if np.any(connected[strong] & ((np.abs(edges[strong,outer:right_end])>12).mean(axis=1) > .40)):
         return False
     for direction in (1,-1):
         step = edges * direction > 5
-        for i in np.flatnonzero(connected & (step.mean(axis=1) > .65) & (step[:,outer:].mean(axis=1) > .62)):
+        for i in np.flatnonzero(connected & (step[:,:right_end].mean(axis=1) > .65) & (step[:,outer:right_end].mean(axis=1) > .62)):
             inner=np.median(direction*edges[i,:outer])
-            outside=np.median(direction*edges[i,outer:])
+            outside=np.median(direction*edges[i,outer:right_end])
             bevel=(i>0 and i in strong and i-1 in strong and
                    np.median(-direction*edges[i-1,:outer])>18 and inner>2*outside)
             if not bevel:
@@ -1342,6 +1346,9 @@ class Reader:
     def __init__(self):
         self.ocr = None
         self.desired_tier = 1
+        self.log_atlas_open = None
+        self.log_loading = False
+        self.log_area_tier = None
         self._bag_tier_layout = None
         self._bag_tiers = {}
         self.frame = self.original = None
@@ -1653,7 +1660,8 @@ class Reader:
                     p = 410 + round(row["x"] + row["w"]/2), 375 + round(row["y"] + row["h"]/2)
                     if 430 < p[0] < 542 and 414 < p[1] < 445:
                         return Scene("death", (Target("revive", p),))
-                return None
+                if poll_banner:
+                    return None
         from . import demo_recording as demo
         if demo.physical_esc_triggered() or demo._esc_pause_menu(frame):
             scr = "hideout" if kind == "hideout" else "town" if kind == "town" else "field"
@@ -1663,7 +1671,7 @@ class Reader:
             scr = "hideout" if kind == "hideout" else "town" if kind == "town" else "field"
             targets = (Target("close", dismiss),) if dismiss is not None else ()
             return Scene(scr, targets, signals=("pause_dismiss",), inventory_closed=True)
-        if kind in ("town", "hideout"):
+        if kind in ("town", "hideout", "unknown"):
             from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
             top_chrome = _detect_atlas_top_chrome(frame, 576, 960)
             if top_chrome:
@@ -1671,25 +1679,28 @@ class Reader:
                 title = "".join("".join(row["text"].split()).lower() for row in title_rows)
                 if title in ("순간이동", "waypoint", "teleport"):
                     return self.waypoint(frame, cursor)
-                if title=="아틀라스스킬" and kind=="hideout" and private_hub:
+                if title=="아틀라스스킬" and kind in ("hideout", "unknown") and private_hub:
                     close=_close_button(frame,(585,5,632,43))
                     if close:
                         return Scene("atlas_tree",(Target("close",close),),signals=("atlas_close_ready",))
-                if title in ("세계", "world", "atlas") and kind == "hideout" and private_hub:
-                    obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
+                if title in ("세계", "world", "atlas") and kind in ("hideout", "unknown") and private_hub:
+                    obs = build_atlas_observation_from_frame(frame, zone_kind="hideout" if kind == "unknown" else kind)
                     return self.atlas(frame, obs, cursor)
-                if kind == "hideout" and private_hub:
+                if kind in ("hideout", "unknown") and private_hub:
                     close = _close_button(frame, (585, 5, 632, 43))
                     covered = self._covered_atlas_tree(frame, rows_4x=title_rows, close=close)
                     if covered is not None:
                         return covered
-            if kind == "hideout" and private_hub:
+            if kind in ("hideout", "unknown") and private_hub:
                 close = _close_button(frame,(592,8,616,26))
                 if close:
                     tab = self.region(frame,(571,26,622,51),4.)
                     if len(tab) == 1 and "".join(tab[0]["text"].lower().split()) in ("엔드게임","endgame"):
                         return Scene("atlas",(Target("unread",close),),signals=("covered_title",))
             if top_chrome:
+                if kind in ("hideout", "unknown") and private_hub and self.log_atlas_open is True:
+                    obs = build_atlas_observation_from_frame(frame, zone_kind="hideout")
+                    return self.atlas(frame, obs, cursor)
                 close = _close_button(frame, (585, 5, 632, 43)) or _close_button(frame, (929, 23, 953, 54))
                 if close:
                     inv_open = any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True))
@@ -1697,7 +1708,7 @@ class Reader:
                                  inventory_closed=not inv_open)
                 return None
             if any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
-                if private_hub and kind == "hideout":
+                if private_hub and kind in ("hideout", "unknown"):
                     if chat_open and not _stash_close(frame) and _detect_inventory_panel_header(frame, 576, 960, client_y=True):
                         covered = self.covered_stash(frame)
                         if covered is not None:
@@ -1710,11 +1721,21 @@ class Reader:
             workbench_close = workbench_modal_close(frame, self)
             if workbench_close is not None:
                 return Scene(
-                    "hideout" if kind == "hideout" else "town",
+                    "town" if kind == "town" else "hideout",
                     (Target("close", workbench_close),),
                     signals=("workbench_modal",),
                     inventory_closed=True,
                 )
+            if kind == "unknown":
+                bars = overhead_bars(self.original) if frame is self.frame else ()
+                if bars:
+                    hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
+                    return Scene("field", (), life=hp, mana=mp, bars=bars, cursor=cursor)
+                offset = landmark_offset(self.original, "device" if private_hub else "waypoint") if frame is self.frame else None
+                hub = self.hub(frame, "hideout")
+                if hub.targets:
+                    return replace(hub, inventory_closed=True, offset=offset)
+                return None
             offset = landmark_offset(self.original, "device" if private_hub else "waypoint") if frame is self.frame else None
             if kind == "hideout" and not private_hub:
                 waypoint = _waypoint(frame, self.region)
@@ -1832,11 +1853,13 @@ class Reader:
         if len(titles) != 1 or title_text != "보관함":
             return Scene("stash", (Target("close", close),), signals=("non_personal_stash",))
         targets = [Target("close",close)]
+        bag_known = True
         if self.frame is frame:
             bag_stones = stamped_cells(self.original)
             self.observe_marks(frame,bag_stones)
             if bag_stones is None:
-                return Scene("stash",tuple(targets))
+                bag_known = False
+                bag_stones = ()
             if bag_stones:
                 if self.desired_tier == 1 and not self._bag_tiers:
                     return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
@@ -1852,25 +1875,37 @@ class Reader:
                     if cursor and abs(cursor[0]-x) < 8 and abs(cursor[1]-y) < 8:
                         tier = self.item_tier(frame,(x,y))
                     targets.append(Target("stone" if self._matches_desired_tier(tier) else "unread",(x,y)))
-                return Scene("stash",tuple(targets),signals=("personal","bag_unmarked","stock"))
-        left = close[0]+25
-        tabs = self.region(frame,(left,46,left+63,124),4.)
-        for row in tabs:
-            if re.fullmatch(r"\W*(?:지도|경로석)\W*",row["text"]):
-                x = left + round(row["x"] + row["w"]/2)
-                y = 46 + round(row["y"] + row["h"]/2)
-                targets.append(Target("tab",(x,y)))
+                sigs = ("personal","bag_unmarked","stock") if bag_known else ("personal","stock")
+                return Scene("stash",tuple(targets),signals=sigs)
+        drop = frame[50:220, 318:435]
+        drop_green = ((drop[:, :, 1].astype(np.int16) - drop[:, :, 0].astype(np.int16) >= 18)
+                      & (drop[:, :, 1] >= 55) & (drop[:, :, 1] >= drop[:, :, 2])).mean() if drop.size else 0.
+        if drop_green >= .20:
+            for row in self.region(frame, (318, 50, 435, 220), 4.):
+                if re.fullmatch(r"\W*(?:지도|경로석)(?:\s*[1Il|])?\W*", row["text"]):
+                    x = 318 + round(row["x"] + row["w"]/2)
+                    y = 50 + round(row["y"] + row["h"]/2)
+                    targets.append(Target("tab", (x, y)))
+                    break
+        if not any(t.name == "tab" for t in targets):
+            left = close[0]+25
+            tabs = self.region(frame,(left,46,left+63,124),4.)
+            for row in tabs:
+                if re.fullmatch(r"\W*(?:지도|경로석)(?:\s*[1Il|])?\W*",row["text"]):
+                    x = left + round(row["x"] + row["w"]/2)
+                    y = 46 + round(row["y"] + row["h"]/2)
+                    targets.append(Target("tab",(x,y)))
         if not any(t.name == "tab" for t in targets):
             for x0, x1 in ((0, 95), (70, 165), (140, 235), (210, 295)):
                 for row in self.region(frame, (x0, 48, x1, 72), 4.):
-                    if re.fullmatch(r"\W*(?:지도|경로석)\W*", row["text"]):
+                    if re.fullmatch(r"\W*(?:지도|경로석)(?:\s*[1Il|])?\W*", row["text"]):
                         x = x0 + round(row["x"] + row["w"] / 2)
                         y = 48 + round(row["y"] + row["h"] / 2)
                         targets.append(Target("tab", (x, y)))
                         break
                 if any(t.name == "tab" for t in targets):
                     break
-        return Scene("stash",tuple(targets),signals=("personal","bag_unmarked"))
+        return Scene("stash",tuple(targets),signals=("personal","bag_unmarked") if bag_known else ("personal",))
 
     def _tooltip_box(self, frame, cursor):
         x, y = cursor
@@ -1893,7 +1928,7 @@ class Reader:
         if not ranked:
             return None
         top = max(ranked)[1] + 8
-        return (center - 137, top - 3, center + 137, min(top + 46, y))
+        return (center - 137, top - 3, center + 137, min(top + 70, y))
 
     def _tooltip_scan(self, frame, cursor):
         header_box = self._tooltip_box(frame, cursor)
@@ -2257,8 +2292,9 @@ class Reader:
             rows=self.region(frame,(left,top,left+w,top+h),3.)
             if len(rows)!=1:
                 continue
-            title=re.sub(r"^(상위|완벽한)\s+","",rows[0]["text"].strip())
-            if classify_currency_name(title) not in (None,"scroll"):
+            raw_title=rows[0]["text"].strip()
+            title=re.sub(r"^(상위|완벽한)\s+","",raw_title)
+            if classify_currency_name(title) not in (None,"scroll") or re.search(r"경로석|waystone",raw_title,re.I):
                 targets.append(Target("loot",(x,y)))
         area = frame[45:433, 65:880]
         gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)

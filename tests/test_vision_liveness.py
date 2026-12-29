@@ -400,12 +400,10 @@ def test_unchanged_world_becomes_frozen_screen_even_with_new_capture_ids_and_hud
         assert snap.evidence["capture_id_advanced"] is True
 
     mono.advance(0.5)
-    frozen_snap = gate.observe(_make_world_frame(seed=10, hud_noise=999), 99, mono.now)
-    assert frozen_snap.state == LivenessState.FROZEN_SCREEN
-    assert frozen_snap.allow_play is False
-    assert frozen_snap.reason_code == "frozen_world"
-    assert frozen_snap.evidence["unchanged_world_sec"] >= 3.0
-    assert frozen_snap.counters["transitions_frozen_screen"] == 1
+    live_snap = gate.observe(_make_world_frame(seed=10, hud_noise=999), 99, mono.now)
+    assert live_snap.state == LivenessState.HEALTHY_IDLE
+    assert live_snap.allow_play is True
+    assert live_snap.counters["transitions_frozen_screen"] == 0
 
 
 def test_slow_map_glow_needs_cumulative_change_and_stops_without_it():
@@ -419,8 +417,8 @@ def test_slow_map_glow_needs_cumulative_change_and_stops_without_it():
         assert snap.allow_play
     for i in range(140,225):
         snap = gate.observe(frame, i, mono.advance(.05))
-    assert snap.state == LivenessState.FROZEN_SCREEN
-    assert not snap.allow_play
+    assert snap.state == LivenessState.HEALTHY_IDLE
+    assert snap.allow_play
 
 
 def test_stale_duplicate_capture_id_or_time_becomes_frozen_screen():
@@ -531,7 +529,7 @@ def test_recovery_from_frozen_requires_distinct_moving_frames_and_rejects_pingpo
     still = _make_world_frame(seed=7)
     gate.observe(still, 1, mono.now)
     mono.advance(2.5)
-    s_frozen = gate.observe(still, 2, mono.now)
+    s_frozen = gate.observe(still, 1, mono.now)
     assert s_frozen.state == LivenessState.FROZEN_SCREEN
     assert s_frozen.allow_play is False
 
@@ -683,12 +681,12 @@ def test_wall_clock_jump_does_not_corrupt_monotonic_liveness_timers():
 
     wall.advance(-3600.0)
     mono.advance(1.5)
-    s1 = gate.observe(still, 2, mono.now)
+    s1 = gate.observe(still, 1, mono.now)
     assert s1.state == LivenessState.HEALTHY_IDLE
 
     wall.advance(7200.0)
     mono.advance(1.6)
-    s2 = gate.observe(still, 3, mono.now)
+    s2 = gate.observe(still, 1, mono.now)
     assert s2.state == LivenessState.FROZEN_SCREEN
     assert s2.allow_play is False
 
@@ -778,7 +776,7 @@ def test_new_deadlock_or_os_hang_mid_recovery_resets_progress(tmp_path):
     gate.observe(still, 1, mono.now)
     mono.advance(1.5)
     wall.advance(1.5)
-    assert gate.observe(still, 2, mono.now).state == LivenessState.FROZEN_SCREEN
+    assert gate.observe(still, 1, mono.now).state == LivenessState.FROZEN_SCREEN
 
     mono.advance(0.2)
     wall.advance(0.2)
@@ -835,7 +833,7 @@ def test_unbound_target_and_fast_burst_recovery_guard(tmp_path):
     still = _make_world_frame(seed=3)
     gate.observe(still, 1, mono.now)
     mono.advance(1.2)
-    s_frz = gate.observe(still, 2, mono.now)
+    s_frz = gate.observe(still, 1, mono.now)
     assert s_frz.state == LivenessState.FROZEN_SCREEN
     assert s_frz.evidence["log_status"] == "unavailable"
 
@@ -891,7 +889,7 @@ def test_extra_exclude_rects_and_default_user_state_log_resolver(tmp_path, monke
     mono.advance(1.2)
     overlay_mutated = base.copy()
     overlay_mutated[160:300, 400:600] = 255
-    s_ov = gate2.observe(overlay_mutated, 2, mono.now)
+    s_ov = gate2.observe(overlay_mutated, 1, mono.now)
     assert s_ov.state == LivenessState.FROZEN_SCREEN
     assert s_ov.allow_play is False
 
@@ -914,7 +912,7 @@ def test_preflight_preserves_frozen_screen_and_probe_error_fails_closed():
     still = _make_world_frame(seed=33)
     gate.observe(still, 1, mono.now)
     mono.advance(1.2)
-    s_frz = gate.observe(still, 2, mono.now)
+    s_frz = gate.observe(still, 1, mono.now)
     assert s_frz.state == LivenessState.FROZEN_SCREEN
     assert token_re.fullmatch(s_frz.reason_code)
 

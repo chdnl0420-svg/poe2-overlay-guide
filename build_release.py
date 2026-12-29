@@ -65,6 +65,8 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "play_runtime.vision_performance_events",
     "play_runtime.learning_page",
     "play_runtime.vision_activity_recorder",
+    "play_runtime.github_sync",
+    "play_runtime.vision_reward_net",
 ]
 
 OPTIONAL_DUBBING_MODULES: Tuple[str, ...] = (

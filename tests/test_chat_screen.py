@@ -24,13 +24,15 @@ class ChatScreenTests(unittest.TestCase):
         chat = self.frame.copy()
         chat[420:440, :390] = 5
         chat[425:435, 44:120:3] = 180
+        self.assertEqual(demo._human_screen(self.bot, chat), [])
         with self.assertRaisesRegex(demo._End, "unsafe_screen") as caught:
-            demo._human_screen(self.bot, chat)
+            demo._check_screen(self.bot, chat)
         self.assertEqual(caught.exception.detail, "채팅 입력창")
         self.assertEqual(demo._human_screen(self.bot, self.frame), [])
         self.bot.detect_any_ui_panel_open_bgr.return_value = True
+        self.assertEqual(demo._human_screen(self.bot, self.frame), [])
         with self.assertRaisesRegex(demo._End, "unsafe_screen"):
-            demo._human_screen(self.bot, self.frame)
+            demo._check_screen(self.bot, self.frame)
 
     def test_border_and_input_anchor(self):
         self.frame[350, 16:348] = 120

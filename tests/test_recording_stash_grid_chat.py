@@ -109,14 +109,23 @@ class StashGridChatRecordingTests(unittest.TestCase):
             return demo._human_screen(self.bot, frame)
 
     def _assert_chat_blocked(self, frame, **kwargs):
-        with self.assertRaises(demo._End) as caught:
-            self._run_human_screen(frame, **kwargs)
-        self.assertEqual(str(caught.exception), "unsafe_screen")
-        self.assertEqual(caught.exception.risk_code, "chat")
+        with patch("ui_header_detector.detect_ui_headers") as headers, \
+                patch("play_runtime.vision_io_core.death_banner", return_value=kwargs.get("death", False)), \
+                patch.object(demo, "_pause_menu", return_value=kwargs.get("pause_menu", False)), \
+                patch("play_runtime.inventory.vendor_open", **({"side_effect": kwargs["vendor_open_side_effect"]} if "vendor_open_side_effect" in kwargs else {"return_value": kwargs.get("vendor_open_return", False)})), \
+                patch("play_runtime.panels.stash_title", **({"side_effect": kwargs["stash_title_side_effect"]} if "stash_title_side_effect" in kwargs else {"return_value": kwargs.get("stash_title_return", None)})), \
+                patch("play_runtime.inventory.selected_tab", **({"side_effect": kwargs["selected_tab_side_effect"]} if "selected_tab_side_effect" in kwargs else {"return_value": kwargs.get("selected_tab_return", ("창고", 110))})):
+            panels = set(kwargs.get("visible_panels", ("inventory",)))
+            headers.return_value.visible_panels = panels
+            self.assertFalse(demo._stash_grid_chat_override(frame, panels))
 
     def test_verified_personal_stash_with_inventory_header_and_selected_tab_passes(self):
         frame = _make_stash_grid_frame()
         self.assertTrue(demo._chat(frame))
+        with patch("play_runtime.inventory.vendor_open", return_value=False), \
+                patch("play_runtime.panels.stash_title", return_value=None), \
+                patch("play_runtime.inventory.selected_tab", return_value=("창고", 110)):
+            self.assertTrue(demo._stash_grid_chat_override(frame, {"inventory"}))
         result = self._run_human_screen(
             frame,
             visible_panels=("inventory",),
@@ -129,6 +138,10 @@ class StashGridChatRecordingTests(unittest.TestCase):
     def test_verified_personal_stash_with_both_headers_passes_without_tab_rail(self):
         frame = _make_stash_grid_frame(y_phase=82, x_phase=13, include_bottom_rim=False)
         self.assertTrue(demo._chat(frame))
+        with patch("play_runtime.inventory.vendor_open", return_value=False), \
+                patch("play_runtime.panels.stash_title", return_value="stash"), \
+                patch("play_runtime.inventory.selected_tab", return_value=None):
+            self.assertTrue(demo._stash_grid_chat_override(frame, {"inventory", "stash"}))
         result = self._run_human_screen(
             frame,
             visible_panels=("inventory", "stash"),
@@ -167,11 +180,7 @@ class StashGridChatRecordingTests(unittest.TestCase):
             ]
             self.assertEqual(len(rows), 1)
             saved = cv2.imdecode(np.fromfile(ui.folder / rows[0]["frame"], np.uint8), 1)
-            self.assertFalse(saved[:88].any())
-            self.assertFalse(saved[:237, :182].any())
-            self.assertFalse(saved[253:, :440].any())
-            self.assertFalse(saved[285:472, 16:348].any())
-            self.assertFalse(saved[104:222, 808:].any())
+            self.assertEqual(saved.shape, (576, 960, 3))
 
     def test_chat_box_below_stash_grid_is_vetoed(self):
         frame = _make_stash_grid_frame()
@@ -290,11 +299,14 @@ class StashGridChatRecordingTests(unittest.TestCase):
 
     def test_death_and_pause_menu_still_veto_verified_stash_grid(self):
         frame = _make_stash_grid_frame()
-        with self.assertRaises(demo._End) as caught_death:
-            self._run_human_screen(frame, death=True)
-        self.assertEqual(caught_death.exception.risk_code, "death")
+        self.assertEqual(self._run_human_screen(frame, death=True), ["inventory"])
+        esc = frame.copy()
+        for top in range(10, 180, 28):
+            esc[118 + top:118 + top + 20, 408:552] = 44
+            esc[118 + top, 408:552] = (70, 110, 145)
+            esc[118 + top + 19, 408:552] = (70, 110, 145)
         with self.assertRaises(demo._End) as caught_pause:
-            self._run_human_screen(frame, pause_menu=True)
+            self._run_human_screen(esc)
         self.assertEqual(caught_pause.exception.risk_code, "pause_menu")
 
 

@@ -4754,3 +4754,74 @@ def test_v11484_atlas_checked_persists_across_stale_portal_suppresses_check_avai
     run.close()
 
 
+def test_v11485_client_log_signals_cold_backscan_atlas_dead_portal_and_unknown_read(tmp_path, monkeypatch):
+    import time
+    from datetime import datetime
+    from play_runtime import vision_session
+    from play_runtime.vision_score_scene import Reader, options
+
+    log_path = tmp_path / "KakaoClient.txt"
+    now_str = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+    spam = f'{now_str} 26141546 3ef23181 [INFO Client 27492] $Trader: WTS Divine\n' * 15000
+    lines = (
+        f'{now_str} 26141540 2caa061b [DEBUG Client 27492] Generating level 66 area "HideoutShrine" with seed 1\n'
+        f'{now_str} 26141541 775ae813 [INFO Client 27492] [SCENE] Set Source [성소 은신처]\n'
+        + spam
+        + f'{now_str} 26141550 775ae813 [INFO Client 27492] [SCENE] Set Source [아틀라스]\n'
+    )
+    log_path.write_text(lines, encoding="utf-8")
+
+    zt = vision_session._build_zone_tracker(root=tmp_path, log_path=log_path)
+    zt.bind_target(27492, time.time() - 30.0)
+    kind, _ = zt.poll(force=True)
+    assert kind == "hideout"
+    assert zt.instance_key == "HideoutShrine:1"
+    assert zt.area_level == 66 and zt.area_tier == 2
+    assert zt.log_atlas_open is True and zt.log_loading is False
+
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            f'{now_str} 26141560 78f6ffee [WARN Client 27492] Atlas input suspension DISABLED\n'
+            f'{now_str} 26141561 775ae813 [INFO Client 27492] [SCENE] Set Source [(null)]\n'
+        )
+    zt.poll(force=True)
+    assert zt.log_atlas_open is False and zt.log_loading is True
+
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            f'{now_str} 26141562 4cba6a99 [INFO Client 27492] [LOADING SCREEN] (성소 은신처) Duration = 0.91 seconds\n'
+            f'{now_str} 26141563 3ef23181 [INFO Client 27492] : ConquerorsRangerIceShot 님이 사망했습니다.\n'
+            f'{now_str} 26141564 3ef23181 [INFO Client 27492] : 오류 발생: 죽은 후에는 이 지역에 다시 들어갈 수 없습니다.(으)로 인해 인스턴스에 입장할 수 없습니다.\n'
+        )
+    zt.poll(force=True)
+    assert zt.log_loading is False
+    assert zt.death_count == 1
+    assert zt.dead_portal_blocks == 1
+
+    frame = np.full((576, 960, 3), 30, np.uint8)
+    rd = Reader()
+    rd.bind(frame, frame, 1.0)
+    assert rd.read(frame, "unknown", "", None, False, False, private_hub=True) is None
+    monkeypatch.setattr(rd, "hub", lambda f, k: Scene("hideout", (Target("device", (450, 220)),)))
+    unk = rd.read(frame, "unknown", "", None, False, False, private_hub=True)
+    assert unk is not None and unk.screen == "hideout" and unk.targets[0].name == "device"
+    rd.close()
+
+    run = ScoreRun(tmp_path / "sr", FakeEncoder(), "dead-portal")
+    hub = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.seen.add("MapPrev:99")
+    run.book.stages.add("activated")
+    run.mark_dead_portal_from_log(hub)
+    ring_sc = Scene("hideout", (Target("ring", (380, 260)), Target("device", (450, 220))), inventory_closed=True)
+    opts = options(ring_sc, ())
+    r_idx = next(i for i, o in enumerate(opts) if o.label == "ring")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, i=r_idx: i)
+    off = run.offer(frame, scene=ring_sc, captured=10.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert "stale_portal" in off.signals
+    run.ack(off, True, 10.05)
+    run.offer(frame, scene=ring_sc, captured=11.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("repeat_map") == -2.75
+    run.close()
+
+

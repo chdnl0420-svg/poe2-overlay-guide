@@ -1065,16 +1065,16 @@ class VisionLiveness:
             )
 
         if unchanged_sec + _FLOAT_EPS >= self.config.frozen_screen_sec:
-            self._needs_verified_recovery = True
-            self._reset_recovery_motion()
             if not id_advanced and capture_id is not None:
-                reason = "stale_capture_id"
-            elif not time_advanced:
-                reason = "stale_capture_time"
-            else:
-                reason = "frozen_world"
-            self._transition(LivenessState.FROZEN_SCREEN, reason)
-            return self._build_snapshot(mono_now)
+                self._needs_verified_recovery = True
+                self._reset_recovery_motion()
+                self._transition(LivenessState.FROZEN_SCREEN, "stale_capture_id")
+                return self._build_snapshot(mono_now)
+            if not time_advanced:
+                self._needs_verified_recovery = True
+                self._reset_recovery_motion()
+                self._transition(LivenessState.FROZEN_SCREEN, "stale_capture_time")
+                return self._build_snapshot(mono_now)
 
         if world_has_motion:
             self._transition(LivenessState.HEALTHY, "ok")
@@ -1116,12 +1116,14 @@ class VisionLiveness:
                 if self._recovery_first_moving_mono is None:
                     self._recovery_first_moving_mono = mono_now
         elif unchanged_sec + _FLOAT_EPS >= self.config.frozen_screen_sec:
-            self._reset_recovery_motion()
             if self._log.deadlock_active:
+                self._reset_recovery_motion()
                 self._transition(LivenessState.GAME_HUNG, "client_deadlock_log")
-            else:
-                self._transition(LivenessState.FROZEN_SCREEN, "frozen_world")
-            return self._build_snapshot(mono_now)
+                return self._build_snapshot(mono_now)
+            if is_stale_delivery:
+                self._reset_recovery_motion()
+                self._transition(LivenessState.FROZEN_SCREEN, "stale_capture_time")
+                return self._build_snapshot(mono_now)
 
         span_sec = (
             max(0.0, mono_now - self._recovery_first_moving_mono)

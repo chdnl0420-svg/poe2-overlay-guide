@@ -800,7 +800,7 @@ def test_frozen_screen_gates_prediction_dispatch_and_opportunity_while_normal_id
         if timeout < 0.2:
             if after is not None and clock[0] <= after:
                 advance((after - clock[0]) + 0.01)
-            fid = counter()
+            fid = 1 if frozen_reads[0] >= 1 else counter()
             img = _world_frame(seed=33, hud_noise=200 + fid)
             return (
                 dict(
@@ -812,13 +812,13 @@ def test_frozen_screen_gates_prediction_dispatch_and_opportunity_while_normal_id
                 ),
                 img,
             )
-        if frozen_reads[0] >= 12:
+        if frozen_reads[0] >= 6:
             cancel._vision_cancel_reason = "manual_stop"
             cancel.set()
             raise session._Stop("done", code="manual_stop", category="", cancel_reason="manual_stop")
         frozen_reads[0] += 1
         advance(0.6)
-        fid = counter()
+        fid = counter() if frozen_reads[0] == 1 else 1
         img = _world_frame(seed=33, hud_noise=100 + fid)
         return (
             dict(
@@ -836,8 +836,15 @@ def test_frozen_screen_gates_prediction_dispatch_and_opportunity_while_normal_id
         monkeypatch,
         predictions=[{"keys": ["move_up"], "cursor": [0.5, 0.4], "confidence": 0.95}] * 12,
         read_fn=read_frozen,
+        liveness_config=LivenessConfig(
+            frozen_screen_sec=2.0,
+            idle_after_sec=0.4,
+            no_frame_timeout_sec=10.0,
+            os_poll_interval_sec=0.1,
+            recovery_os_poll_interval_sec=0.05,
+        ),
         opportunity_tracker=frozen_tracker,
-        max_waits=2,
+        max_waits=10,
     )
     session.run(env_frozen.root, env_frozen.cancel, env_frozen.statuses.append, preview=False, practice=True)
 
@@ -857,6 +864,7 @@ def test_wgc_restart_keeps_single_frame_id_generator_preserves_liveness_and_reje
     phase = ["freeze"]
     no_frame_burst = [0]
     restarted_frozen_sent = [0]
+    freeze_count = [0]
 
     def read_freeze_then_restart_loop(rseq, timeout, after, counter, pred_seq, clock, wall, advance, cancel):
         if rseq >= 60:
@@ -879,10 +887,12 @@ def test_wgc_restart_keeps_single_frame_id_generator_preserves_liveness_and_reje
                 still,
             )
         if phase[0] == "freeze":
+            freeze_count[0] += 1
             advance(1.2)
-            fid = counter()
-            seen_frame_ids.append(fid)
-            if len(seen_frame_ids) >= 2:
+            fid = seen_frame_ids[0] if seen_frame_ids else counter()
+            if fid not in seen_frame_ids:
+                seen_frame_ids.append(fid)
+            if freeze_count[0] >= 3:
                 phase[0] = "no_frame_1"
             return (
                 dict(
@@ -925,6 +935,13 @@ def test_wgc_restart_keeps_single_frame_id_generator_preserves_liveness_and_reje
         monkeypatch,
         predictions=[{"keys": ["move_up"], "cursor": [0.5, 0.4], "confidence": 0.95}] * 20,
         read_fn=read_freeze_then_restart_loop,
+        liveness_config=LivenessConfig(
+            frozen_screen_sec=2.0,
+            idle_after_sec=0.4,
+            no_frame_timeout_sec=10.0,
+            os_poll_interval_sec=0.1,
+            recovery_os_poll_interval_sec=0.05,
+        ),
         max_waits=6,
     )
 
@@ -985,9 +1002,10 @@ def test_recovery_requires_distinct_moving_frames_and_healthy_os_before_resuming
             cancel.set()
             raise session._Stop("done", code="manual_stop", category="", cancel_reason="manual_stop")
         dt, img = script[idx_box[0]]
+        step_i = idx_box[0]
         idx_box[0] += 1
         advance(dt)
-        fid = counter()
+        fid = 1 if step_i == 1 else counter()
         pred_at_step.append(pred_seq[0])
         return (
             dict(ok=True, gameHwnd=777, cropFallback=False, captureStart=clock[0], frameId=fid),

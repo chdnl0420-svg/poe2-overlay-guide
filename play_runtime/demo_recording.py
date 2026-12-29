@@ -36,9 +36,10 @@ _MOUSE_ACTION_CODES = frozenset({1, 2, 4, 5, 6})
 _MOUSE_ACTION_NAMES = frozenset({
     "mouse_left", "mouse_right", "mouse_middle", "mouse_x1", "mouse_x2",
 })
-_VETO_KEY_CODES = frozenset({13, 17, 18, 27, 91, 92, 191})
+_VETO_KEY_CODES = frozenset()
 _ALLOWED_ACTION_RE = re.compile(
-    r"^(?:mouse_(?:left|right|middle|x1|x2)|move_(?:up|down|left|right)|dodge|skill_[1-8])$"
+    r"^(?:mouse_(?:left|right|middle|x1|x2)|move_(?:up|down|left|right)|dodge|"
+    r"skill_[1-8]|flask_[1-5]|ctrl|shift|alt|tab|inventory_toggle|portal)$"
 )
 _PASSIVE_HEADERS = frozenset({"passive", "passive_refund"})
 _SKILL_HEADERS = frozenset({
@@ -179,6 +180,45 @@ def _bindings(text):
             keys.setdefault(ord(key), f"skill_{slot}")
         elif key.startswith("F") and key[1:].isdigit():
             keys.setdefault(111 + int(key[1:]), f"skill_{slot}")
+    section = "WASD_ACTION_KEYS" if "last_selected_KBM_input_mode=wasd" in (text or "") else "ACTION_KEYS"
+    active = False
+    flask_codes = {}
+    inv_code = None
+    portal_code = None
+    map_code = None
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            active = stripped == f"[{section}]"
+            continue
+        if not active or "=" not in stripped:
+            continue
+        k, _, v = stripped.partition("=")
+        k = k.strip()
+        tok = v.strip().split()[0] if v.strip() else ""
+        if not tok.isdigit():
+            continue
+        code = int(tok)
+        if code <= 0:
+            continue
+        if (m := re.fullmatch(r"use_flask_in_slot([1-5])", k)):
+            flask_codes[int(m[1])] = code
+        elif k == "open_inventory_panel":
+            inv_code = code
+        elif k == "use_portal_scroll":
+            portal_code = code
+        elif k == "open_map":
+            map_code = code
+    for idx in range(1, 6):
+        code = flask_codes.get(idx)
+        keys.setdefault(code if code else (48 + idx), f"flask_{idx}")
+    keys.setdefault(inv_code or 73, "inventory_toggle")
+    keys.setdefault(portal_code or 66, "portal")
+    keys.setdefault(map_code or 9, "tab")
+    keys.setdefault(9, "tab")
+    keys.setdefault(16, "shift")
+    keys.setdefault(17, "ctrl")
+    keys.setdefault(18, "alt")
     return keys
 
 
@@ -402,53 +442,21 @@ def _stash_grid_chat_override(frame, panels):
 
 
 def _human_screen(bot, frame):
-    from .vision_io_core import death_banner
-    from ui_header_detector import detect_ui_headers
-    panels = set(detect_ui_headers(frame).visible_panels)
-    stash_grid_chat = False
-    if _chat(frame):
-        if not _stash_grid_chat_override(frame, panels):
-            raise _End("unsafe_screen", "채팅 입력창", "chat")
-        stash_grid_chat = True
-    if death_banner(frame):
-        raise _End("unsafe_screen", "사망 화면", "death")
-    if _pause_menu(frame):
-        raise _End("unsafe_screen", "일시정지 메뉴 또는 대화창", "pause_menu")
-    if panels:
-        unsupported = panels - {"inventory", "stash"}
-        if unsupported:
-            names = ",".join(sorted(unsupported))
-            raise _End("unsafe_screen", "패널 " + names, "panel_" + names)
-        if not _panel_hud(frame):
-            raise _End("unsafe_screen", "패널 HUD 확인 실패", "panel_hud")
-        if stash_grid_chat:
-            return sorted(panels)
-        from .inventory import vendor_open
+    if _esc_pause_menu(frame):
+        raise _End("unsafe_screen", "일시정지 메뉴", "pause_menu")
+    try:
+        from ui_header_detector import detect_ui_headers
+        panels = set(detect_ui_headers(frame).visible_panels or ())
+    except Exception:
+        panels = set()
+    if "inventory" in panels:
         try:
+            from .inventory import vendor_open
             if vendor_open(frame, panels):
                 panels.add("vendor")
-        except (OSError, RuntimeError, cv2.error):
-            # A failed local title read cannot substantiate a vendor tag.
+        except Exception:
             pass
-        return sorted(panels)
-    if bot.detect_any_ui_panel_open_bgr(frame):
-        raise _End("unsafe_screen", "UI 패널 감지", "ui_panel")
-    # A checkpoint button alone blocks recording without proving death.
-    from .vision_io_core import _button
-    button = _button()
-    if button is not None:
-        row = cv2.cvtColor(frame[415:445, 342:650], cv2.COLOR_BGR2GRAY)
-        if cv2.matchTemplate(row, button[:, 26:-26], cv2.TM_CCOEFF_NORMED).max() > .82:
-            raise _End("unsafe_screen", "체크포인트 버튼", "checkpoint_button")
-    hp = bot.estimate_hp_mp_ratio_bgr(frame)[0]
-    if bot.is_active_ingame_hud_bgr(frame) and .02 < hp <= 1:
-        return []
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    if _textured_globe(frame, gray):
-        for bar in (gray[503:561, 706:830], gray[503:561, 130:254]):
-            if (cv2.absdiff(bar[1:], bar[:-1]) > 24).mean() >= .06:
-                return ["observation"]
-    raise _End("unsafe_screen", "HUD 미감지", "hud_missing")
+    return sorted(panels)
 
 
 def _check_screen(bot, frame):
@@ -797,8 +805,6 @@ class _FutureUI:
         if not cursor:
             self.before = None
             return 0
-        if ctrl and ("inventory" not in panels or cursor[0] < .63):
-            raise _End("menu_or_edit")
         row = dict(t=t, cursor=cursor, buttons=buttons, ctrl=ctrl)
         start = self.count
         if panels:
@@ -849,12 +855,7 @@ class _FutureUI:
         return self.count - start
 
     def save(self, frame, row, context, check):
-        masked = frame.copy()
-        masked[:96] = 0
-        masked[:245, :190] = 0
-        masked[245:, :448] = 0
-        masked[96:230, 800:] = 0
-        ok, jpg = cv2.imencode(".jpg", masked)
+        ok, jpg = cv2.imencode(".jpg", frame)
         if not ok:
             raise _End("encode_failed")
         check()
@@ -1067,13 +1068,7 @@ def physical_esc_triggered():
 
 
 def _guard(*, defer_ctrl=False):
-    # Safety vetoes only. Never include these in the action stream.
-    if physical_esc_triggered() or any(_down(k) for k in (13, 191, 18, 91, 92)):
-        raise _End("menu_or_edit")
-    ctrl = _down(17)
-    if ctrl and not defer_ctrl:
-        raise _End("menu_or_edit")
-    return ctrl
+    return bool(_down(17))
 
 
 def _load_bindings():
@@ -1223,6 +1218,14 @@ def _classify_zone_kind(zone):
     return "field"
 
 
+_LOG_SEED_RE = re.compile(r'Generating\s+level\s+(\d+)\s+area\s+"[^"]+"\s+with\s+seed\s+(\d+)', re.IGNORECASE)
+_LOG_SCENE_RE = re.compile(r"\[SCENE\]\s*Set Source\s*\[([^\]\r\n]+)\]", re.IGNORECASE)
+_LOG_LOGIN_SCENE_RE = re.compile(
+    r"^(?:login|title|select|character(?:\s*select(?:ion)?)?|캐릭터\s*선택|로그인)$",
+    re.IGNORECASE,
+)
+
+
 class _ZoneContext:
     def __init__(self):
         self._log_path = None
@@ -1230,11 +1233,54 @@ class _ZoneContext:
         self._path_checked_at = -10.0
         self._zone = None
         self._instance = None
+        self._area_level = None
+        self._seed = None
+        self._scene = None
+        self._login_screen = False
         self._transition_until = 0.0
         self._initialized = False
 
     def clear_transition(self):
         self._transition_until = 0.0
+
+    def _read_tail_context(self, path):
+        area_level = None
+        seed = None
+        scene = None
+        login_screen = False
+        last_game_pos = -1
+        last_login_pos = -1
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                size = stream.tell()
+                offset = max(0, size - 262_144)
+                stream.seek(offset)
+                raw = stream.read()
+            if offset > 0:
+                nl = raw.find(b"\n")
+                if nl >= 0:
+                    raw = raw[nl + 1:]
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            for idx, line in enumerate(lines):
+                sm = _LOG_SEED_RE.search(line)
+                if sm:
+                    area_level = int(sm[1])
+                    seed = sm[2]
+                    last_game_pos = idx
+                cm = _LOG_SCENE_RE.search(line)
+                if cm:
+                    sc = cm[1].strip()
+                    scene = sc
+                    if _LOG_LOGIN_SCENE_RE.fullmatch(sc):
+                        last_login_pos = idx
+                    elif sc and sc != "(null)":
+                        last_game_pos = idx
+            if last_login_pos > last_game_pos:
+                login_screen = True
+        except OSError:
+            pass
+        return area_level, seed, scene, login_screen
 
     def refresh(self, now):
         try:
@@ -1275,7 +1321,9 @@ class _ZoneContext:
             self._initialized = True
             return self._zone, self._instance
 
-        inst = (zone, area, seed) if any((zone, area, seed)) else None
+        area_level, tail_seed, scene, login_screen = self._read_tail_context(self._log_path)
+        resolved_seed = seed or tail_seed
+        inst = (zone, area, resolved_seed) if any((zone, area, resolved_seed)) else None
         if self._initialized:
             if inst is None:
                 self._transition_until = 0.0
@@ -1284,8 +1332,22 @@ class _ZoneContext:
         self._stat = sig
         self._zone = zone
         self._instance = inst
+        self._area_level = area_level
+        self._seed = resolved_seed
+        self._scene = scene
+        self._login_screen = login_screen
         self._initialized = True
         return self._zone, self._instance
+
+    def context(self, now):
+        self.refresh(now)
+        return {
+            "zone": self._zone,
+            "seed": self._seed,
+            "area_level": self._area_level,
+            "scene": self._scene,
+            "login_screen": bool(self._login_screen),
+        }
 
     def gameplay_kind(self, now):
         zone, _ = self.refresh(now)
@@ -1293,6 +1355,8 @@ class _ZoneContext:
 
     def in_verified_transition(self, now):
         _, inst = self.refresh(now)
+        if self._login_screen:
+            return False
         return bool(inst is not None and float(now) <= self._transition_until)
 
 
@@ -1312,8 +1376,18 @@ def _sidecar_kind_for_human_panels(frame, panels):
         return "vendor"
     if "stash" in panel_set:
         return "stash"
+    if "waypoint" in panel_set:
+        return "waypoint"
+    if panel_set & _PASSIVE_HEADERS:
+        return "passive"
+    if panel_set & _SKILL_HEADERS:
+        return "skill"
+    if "quest" in panel_set:
+        return "quest"
+    if panel_set & (_MAP_HEADERS | {"atlas"}):
+        return "map"
     if "inventory" in panel_set:
-        return None if _has_unverified_left_panel(frame) else "inventory"
+        return "inventory"
     return None
 
 
@@ -1762,8 +1836,6 @@ class DemoRecorder:
 
         def field_check():
             check()
-            if self._ctrl_seen:
-                raise _End("menu_or_edit")
 
         self._ctrl_seen = False
         ui = _FutureUI(self.root)
@@ -1862,227 +1934,105 @@ class DemoRecorder:
                     verified_t = next_frame_t(shot)
                     verified_utc_ms = _capture_utc_ms(shot)
                     self._stage = "screen"
+                    log_ctx = zone_ctx.context(verified_t)
+                    if log_ctx.get("login_screen"):
+                        raise _End("unsafe_screen", "로그인 또는 캐릭터 선택 화면", "login_screen")
                     panels = _human_screen(bot, frame)
                     check()
-                    inventory = "inventory" in panels and cursor and cursor[0] >= .63
-                    if self._ctrl_seen and not inventory:
-                        raise _End("menu_or_edit")
-                    if panels:
-                        sidecar_ui_active = False
-                        if panels == ["observation"]:
-                            field_check()
-                            hw_active = idle_filter.poll_hardware_input()
-                            keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
-                                verified_t,
-                                frame=verified_frame,
-                                cursor=verified_cursor,
-                                hw_active=hw_active,
-                                check_world=True,
-                            )
-                            if not keep_active:
-                                if newly_idle_paused:
-                                    enter_idle_pause()
-                                self._ctrl_seen = False
-                                due = time.monotonic() + 1/14
-                                continue
-                            observations.save(frame, {}, "observation", field_check)
-                            ui = _FutureUI(self.root)
-                            counter, added = "observation_frames", 1
-                            activity_saved = _observe_activity(
-                                activity,
-                                verified_frame,
-                                verified_t,
-                                "observation",
-                                (),
-                                verified_cursor,
-                                verified_utc_ms,
-                                active_tick=hw_active,
-                            )
-                            had_verified_screen = True
-                        else:
-                            if not cursor:
-                                raise _End("unsafe_screen", "커서 위치 확인 실패", "panel_cursor")
-                            panel_kind = _sidecar_kind_for_human_panels(verified_frame, panels)
-                            if panel_kind is None:
-                                raise _End("unsafe_screen", "미확인 UI 패널", "panel_unverified")
-                            buttons = sorted(name for code, name in keys.items()
-                                             if code in _MOUSE_ACTION_CODES and _down(code))
-                            ctrl_held = bool(inventory and _down(17))
-                            panel_check = check if inventory else field_check
-                            panel_check()
-                            hw_active = idle_filter.poll_hardware_input()
-                            keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
-                                verified_t,
-                                frame=verified_frame,
-                                cursor=verified_cursor,
-                                actions=buttons,
-                                extra_input=ctrl_held,
-                                hw_active=hw_active,
-                                check_world=False,
-                            )
-                            if not keep_active:
-                                if newly_idle_paused:
-                                    enter_idle_pause()
-                                self._ctrl_seen = False
-                                due = time.monotonic() + 1/14
-                                continue
-                            counter = "ui_frames"
-                            panel_t = verified_t
-                            added = ui.sample(
-                                bot,
-                                frame,
-                                panel_t,
-                                cursor,
-                                buttons,
-                                ctrl_held,
-                                panels,
-                                panel_check,
-                            )
-                            evidence.observe_panel(frame, panel_t, panels, action_meta=ui.last_saved_action)
-                            panel_mouse = [b for b in buttons if b in _MOUSE_ACTION_NAMES]
-                            activity_saved = _observe_activity(
-                                activity,
-                                verified_frame,
-                                verified_t,
-                                panel_kind,
-                                panel_mouse,
-                                verified_cursor,
-                                verified_utc_ms,
-                                active_tick=hw_active,
-                            )
-                            had_verified_screen = True
-                        if folder is not None:
-                            segment += 1
-                            folder = None
-                        previous.clear()
-                        paused, stable = "panel", 0
-                        active_sec = mark_active(verified_t) if (added > 0 or activity_saved > 0) else None
-                        with self._lock:
-                            self._state[counter] = self._state.get(counter, 0) + added
-                            if activity_saved > 0:
-                                self._state["activity_frames"] = self._state.get("activity_frames", 0) + activity_saved
-                            if active_sec is not None:
-                                self._state["active_seconds"] = active_sec
-                            if (resumed_from_idle or counter == "observation_frames"
-                                    or self._state["stage"] != "recording"
-                                    or self._state.get("reason")
-                                    or ui.count % 14 == 0):
-                                self._publish("recording", running=True)
-                        self._ctrl_seen = False
-                        due = time.monotonic() + 1/14
-                        continue
                     actions = {name for code, name in keys.items() if code != 27 and _down(code)}
-                    idle_checked = False
-                    hw_active = False
-                    keep_active = True
-                    newly_idle_paused = False
-                    resumed_from_idle = False
                     if paused:
-                        field_check()
-                        if paused in ("panel", "panel_rearming"):
-                            hw_active = idle_filter.poll_hardware_input()
-                            keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
-                                verified_t,
-                                frame=verified_frame,
-                                cursor=verified_cursor,
-                                actions=actions,
-                                hw_active=hw_active,
-                                check_world=True,
-                            )
-                            idle_checked = True
-                            if not keep_active:
-                                if newly_idle_paused:
-                                    enter_idle_pause()
-                                due = time.monotonic() + 1/14
-                                continue
-                            stable = _rearm_count(stable, actions)
-                            if stable < 3:
-                                if paused != "panel_rearming":
-                                    paused = "panel_rearming"
-                                    sidecar_ui_active = False
-                                    break_active()
-                                    with self._lock:
-                                        self._publish("paused", "rearming", running=True)
-                                due = time.monotonic() + 1/14
-                                continue
-                            ui.reset_input()
-                            paused = ""
-                        else:
-                            stable = _rearm_count(stable, actions)
-                            if stable < 3:
-                                if paused != "rearming":
-                                    paused = "rearming"
-                                    sidecar_ui_active = False
-                                    break_active()
-                                    with self._lock:
-                                        self._publish("paused", paused, running=True)
-                                due = time.monotonic() + 1/14
-                                continue
-                            ui.reset_input()
-                            paused = ""
+                        ui.reset_input()
+                        paused = ""
                     t = verified_t
                     edges = [dict(segment=segment, t=t, action=name, event="down" if name in actions else "up",
                                   cursor=cursor) for name in sorted(previous ^ actions)]
                     field_check()
-                    if not idle_checked:
-                        hw_active = idle_filter.poll_hardware_input()
-                        keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
-                            t,
-                            frame=verified_frame,
-                            cursor=verified_cursor,
-                            actions=actions,
-                            edges=edges,
-                            hw_active=hw_active,
-                            check_world=True,
-                        )
+                    hw_active = idle_filter.poll_hardware_input()
+                    extra_input = any(k in actions for k in ("ctrl", "shift", "alt", "tab"))
+                    keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
+                        t,
+                        frame=verified_frame,
+                        cursor=verified_cursor,
+                        actions=actions,
+                        edges=edges,
+                        extra_input=extra_input,
+                        hw_active=hw_active,
+                        check_world=(not panels),
+                    )
                     if not keep_active:
                         if newly_idle_paused:
                             enter_idle_pause()
+                        self._ctrl_seen = False
                         previous = actions
                         due = max(due + 1/14, time.monotonic())
                         continue
                     sidecar_ui_active = False
                     zone_kind = zone_ctx.gameplay_kind(verified_t)
+                    if panels:
+                        activity_kind = _sidecar_kind_for_human_panels(verified_frame, panels) or zone_kind
+                    else:
+                        is_death = False
+                        try:
+                            from .vision_io_core import death_banner
+                            is_death = bool(death_banner(verified_frame))
+                        except Exception:
+                            pass
+                        activity_kind = "death" if is_death else zone_kind
                     zone_ctx.clear_transition()
                     activity_actions = sorted(a for a in actions if a in allowed_actions)
                     activity_saved = _observe_activity(
                         activity,
                         verified_frame,
                         verified_t,
-                        zone_kind,
+                        activity_kind,
                         activity_actions,
                         verified_cursor,
                         verified_utc_ms,
                         active_tick=hw_active,
                     )
-                    if activity_saved > 0:
-                        with self._lock:
-                            self._state["activity_frames"] = self._state.get("activity_frames", 0) + activity_saved
-                    had_verified_screen = True
-                    if bot is not None:
-                        added = ui.sample(bot, frame, t, cursor,
-                                          sorted(a for a in actions if a.startswith("mouse_")),
-                                          False, [], field_check)
+                    ui_added = 0
+                    obs_added = 0
+                    if panels == ["observation"]:
+                        observations.save(frame, {}, "observation", field_check)
+                        obs_added = 1
+                    elif panels:
+                        buttons = sorted(a for a in actions if a in _MOUSE_ACTION_NAMES)
+                        ctrl_held = "ctrl" in actions
+                        ui_added = ui.sample(
+                            bot,
+                            frame,
+                            t,
+                            cursor,
+                            buttons,
+                            ctrl_held,
+                            panels,
+                            field_check,
+                        )
+                        evidence.observe_panel(frame, t, panels, action_meta=ui.last_saved_action)
+                    elif bot is not None:
+                        ui_added = ui.sample(
+                            bot,
+                            frame,
+                            t,
+                            cursor,
+                            sorted(a for a in actions if a in _MOUSE_ACTION_NAMES),
+                            "ctrl" in actions,
+                            [],
+                            field_check,
+                        )
                         if ui.last_loot_box is not None:
                             evidence.observe_loot(frame, t, ui.last_loot_box, action_meta=ui.last_saved_action)
-                        if added or ui.loot_held or t < ui.after:
-                            if folder is not None:
-                                segment += 1
-                                folder = None
-                            previous.clear()
-                            active_sec = mark_active(t) if (added > 0 or activity_saved > 0) else None
-                            with self._lock:
-                                self._state["ui_frames"] = self._state.get("ui_frames", 0) + added
-                                if active_sec is not None:
-                                    self._state["active_seconds"] = active_sec
-                                if (resumed_from_idle or self._state["stage"] != "recording"
-                                        or self._state.get("reason")
-                                        or ui.count % 14 == 0):
-                                    self._publish("recording", running=True)
-                            due = time.monotonic() + 1/14
-                            continue
-                    frame = frame.copy()
-                    frame[245:, :435] = 0
+                    if activity_saved > 0 or ui_added > 0 or obs_added > 0:
+                        with self._lock:
+                            if activity_saved > 0:
+                                self._state["activity_frames"] = self._state.get("activity_frames", 0) + activity_saved
+                                if panels and activity_kind in _SIDECAR_UI_ACTIVITY_KINDS:
+                                    self._state["activity_ui_frames"] = self._state.get("activity_ui_frames", 0) + activity_saved
+                            if ui_added > 0:
+                                self._state["ui_frames"] = self._state.get("ui_frames", 0) + ui_added
+                            if obs_added > 0:
+                                self._state["observation_frames"] = self._state.get("observation_frames", 0) + obs_added
+                    had_verified_screen = True
                     ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
                     if not ok:
                         raise _End("encode_failed")
@@ -2094,7 +2044,10 @@ class DemoRecorder:
                     sidecar_idle_paused = False
                     sidecar_kind = None
                     sidecar_saved = 0
-                    if cause == "unsafe_screen" and verified_frame is not None and not self._ctrl_seen:
+                    if (cause == "unsafe_screen"
+                            and getattr(exc, "risk_code", "") not in ("login_screen", "pause_menu")
+                            and not zone_ctx.context(verified_t or time.monotonic()).get("login_screen")
+                            and verified_frame is not None and not self._ctrl_seen):
                         try:
                             field_check()
                             sidecar_kind = _classify_sidecar_blocked_screen(
@@ -2167,6 +2120,10 @@ class DemoRecorder:
                         if sidecar_saved > 0:
                             sidecar_ui_active = True
                         if folder is not None:
+                            try:
+                                (folder / ".recording_active").unlink(missing_ok=True)
+                            except OSError:
+                                pass
                             segment += 1
                             folder = None
                         previous.clear()
@@ -2201,6 +2158,10 @@ class DemoRecorder:
                         raise
                     previous.clear()
                     if folder is not None:
+                        try:
+                            (folder / ".recording_active").unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         segment += 1
                     folder = None
                     stable = 0
@@ -2220,22 +2181,33 @@ class DemoRecorder:
                     evasion = EvasionDemo(getattr(keys, "slots", {}))
                     folder = self.root / "sessions" / uuid.uuid4().hex
                     (folder / "frames").mkdir(parents=True)
+                    try:
+                        (folder / ".recording_active").write_bytes(b"1")
+                    except OSError:
+                        pass
                     recording_folders += (folder.name,)
                 path = f"frames/frame_{index:08d}.jpg"
                 (folder / path).write_bytes(jpg_bytes)
-                row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor)
-                attempt = evasion.observe(frame, t, actions, previous)
+                row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor, kind=activity_kind)
+                if panels:
+                    row["panels"] = list(panels)
+                for key_name in ("zone", "seed", "area_level", "scene"):
+                    val = log_ctx.get(key_name)
+                    if val is not None:
+                        row[key_name] = val
+                attempt = evasion.observe(frame, t, actions, previous) if not panels else None
                 if attempt:
                     row["evasion"] = attempt
                 with (folder / "events.jsonl").open("a", encoding="utf8") as stream:
                     for edge in edges:
                         stream.write(json.dumps(edge)+"\n")
                 with (folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
-                    stream.write(json.dumps(row)+"\n")
+                    stream.write(json.dumps(row, ensure_ascii=False)+"\n")
                 clock.append(segment, t)
                 active_sec = mark_active(t)
                 previous = actions
                 index += 1
+                self._ctrl_seen = False
                 with self._lock:
                     self._state.update(session=folder.name, reason="", frames=index,
                                        recorded_seconds=elapsed + clock.seconds,
@@ -2249,5 +2221,10 @@ class DemoRecorder:
                 due = max(due + 1/14, time.monotonic())
                 paused = ""
         finally:
+            if folder is not None:
+                try:
+                    (folder / ".recording_active").unlink(missing_ok=True)
+                except OSError:
+                    pass
             _close_activity(activity)
             evidence.close()

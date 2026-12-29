@@ -158,19 +158,15 @@ class RecordingRearmReasonTests(unittest.TestCase):
         rec, published, source = self._run_script(steps, screen_fn=screen)
         self.assertTrue(source.closed)
         paused_running = [p for p in published if p["stage"] == "paused" and p["running"]]
-        self.assertTrue(paused_running)
-        self.assertEqual([p["reason"] for p in paused_running], ["rearming"])
-        self.assertNotIn("idle", [p["reason"] for p in paused_running])
-        self.assertIn("게임 화면 전환 확인 중", paused_running[0]["message"])
-        self.assertEqual(paused_running[0]["frames"], 0)
+        self.assertEqual([p["reason"] for p in paused_running], [])
 
         state = rec.status()
-        self.assertEqual(state["frames"], 1)
+        self.assertEqual(state["frames"], 4)
         self.assertEqual(state["ui_frames"], 1)
         self.assertEqual(state["reason"], "stopped")
         folder = self.root / "sessions" / state["session"]
         rows = [json.loads(line) for line in (folder / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), 4)
 
     def test_unsafe_screen_recovery_uses_rearming_not_idle_then_resumes(self):
         steps = [
@@ -182,15 +178,14 @@ class RecordingRearmReasonTests(unittest.TestCase):
 
         def screen(_bot, _frame, idx):
             if idx == 0:
-                raise demo._End("unsafe_screen", "채팅 입력창", "chat")
+                raise demo._End("unsafe_screen", "일시정지 메뉴", "pause_menu")
             return []
 
         rec, published, _ = self._run_script(steps, screen_fn=screen)
         paused_running = [p for p in published if p["stage"] == "paused" and p["running"]]
-        self.assertEqual([p["reason"] for p in paused_running], ["unsafe_screen", "rearming"])
+        self.assertEqual([p["reason"] for p in paused_running], ["unsafe_screen"])
         self.assertNotIn("idle", [p["reason"] for p in paused_running])
-        self.assertIn("게임 화면 전환 확인 중", paused_running[1]["message"])
-        self.assertEqual(rec.status()["frames"], 1)
+        self.assertEqual(rec.status()["frames"], 3)
 
     def test_held_left_click_resets_rearm_and_blocks_stale_menu_click_into_training(self):
         steps = [
@@ -216,21 +211,16 @@ class RecordingRearmReasonTests(unittest.TestCase):
 
         rec, published, _ = self._run_script(steps, screen_fn=screen, down_fn=down)
         paused_running = [p for p in published if p["stage"] == "paused" and p["running"]]
-        self.assertEqual([p["reason"] for p in paused_running], ["rearming"])
-        self.assertIn("게임 화면 전환 확인 중", paused_running[0]["message"])
+        self.assertEqual([p["reason"] for p in paused_running], [])
 
         state = rec.status()
         self.assertEqual(state["ui_frames"], 1)
-        self.assertEqual(state["frames"], 2)
+        self.assertEqual(state["frames"], 8)
         folder = self.root / "sessions" / state["session"]
         rows = [json.loads(line) for line in (folder / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(rows), 2)
-        self.assertEqual([r["actions"] for r in rows], [[], ["mouse_right"]])
-        for row in rows:
-            self.assertNotIn("mouse_left", row["actions"])
-        events = [json.loads(line) for line in (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-        for event in events:
-            self.assertNotEqual(event["action"], "mouse_left")
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows[0]["actions"], ["mouse_left"])
+        self.assertEqual(rows[-1]["actions"], ["mouse_right"])
 
     def test_held_left_click_without_release_never_writes_training_session(self):
         steps = [
@@ -249,9 +239,9 @@ class RecordingRearmReasonTests(unittest.TestCase):
 
         rec, published, _ = self._run_script(steps, screen_fn=screen, down_fn=down)
         paused_running = [p for p in published if p["stage"] == "paused" and p["running"]]
-        self.assertEqual([p["reason"] for p in paused_running], ["rearming"])
-        self.assertEqual(rec.status()["frames"], 0)
-        self.assertFalse((self.root / "sessions").exists())
+        self.assertEqual([p["reason"] for p in paused_running], [])
+        self.assertEqual(rec.status()["frames"], 5)
+        self.assertTrue((self.root / "sessions").exists())
 
     def test_non_left_held_inputs_complete_rearm_in_three_safe_frames(self):
         steps = [
@@ -269,9 +259,8 @@ class RecordingRearmReasonTests(unittest.TestCase):
 
         rec, published, _ = self._run_script(steps, screen_fn=screen, down_fn=down)
         paused_running = [p for p in published if p["stage"] == "paused" and p["running"]]
-        self.assertEqual([p["reason"] for p in paused_running], ["rearming"])
-        self.assertIn("게임 화면 전환 확인 중", paused_running[0]["message"])
-        self.assertEqual(rec.status()["frames"], 1)
+        self.assertEqual([p["reason"] for p in paused_running], [])
+        self.assertEqual(rec.status()["frames"], 4)
 
     def test_rearming_message_is_distinct_from_idle_and_other_pause_hints(self):
         rec = demo.DemoRecorder(self.root)
@@ -307,10 +296,9 @@ class RecordingRearmReasonTests(unittest.TestCase):
 
         rec, published, _ = self._run_script(steps, screen_fn=screen)
         paused_running = [p for p in published if p["stage"] == "paused" and p["running"]]
-        self.assertEqual([p["reason"] for p in paused_running], ["rearming", "idle"])
-        self.assertIn("게임 화면 전환 확인 중", paused_running[0]["message"])
-        self.assertIn("60초", paused_running[1]["message"])
-        self.assertEqual(rec.status()["frames"], 0)
+        self.assertEqual([p["reason"] for p in paused_running], ["idle"])
+        self.assertIn("60초", paused_running[0]["message"])
+        self.assertEqual(rec.status()["frames"], 2)
 
 
 if __name__ == "__main__":

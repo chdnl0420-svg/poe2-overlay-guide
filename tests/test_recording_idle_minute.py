@@ -544,7 +544,7 @@ class RecordingIdleMinuteTests(unittest.TestCase):
 
         rec, stub, transitions = self._run_script(steps, hw_tick_fn=hw_tick)
 
-        self.assertEqual([r["t"] for r in stub.observed], [0.0, 55.0, 70.2, 130.1])
+        self.assertEqual([r["t"] for r in stub.observed], [0.0, 55.0, 70.0, 70.1, 70.2])
         self.assertFalse(any(r["active_tick"] for r in stub.observed))
 
         focus_pauses = [
@@ -557,7 +557,7 @@ class RecordingIdleMinuteTests(unittest.TestCase):
             if tr["running"] and tr["stage"] == "paused" and tr["reason"] == "idle" and tr["step"] >= 6
         ]
         self.assertEqual(len(idle_after_return), 1)
-        self.assertEqual(idle_after_return[0]["step"], 8)
+        self.assertEqual(idle_after_return[0]["step"], 7)
 
     def test_protected_privacy_screens_are_separate_reasons_reset_stale_idle_and_emit_no_raw_data(self):
         base = _base_frame(140)
@@ -577,7 +577,7 @@ class RecordingIdleMinuteTests(unittest.TestCase):
 
         def screen(_b, _f, idx):
             if idx == 2:
-                raise demo._End("unsafe_screen", "채팅 입력창", "chat")
+                raise demo._End("unsafe_screen", "일시정지 메뉴", "pause_menu")
             if idx == 3:
                 return ["inventory"]
             return []
@@ -587,7 +587,7 @@ class RecordingIdleMinuteTests(unittest.TestCase):
 
         rec, stub, transitions = self._run_script(steps, human_screen_fn=screen, hw_tick_fn=hw_tick)
 
-        self.assertEqual([r["t"] for r in stub.observed], [0.0, 55.0, 70.2, 130.1])
+        self.assertEqual([r["t"] for r in stub.observed], [0.0, 55.0, 57.0, 70.0, 70.1, 70.2])
         self.assertFalse(any(r["active_tick"] for r in stub.observed))
         unsafe_pauses = [
             tr for tr in transitions if tr["running"] and tr["stage"] == "paused" and tr["reason"] == "unsafe_screen"
@@ -599,7 +599,7 @@ class RecordingIdleMinuteTests(unittest.TestCase):
             if tr["running"] and tr["stage"] == "paused" and tr["reason"] == "idle" and tr["step"] >= 7
         ]
         self.assertEqual(len(idle_after_recovery), 1)
-        self.assertEqual(idle_after_recovery[0]["step"], 9)
+        self.assertEqual(idle_after_recovery[0]["step"], 8)
 
     def test_stop_flag_and_stop_honored_while_idle_paused(self):
         base = _base_frame(140)

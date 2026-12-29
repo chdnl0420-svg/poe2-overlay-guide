@@ -456,13 +456,10 @@ def _inspected_item(reader,frame,cursor):
     x,y = cursor
     box = (max(0,x-122),max(12,y-190),min(960,x+122),min(575,y+2))
     types = r"(?:아이템\s*(?:종류|유형)|아이템\s*클래스|item\s*class)\s*[:：]\s*(.+)"
-    allowed = (r"(?:양손\s*검|한손\s*검|화살통|활|장갑|장화|투구|갑옷|허리띠|반지|목걸이|화폐|플라스크|"
-               r"bows?|quivers?|currency|(?:one|two)[ -]hand swords?|gloves|boots|helmets?|body armours?|"
-               r"belts?|rings?|amulets?|(?:life |mana |utility )?flasks?)")
     for scale in (4.,2.):
         texts = [r["text"].strip() for r in reader.region(frame,box,scale)]
         kinds = [m[1].strip() for text in texts if (m:=re.fullmatch(types,text,re.I))]
-        if (len(kinds)!=1 or not re.fullmatch(allowed,kinds[0],re.I) or
+        if (len(kinds)!=1 or not kinds[0] or
                 any(re.search(r"경로석|waystone",line,re.I) for line in texts)):
             return None
     return 0
@@ -500,8 +497,9 @@ def _bag_stock(reader, frame, cursor, desired=1, supply=None):
         known = {p:supply.bag_readings[p][1] for p,stamp in current.items()
                  if p in supply.bag_readings and supply.bag_readings[p][0] == stamp}
         unknown = tuple(p for p in current if p not in known)
-        if not unknown:
-            return sum(t == desired for t in known.values()),int(free),()
+        matched = sum(t == desired for t in known.values())
+        if not unknown or matched > 0:
+            return matched,int(free),()
         return None,int(free),unknown
     if not points:
         return 0,int(free),()

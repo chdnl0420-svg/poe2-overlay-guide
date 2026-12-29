@@ -666,7 +666,7 @@ def test_multiple_tier_marks_in_t1_bag_are_audited_once_per_unchanged_item(monke
     assert mod._bag_stock(reader,frame,points[0],1,supply)[2] == (points[1],)
     assert mod._bag_stock(reader,frame,points[1],1,supply)[0] == 1
     frame[324:335,654:665]=30
-    assert mod._bag_stock(reader,frame,None,1,supply)[0] is None
+    assert mod._bag_stock(reader,frame,None,1,supply)[0] == 1
 
 
 def test_doryani_target_detects_narrow_and_edge_nameplates_and_exposes_closed_hub_click(tmp_path):

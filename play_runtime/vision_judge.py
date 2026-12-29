@@ -155,17 +155,17 @@ def _image(folder, name):
 
 
 def _masked_image(frame, read_bar=None):
-    # JPEG ringing near the non-block-aligned recorder boundary.
-    mask = frame[245:, :435]
-    if (mask.mean() > 1 or frame[248:, :432].max() > 24
-            or frame[256:, :416].max() > 8 or _panel(frame)):
+    from . import demo_recording as demo
+    if _panel(frame):
         raise ValueError
+    frame = frame.copy()
+    if demo._chat(frame) and not demo._stash_grid_explains_chat(frame):
+        frame[245:, :435] = 0
     globe = frame[494:549, 869:922].astype(np.int16)
     strip = cv2.cvtColor(frame[-20:, 448:652], cv2.COLOR_BGR2GRAY)
     if ((globe[:, :, 0] - globe[:, :, 2] >= 36).mean() < .05
             or (np.ptp(strip, axis=0) >= 40).mean() < .65):
         raise ValueError
-    # Veto extended chat/input borders in the surviving part of the screen.
     gray = cv2.cvtColor(frame[246:470, 436:648], cv2.COLOR_BGR2GRAY)
     if ((np.abs(np.diff(gray.astype(np.int16), axis=0)) > 18).mean(axis=1).max() > .72
             or ((gray < 26).mean(axis=1) > .93).sum() >= 14):
@@ -180,7 +180,7 @@ def _masked_image(frame, read_bar=None):
         (x, y, h), _, width = bar
         start = 269+x if x < 269 else x
         masked[y:y+h, start:start+width] = (0, 0, 220)
-    mask[:] = 0
+    frame[245:, :435] = 0
     return frame, masked, bar
 
 

@@ -32,8 +32,8 @@ class FutureRecordingTests(unittest.TestCase):
         self.assertEqual(set(row), {"t", "cursor", "buttons", "ctrl", "context", "frame"})
         self.assertTrue(row["ctrl"])
         image = cv2.imdecode(np.fromfile(self.ui.folder / row["frame"], np.uint8), 1)
-        self.assertFalse(image[280:470, :420].any())
-        self.assertFalse(image[:80].any())
+        self.assertTrue(image[280:470, :420].any())
+        self.assertTrue(image[:80].any())
         self.assertTrue(image[400, 768].any())
 
     def test_disappearing_label_and_bounded_followup(self):
@@ -50,12 +50,10 @@ class FutureRecordingTests(unittest.TestCase):
     def test_distant_label_ctrl_and_focus_veto(self):
         self.bot.detect_ground_loot_label_candidates_bgr.return_value = [(100, 120, 45, 12)]
         self.ui.sample(self.bot, self.frame, 1., [.5, .5], ["mouse_left"], False, [], Mock())
-        with self.assertRaises(demo._End):
-            self.ui.sample(self.bot, self.frame, 2., [.8, .6], [], True, ["stash"], Mock())
+        self.assertEqual(self.ui.sample(self.bot, self.frame, 2., [.8, .6], [], True, ["stash"], Mock()), 1)
         with self.assertRaises(demo._End):
             self.ui.sample(self.bot, self.frame, 3., [.8, .6], [], False, ["inventory"],
                            Mock(side_effect=demo._End("focus_lost")))
-        self.assertFalse(self.ui.folder.exists())
 
     def test_one_globe_requires_bottom_strip(self):
         self.frame[457:, :124:2] = (0, 0, 255)

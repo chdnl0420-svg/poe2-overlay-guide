@@ -22,6 +22,8 @@ from .vision_ranger import RangerCombat, PREPARATIONS
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import DEATH_PENALTY, Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy, SteeringValue
+from .vision_reward_net import VisionRewardNet, build_vec_in
+from .github_sync import enqueue_audit_sample, upload_pending_audits
 from .vision_survey import Survey,wall_observation,remaining_surface,registration
 from .vision_score_scene import _overlay_crop
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, EXTRA_TARGETS_END,
@@ -121,7 +123,15 @@ def _in_forbidden_ui(signals):
 
 class ScoreRun:
     def __init__(self, root, encoder, session):
-        folder = Path(root) / "score_rl"
+        self.root = Path(root)
+        folder = self.root / "score_rl"
+        self.reward_net = VisionRewardNet.load_from_root(self.root)
+        self._reward_net_before = None
+        self._audit_dir = self.root / "audit_queue"
+        self._audit_counter = 0
+        self._audit_last_upload = 0.0
+        self._audit_upload_thread = None
+        self.auto_upload_audits = False
         self.session = session
         self.encoder = encoder
         self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
@@ -229,6 +239,7 @@ class ScoreRun:
         self._prev_ring_min_d = self._proposal_ring_min_d = self._best_ring_min_d = None
         self._valid_portal_zone = ""
         self._valid_portal_at = -math.inf
+        self._dead_portal_zone = ""
 
     def _activating_now(self, zone, now):
         return (
@@ -243,7 +254,8 @@ class ScoreRun:
             "activated" not in self.book.stages
             and self.activation is None
             and (
-                (bool(self.book.unfinished) and self.book.unfinished in (self.book.overtime_return, self.book.early_exited))
+                (bool(self._dead_portal_zone) and self._dead_portal_zone == self.zone)
+                or (bool(self.book.unfinished) and self.book.unfinished in (self.book.overtime_return, self.book.early_exited))
                 or (bool(self.book.last_clear) and self.book.last_clear in self.book.cleared and self.book.last_clear in self.book.returned)
             )
         )
@@ -251,6 +263,21 @@ class ScoreRun:
     def _clear_valid_portal(self):
         self._valid_portal_zone = ""
         self._valid_portal_at = -math.inf
+        self._dead_portal_zone = ""
+
+    def mark_dead_portal_from_log(self, zone):
+        if zone and zone == self.book.private_hub:
+            self._clear_valid_portal()
+            self._dead_portal_zone = zone
+            self.activation = None
+            self._activation_inserted = None
+            self.book.stages.discard("activated")
+            if not self.book.unfinished:
+                last_map = self.book.last_clear if (self.book.last_clear and self.book.last_clear != self.book.private_hub) else next((z for z in sorted(self.book.seen) if z != self.book.private_hub), "")
+                if last_map:
+                    self.book.unfinished = self.book.overtime_return = last_map
+            else:
+                self.book.overtime_return = self.book.unfinished
 
     def has_portal_available(self, scene, zone, now=None):
         at = self.last_frame if now is None else now
@@ -1672,6 +1699,7 @@ class ScoreRun:
             signals.add("waypoint")
         self.was_open = visible
         if self.activation_confirmed(scene, zone, captured):
+            self._dead_portal_zone = ""
             self.supply.stash_counts = None
             signals.add("activated")
             if self._activation_inserted == zone and zone == self.book.private_hub:
@@ -1897,6 +1925,7 @@ class ScoreRun:
                     self.rewards["approach"] = min(.35, .003 * progress)
                     self.rewards.pop("stall", None)
             if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and not getattr(self.reader, "log_loading", False)
                     and captured - self.last_danger >= 2. and not self.rewards.keys()-{"map_overtime"}
                     and previous.offered > 1 and not self.moved and abs(scene.shift) < 2.):
                 self.rewards["delay"] = -.065 * min(2., captured - self.ack_time)
@@ -2039,6 +2068,62 @@ class ScoreRun:
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:
+                if (not terminal and isinstance(frame, np.ndarray) and frame.ndim == 3
+                        and self._reward_net_before is not None
+                        and self._reward_net_before.shape == frame.shape):
+                    zk = "atlas_tree" if previous.screen == "atlas_tree" else previous.screen
+                    if self.reward_net is not None:
+                        rn_score, rn_unc, rn_vec = self.reward_net.predict(
+                            self._reward_net_before, frame, previous.action.point, previous.vector, zk
+                        )
+                        self.rewards["reward_net"] = round(0.35 * rn_score, 4)
+                    else:
+                        rn_score, rn_unc = 0.0, 1.0
+                        rn_vec = build_vec_in(previous.vector, zk)
+                    self._audit_counter += 1
+                    stalled_sec = float(previous.stalled or 0.0)
+                    if (self._audit_counter % 25 == 0
+                            or (self.reward_net is not None and rn_unc >= 0.45)
+                            or stalled_sec >= 10.0):
+                        pt = getattr(previous.action, "point", None)
+                        pt_list = [float(pt[0]), float(pt[1])] if pt is not None else None
+                        enqueue_audit_sample(
+                            self._audit_dir,
+                            self._reward_net_before,
+                            frame,
+                            rn_vec,
+                            rn_score,
+                            rn_unc,
+                            {
+                                "zone": previous.zone,
+                                "screen": previous.screen,
+                                "action": self._name(previous.action),
+                                "point": pt_list,
+                                "coord_space": "960x576",
+                                "stalled": stalled_sec,
+                                "captured": float(previous.captured),
+                            },
+                        )
+                        now_mono = time.monotonic()
+                        if self.auto_upload_audits:
+                            pending_count = sum(
+                                1 for p in self._audit_dir.iterdir()
+                                if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+                            ) if self._audit_dir.is_dir() else 0
+                            elapsed_audit = now_mono - self._audit_last_upload
+                            busy = self._audit_upload_thread is not None and self._audit_upload_thread.is_alive()
+                            if not busy and (pending_count >= 20 or (pending_count >= 1 and elapsed_audit >= 360.0)):
+                                self._audit_last_upload = now_mono
+                                import threading
+                                t = threading.Thread(
+                                    target=upload_pending_audits,
+                                    args=(self._audit_dir,),
+                                    kwargs={"min_batch": 1},
+                                    daemon=True,
+                                )
+                                self._audit_upload_thread = t
+                                t.start()
+                self._reward_net_before = None
                 bootstrap_blocked = terminal or bool({"interface_waste", "repeat_view", "repeat_map", "forbidden_action"}.intersection(self.rewards))
                 total_reward = sum(self.rewards.values())
                 if bootstrap_blocked and not terminal and total_reward < 0.:
@@ -2150,6 +2235,7 @@ class ScoreRun:
             (self._field_blocked_dir if scene.screen == "field" else self._hub_blocked_dir if scene.screen == "hideout" else None)
             if offer_stalled > 0. else None
         )
+        self._reward_net_before = frame.copy() if (isinstance(frame, np.ndarray) and frame.ndim == 3) else None
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               self.policy.chosen_probability, len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(signals),

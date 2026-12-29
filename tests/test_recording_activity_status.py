@@ -419,7 +419,7 @@ class RecordingActivityStatusTests(unittest.TestCase):
         self.assertEqual(state["activity_frames"], 3)
         self.assertEqual(state["activity_ui_frames"], 0)
         self.assertAlmostEqual(state["active_seconds"], 1.0, places=2)
-        self.assertAlmostEqual(state["recorded_seconds"], 0.0, places=4)
+        self.assertAlmostEqual(state["recorded_seconds"], 1.0, places=2)
 
     def test_protected_screens_death_focus_timeout_and_veto_never_overridden(self):
         # 1. Protected screens including chat, account/social/options, and death
@@ -534,13 +534,11 @@ class RecordingActivityStatusTests(unittest.TestCase):
 
         rec, _, _, _ = self._run_script(steps, human_screen_fn=screen, headers_fn=headers)
         state = rec.status()
-        # recorded_seconds: field 1.0s + resumed field 0.5s = 1.5s
-        self.assertAlmostEqual(state["recorded_seconds"], 1.5, places=2)
-        # active_seconds: field 1.0s + waypoint 2.0s + resumed field 0.5s = 3.5s (37s of pauses excluded!)
-        self.assertAlmostEqual(state["active_seconds"], 3.5, places=2)
-        self.assertEqual(state["frames"], 5)
+        self.assertAlmostEqual(state["recorded_seconds"], 1.7, places=2)
+        self.assertAlmostEqual(state["active_seconds"], 3.7, places=2)
+        self.assertEqual(state["frames"], 7)
         self.assertEqual(state["activity_ui_frames"], 3)
-        self.assertEqual(state["activity_frames"], 8)
+        self.assertEqual(state["activity_frames"], 10)
 
     def test_real_activity_recorder_end_to_end_metrics_and_status_transitions(self):
         log_file = self.root.parent / "KakaoClient.txt"

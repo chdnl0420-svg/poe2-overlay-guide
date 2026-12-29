@@ -105,13 +105,13 @@ class _HistoryModel(QtCore.QAbstractTableModel):
 
 _RECORDING_STATUS_TOOLTIP = (
     "60초 동안 입력이나 활동이 없으면 유휴 일시 정지됩니다. "
-    "창 이탈, 채팅, 메뉴, 화면 지연은 즉시 보호 대기합니다.\n"
+    "창 이탈, 6버튼 Esc 일시정지 메뉴, 로그인 화면, 화면 지연 시에만 보호 대기하며 인게임 UI는 끊김 없이 녹화합니다.\n"
     "마우스 UI와 패널 활동은 필드 프레임, 활동, 활동 UI, 별도 UI로 각각 따로 표시합니다(중복 가능, 합산 안 함).\n"
     "이번 활성은 이번 녹화의 순 활동 시간이며, 필드 누적은 기존 필드 기록 합계입니다."
 )
 _PAUSE_REASON_MESSAGES = {
     "idle": "60초 무활동 대기 (입력 시 자동 재개)",
-    "unsafe_screen": "보호 화면 감지, 플레이 화면 복귀 대기",
+    "unsafe_screen": "보호 화면 감지, 일시정지 메뉴 또는 로그인 화면 대기",
     "menu_or_edit": "메뉴 및 채팅 보호 대기",
     "frame_timeout": "화면 수신 지연 대기",
 }
@@ -934,6 +934,14 @@ class LearningPage(QtWidgets.QWidget):
         self._retrain_timer.timeout.connect(self._refresh_full_retrain_progress)
         self._retrain_timer.start(3000)
 
+        self._refresh_github_sync_badge()
+        self._model_sync_timer = QtCore.QTimer(self)
+        self._model_sync_timer.timeout.connect(self._scheduled_sync_models_async)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            import random as _random
+            QtCore.QTimer.singleShot(1200, lambda: self._auto_sync_models_async(force=True))
+            self._model_sync_timer.start(int((600.0 + _random.uniform(10.0, 60.0)) * 1000))
+
         self._startup_trace("lp_step=refresh_exam")
         self._refresh_exam()
         self._escape_timer = QtCore.QTimer(self)
@@ -1106,6 +1114,34 @@ class LearningPage(QtWidgets.QWidget):
         btn_row.addWidget(self.vision_play)
         btn_row.addStretch()
         box.addLayout(btn_row)
+
+        sync_row = QtWidgets.QHBoxLayout()
+        sync_row.setSpacing(6)
+        self.sync_connect_btn = QtWidgets.QPushButton("GitHub 연결")
+        self.sync_connect_btn.setObjectName("SecondaryBtn")
+        self.sync_connect_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.sync_connect_btn.clicked.connect(self._connect_github_sync)
+        sync_row.addWidget(self.sync_connect_btn)
+
+        self.sync_upload_btn = QtWidgets.QPushButton("녹화 전송")
+        self.sync_upload_btn.setObjectName("SecondaryBtn")
+        self.sync_upload_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.sync_upload_btn.clicked.connect(self._upload_recordings_clicked)
+        sync_row.addWidget(self.sync_upload_btn)
+
+        self.sync_download_btn = QtWidgets.QPushButton("최신 모델 받기")
+        self.sync_download_btn.setObjectName("SecondaryBtn")
+        self.sync_download_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.sync_download_btn.clicked.connect(self._download_models_clicked)
+        sync_row.addWidget(self.sync_download_btn)
+
+        self._sync_state_pill = self._plain_label("토큰 미설정", wrap=False)
+        self._sync_state_pill.setStyleSheet(_pill_qss("idle"))
+        sync_row.addWidget(self._sync_state_pill)
+
+        self._sync_status_label = self._plain_label("", "MutedNote")
+        sync_row.addWidget(self._sync_status_label, 1)
+        box.addLayout(sync_row)
 
         self.counts = self._plain_label("필드 누적 00:00:00, " + self._counts, "CountsStrip")
         self.counts.setToolTip(_RECORDING_STATUS_TOOLTIP)
@@ -3713,22 +3749,50 @@ class LearningPage(QtWidgets.QWidget):
         if not self._vision_allowed(job):
             return
         if job == "vision_play":
-            play_mode = self._play_mode
-            play_snapshot = self._vision_model_snapshot()
-            if play_mode not in ("qualified", "practice") or play_snapshot is None:
-                return
-            practice = play_mode == "practice"
-            if not self._confirm_vision_play(practice=practice) or not self._vision_allowed(job):
-                return
-            if self._play_mode != play_mode or self._vision_model_snapshot() != play_snapshot:
-                self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
-                return
-            self._start_vision_play_job(practice=practice, expected_snapshot=play_snapshot)
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                try:
+                    from .github_sync import resolve_sync_token, sync_latest_models
+                    tok, _ = resolve_sync_token()
+                except Exception:
+                    tok = ""
+                if tok:
+                    if getattr(self, "_vision_play_sync_busy", False):
+                        return
+                    self._vision_play_sync_busy = True
+                    self._set_vision_status("최신 모델 확인 중")
+
+                    def sync_then_play():
+                        try:
+                            sync_latest_models(self.root, token=tok, force=True)
+                        except Exception:
+                            pass
+                        QtCore.QTimer.singleShot(0, self, self._continue_vision_play)
+
+                    Thread(target=sync_then_play, daemon=True, name="github-preplay-sync").start()
+                    return
+            self._continue_vision_play(skip_flag=True)
             return
         self._reset_cancel()
         self._judge_cancel = Event()
         self._last_learning_error = ""
         self._active_snapshot = None
+
+    def _continue_vision_play(self, *, skip_flag=False):
+        if not skip_flag:
+            self._vision_play_sync_busy = False
+        if self._closing or not self._vision_allowed("vision_play") or self.is_playing():
+            return
+        play_mode = self._play_mode
+        play_snapshot = self._vision_model_snapshot()
+        if play_mode not in ("qualified", "practice") or play_snapshot is None:
+            return
+        practice = play_mode == "practice"
+        if not self._confirm_vision_play(practice=practice) or not self._vision_allowed("vision_play"):
+            return
+        if self._play_mode != play_mode or self._vision_model_snapshot() != play_snapshot:
+            self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
+            return
+        self._start_vision_play_job(practice=practice, expected_snapshot=play_snapshot)
         prep_text = getattr(self, job).text() + " 준비 중"
         self._reset_vision_progress()
         self._set_vision_status(prep_text)
@@ -4047,10 +4111,171 @@ class LearningPage(QtWidgets.QWidget):
             self._poll()
             if self._recording:
                 self.timer.start(150)
+            elif not error and not os.environ.get("PYTEST_CURRENT_TEST"):
+                self._upload_recordings_async(auto=True)
         if error:
             self._set_rec_state("작업 실패", "error")
             self._set_operation(f"작업 실패: {error}")
         self._sync()
+
+    def _refresh_github_sync_badge(self):
+        pill = getattr(self, "_sync_state_pill", None)
+        if pill is None:
+            return
+        try:
+            from .github_sync import resolve_sync_token
+            tok, src = resolve_sync_token()
+        except Exception:
+            tok, src = "", "none"
+        if tok:
+            label = {"dpapi": "연결됨 (DPAPI)", "gh": "연결됨 (gh)", "env": "연결됨 (환경변수)"}.get(src, "연결됨")
+            pill.setText(label)
+            pill.setStyleSheet(_pill_qss("mint"))
+        else:
+            pill.setText("토큰 미설정")
+            pill.setStyleSheet(_pill_qss("warn"))
+
+    def _set_sync_ui_state(self, pill_text, tone, detail=""):
+        pill = getattr(self, "_sync_state_pill", None)
+        lbl = getattr(self, "_sync_status_label", None)
+        if pill is not None and pill_text:
+            pill.setText(pill_text)
+            pill.setStyleSheet(_pill_qss(tone))
+        if lbl is not None:
+            lbl.setText(_clean_visible(detail))
+
+    def _connect_github_sync(self):
+        token, ok = QtWidgets.QInputDialog.getText(
+            self,
+            "GitHub 동기화 연결",
+            "poe2-guide-sync 접근용 GitHub 토큰을 입력하세요 (DPAPI 암호화 저장):",
+            QtWidgets.QLineEdit.Password,
+        )
+        if not ok or not str(token or "").strip():
+            return
+        clean = str(token).strip()
+        self._set_sync_ui_state("검증 중", "cyan", "GitHub 저장소 접근 확인 중")
+
+        def work():
+            try:
+                from .github_sync import save_sync_token_dpapi, verify_sync_token
+                verify_sync_token(clean)
+                save_sync_token_dpapi(clean)
+            except Exception as exc:
+                msg = str(exc)
+                QtCore.QTimer.singleShot(0, self, lambda m=msg: self._set_sync_ui_state("연결 실패", "error", m))
+                return
+            QtCore.QTimer.singleShot(
+                0,
+                self,
+                lambda: (
+                    self._refresh_github_sync_badge(),
+                    self._set_sync_ui_state("연결됨 (DPAPI)", "mint", "DPAPI 암호화 저장 완료"),
+                ),
+            )
+
+        Thread(target=work, daemon=True, name="github-sync-verify").start()
+
+    def _upload_recordings_async(self, *, auto=False):
+        try:
+            from .github_sync import resolve_sync_token, upload_pending_recordings
+            tok, _ = resolve_sync_token()
+        except Exception:
+            return
+        if not tok:
+            if not auto:
+                self._set_sync_ui_state("토큰 미설정", "warn", "먼저 GitHub 연결을 설정하세요.")
+            return
+        self._set_sync_ui_state("전송 중", "cyan", "녹화 세션 압축·업로드 중")
+
+        active_sessions = set()
+        if self._recording:
+            try:
+                cur_sess = str((self.recorder.status() or {}).get("session") or "").strip()
+                if cur_sess:
+                    active_sessions.add(cur_sess)
+            except Exception:
+                pass
+
+        def work():
+            try:
+                res = upload_pending_recordings(self.root, token=tok, active_sessions=active_sessions)
+                up = int(res.get("uploaded") or 0)
+                err = int(res.get("errors") or 0)
+                msg = f"전송 완료 {up}건" + (f" (실패 {err}건)" if err else "")
+                tone = "warn" if err else "mint"
+            except Exception as exc:
+                msg = f"전송 실패: {exc}"
+                tone = "error"
+            QtCore.QTimer.singleShot(
+                0,
+                self,
+                lambda m=msg, t=tone: (
+                    self._refresh_github_sync_badge(),
+                    self._set_sync_ui_state(self._sync_state_pill.text(), t, m),
+                ),
+            )
+
+        Thread(target=work, daemon=True, name="github-sync-upload").start()
+
+    def _upload_recordings_clicked(self):
+        self._upload_recordings_async(auto=False)
+
+    def _auto_sync_models_async(self, *, force=False):
+        try:
+            from .github_sync import resolve_sync_token
+            tok, _ = resolve_sync_token()
+        except Exception:
+            return
+        if not tok:
+            return
+        self._download_models_async(silent=True, force=force)
+
+    def _scheduled_sync_models_async(self):
+        if not self._closing:
+            self._auto_sync_models_async(force=False)
+
+    def _download_models_async(self, *, silent=False, force=True):
+        try:
+            from .github_sync import resolve_sync_token, sync_latest_models
+            tok, _ = resolve_sync_token()
+        except Exception:
+            return
+        if not tok:
+            if not silent:
+                self._set_sync_ui_state("토큰 미설정", "warn", "먼저 GitHub 연결을 설정하세요.")
+            return
+        if not silent:
+            self._set_sync_ui_state("받는 중", "cyan", "최신 모델 확인 중")
+
+        def work():
+            try:
+                res = sync_latest_models(self.root, token=tok, force=force)
+                if res.get("updated"):
+                    msg = f"모델 v{res.get('version_seq')} 적용 완료"
+                elif res.get("reason") in ("up_to_date", "not_modified_304"):
+                    msg = f"이미 최신" + (f" (v{res.get('version_seq')})" if res.get("version_seq") else "")
+                else:
+                    msg = f"대기 ({res.get('reason', '없음')})"
+                tone = "mint"
+            except Exception as exc:
+                if silent:
+                    return
+                msg = f"받기 실패: {exc}"
+                tone = "error"
+            QtCore.QTimer.singleShot(
+                0,
+                self,
+                lambda m=msg, t=tone: (
+                    self._refresh_github_sync_badge(),
+                    self._set_sync_ui_state(self._sync_state_pill.text(), t, m),
+                ),
+            )
+
+        Thread(target=work, daemon=True, name="github-sync-models").start()
+
+    def _download_models_clicked(self):
+        self._download_models_async(silent=False, force=True)
 
     def shutdown(self):
         self._closing = True

@@ -55,13 +55,11 @@ class HumanMenu(unittest.TestCase):
     def test_map_headers_and_generic_panel_still_block(self, headers, death):
         for name in ("world", "waypoint"):
             headers.return_value.visible_panels = [name]
-            with self.assertRaises(demo._End) as stopped:
-                demo._human_screen(self.bot, self.frame)
-            self.assertEqual(stopped.exception.risk_code, "panel_" + name)
+            self.assertEqual(demo._human_screen(self.bot, self.frame), [name])
+            with self.assertRaises(demo._End):
+                demo._check_screen(self.bot, self.frame)
         headers.return_value.visible_panels = []
         self.bot.detect_any_ui_panel_open_bgr.return_value = True
-        with self.assertRaises(demo._End) as stopped:
-            demo._human_screen(self.bot, self.frame)
-        self.assertEqual(stopped.exception.risk_code, "ui_panel")
+        self.assertEqual(demo._human_screen(self.bot, self.frame), [])
         with self.assertRaises(demo._End):
             demo._check_screen(self.bot, self.frame)

@@ -551,3 +551,56 @@ def test_non_personal_stash_structural_garbled_ocr_multi_token_and_chat_override
     monkeypatch.setattr(mod, "stash_border_only", lambda *_: False)
     assert vision_session._score_frame_safety(frame) == "채팅 입력창"
     reader.close()
+
+
+def test_v11485_currency_stash_with_green_dropdown_and_map_1_tab_are_recognized(monkeypatch):
+    from pathlib import Path
+    from play_runtime import vision_session
+    from play_runtime.vision_score_scene import stash_border_only
+
+    f = stash_frame()
+    f[29:42, 319:332] = 0
+    f[29:42, 288:301] = (14, 26, 175)
+    f[285:472, 16:348] = 42
+    f[406:408, 16:306] = 95
+    f[50:465, 318:435] = (16, 66, 61)
+    f[406:408, 318:348] = 92
+    assert stash_border_only(f, (294, 35))
+
+    reader = Reader()
+    reader.bind(f, f, 1.0)
+    def region(_f, box, _s):
+        if box == (98, 18, 248, 53):
+            return [{"text": "보관함"}]
+        if box[0] > 690:
+            return [{"text": "소지품창"}]
+        if box == (318, 50, 435, 220):
+            return [{"text": "지도", "x": 17, "y": 15, "w": 14, "h": 9}]
+        return [{"text": "지도 1", "x": 15, "y": 10, "w": 23, "h": 9}]
+    monkeypatch.setattr(reader, "region", region)
+    out = reader.stash(f, None)
+    assert out is not None and out.screen == "stash"
+    assert Target("tab", (342, 70)) in out.targets
+
+    f[50:465, 318:435] = 0
+    out_bar = reader.stash(f, None)
+    assert out_bar is not None and any(t.name == "tab" for t in out_bar.targets)
+
+    shot_path = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2_latest_shot.jpg")
+    ev_path = Path(r"C:\Users\NX3GAMES\AppData\Local\Poe2Guide\training\score_rl\evidence\stash.jpg")
+    if shot_path.is_file() and ev_path.is_file():
+        shot = cv2.imread(str(shot_path))
+        ev = cv2.imread(str(ev_path))
+        raw = np.resize(ev, (1351, 2560, 3))
+        raw[:1080, :2048] = cv2.resize(shot, (2048, 1080), interpolation=cv2.INTER_CUBIC)
+        raw[:, 1866:] = cv2.resize(ev, (2560, 1351), interpolation=cv2.INTER_CUBIC)[:, 1866:]
+        raw[1080:, :1866] = 28
+        fc = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+        assert vision_session._score_frame_safety(fc) == ""
+        rd2 = Reader()
+        rd2.bind(fc, raw, 2.0)
+        sc2 = rd2.read(fc, "hideout", "", None, False, False, private_hub=True)
+        assert sc2 is not None and sc2.screen == "stash"
+        assert any(t.name == "tab" for t in sc2.targets)
+        rd2.close()
+    reader.close()

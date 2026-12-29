@@ -54,6 +54,17 @@ ALLOWED_ACTIONS = frozenset({
     "mouse_middle",
     "mouse_x1",
     "mouse_x2",
+    "ctrl",
+    "shift",
+    "alt",
+    "tab",
+    "flask_1",
+    "flask_2",
+    "flask_3",
+    "flask_4",
+    "flask_5",
+    "inventory_toggle",
+    "portal",
 })
 
 FORBIDDEN_PANELS = frozenset({
@@ -271,22 +282,22 @@ def _stash_grid_allowed(frame: np.ndarray) -> bool:
 
 
 def _has_pause_menu(frame: np.ndarray) -> bool:
-    menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
-    edges = np.diff(menu, axis=0)
-    up = (edges > 12).mean(axis=1) > 0.65
-    down = (edges < -12).mean(axis=1) > 0.65
-    level = np.median(menu, axis=1)
-    flat = (level < 100) & ((np.abs(menu - level[:, None]) <= 12).mean(axis=1) >= 0.70)
-    lines = np.flatnonzero(up | down)
-    for top in np.flatnonzero(down):
-        for bottom in np.flatnonzero(up[top + 38:]) + top + 38:
-            if flat[top + 1:bottom + 1].mean() >= 0.65:
-                return True
-    borders = []
-    for y in lines:
-        if flat[max(0, y - 2):y + 4].any() and (not borders or y - borders[-1] > 3):
-            borders.append(y)
-    return len(borders) >= 6 and int(up.sum()) >= 3 and int(down.sum()) >= 3 and float(flat.mean()) >= 0.35
+    try:
+        from .demo_recording import _esc_pause_menu
+        return bool(_esc_pause_menu(frame))
+    except Exception:
+        menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
+        edges = np.diff(menu, axis=0)
+        up = (edges > 12).mean(axis=1) > 0.65
+        down = (edges < -12).mean(axis=1) > 0.65
+        level = np.median(menu, axis=1)
+        flat = (level < 100) & ((np.abs(menu - level[:, None]) <= 12).mean(axis=1) >= 0.70)
+        lines = np.flatnonzero(up | down)
+        borders = []
+        for y in lines:
+            if flat[max(0, y - 2):y + 4].any() and (not borders or y - borders[-1] > 3):
+                borders.append(y)
+        return len(borders) >= 6 and int(up.sum()) >= 3 and int(down.sum()) >= 3 and float(flat.mean()) >= 0.35
 
 
 def _inspect_headers_safe(frame: np.ndarray, kind: str) -> tuple[bool, frozenset[str]]:
@@ -316,12 +327,16 @@ def _detect_headers_safe(frame: np.ndarray, kind: str) -> bool:
 
 
 def _inspect_safe_frame(frame: np.ndarray, kind: str) -> tuple[bool, frozenset[str]]:
-    if _has_chat_box(frame):
-        if kind != "stash" or not _stash_grid_allowed(frame):
-            return False, frozenset()
-    if kind in _PAUSE_MENU_CHECK_KINDS and _has_pause_menu(frame):
+    if _has_pause_menu(frame):
         return False, frozenset()
-    return _inspect_headers_safe(frame, kind)
+    try:
+        from ui_header_detector import detect_ui_headers
+        state = detect_ui_headers(frame)
+        raw_panels = getattr(state, "visible_panels", None)
+        visible = frozenset(p for p in (raw_panels or ()) if type(p) is str)
+    except Exception:
+        visible = frozenset()
+    return True, visible
 
 
 def _is_safe_frame(frame: np.ndarray, kind: str) -> bool:
@@ -756,6 +771,7 @@ class ActivityRecorder:
             return None
 
         masked = apply_privacy_mask(frame, kind, cursor_norm)
+        raw_save = frame.copy()
         town_recorder = self._get_town_recorder()
         waypoint_evidence = None
         waypoint_verified: bool | None = None
@@ -859,7 +875,7 @@ class ActivityRecorder:
 
             ordered_reasons = [r for r in _ACTIVITY_ORDER if r in reason_set]
             row = self._write_record(
-                masked,
+                raw_save,
                 t_val,
                 utc_val,
                 kind,
@@ -883,7 +899,7 @@ class ActivityRecorder:
             self._before_candidate = None
             self._idle_suppressed = False
             row = self._write_record(
-                masked,
+                raw_save,
                 t_val,
                 utc_val,
                 kind,
@@ -901,7 +917,7 @@ class ActivityRecorder:
         self._idle_suppressed = True
         if self._last_saved_t is None or t_val > self._last_saved_t:
             self._before_candidate = _BufferedCandidate(
-                masked=masked,
+                masked=raw_save,
                 t=t_val,
                 utc_ms=utc_val,
                 kind=kind,
