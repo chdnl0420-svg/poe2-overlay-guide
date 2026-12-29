@@ -188,12 +188,148 @@ class TravelCost:
         return int(round(ox)), int(round(oy))
 
 
+def _cap_mouths(walls):
+    bx, by, bw, bh = cv2.boundingRect(walls)
+    if not bw or not bh:
+        return walls.copy()
+    x0, y0 = max(0, bx - 2), max(0, by - 2)
+    x1, y1 = min(walls.shape[1], bx + bw + 2), min(walls.shape[0], by + bh + 2)
+    im = np.pad((walls[y0:y1, x0:x1] > 0).astype(np.uint8), 1)
+    changed = True
+    while changed:
+        changed = False
+        for step in (0, 1):
+            p2, p3, p4 = im[:-2, 1:-1], im[:-2, 2:], im[1:-1, 2:]
+            p5, p6, p7 = im[2:, 2:], im[2:, 1:-1], im[2:, :-2]
+            p8, p9 = im[1:-1, :-2], im[:-2, :-2]
+            nbrs = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+            trans = (((p2 == 0) & (p3 == 1)).astype(np.uint8) + ((p3 == 0) & (p4 == 1))
+                     + ((p4 == 0) & (p5 == 1)) + ((p5 == 0) & (p6 == 1))
+                     + ((p6 == 0) & (p7 == 1)) + ((p7 == 0) & (p8 == 1))
+                     + ((p8 == 0) & (p9 == 1)) + ((p9 == 0) & (p2 == 1)))
+            cond = (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0) if step == 0 else (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)
+            drop = (im[1:-1, 1:-1] == 1) & (2 <= nbrs) & (nbrs <= 6) & (trans == 1) & cond
+            if np.any(drop):
+                im[1:-1, 1:-1][drop] = 0
+                changed = True
+    nb = (im[:-2, 1:-1] + im[:-2, 2:] + im[1:-1, 2:] + im[2:, 2:]
+          + im[2:, 1:-1] + im[2:, :-2] + im[1:-1, :-2] + im[:-2, :-2])
+    ys, xs = np.nonzero((im[1:-1, 1:-1] == 1) & (nb == 1))
+    ys += 1
+    xs += 1
+    _, w_lbl, w_stats, _ = cv2.connectedComponentsWithStats(walls, connectivity=8)
+    tips = []
+    h, w = im.shape
+    wh, ww = walls.shape
+    for y, x in zip(ys, xs):
+        cy, cx = int(y), int(x)
+        seen = {(cy, cx)}
+        for _ in range(8):
+            nxt = next(((cy + dy, cx + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                        if (dy or dx) and 0 <= cy + dy < h and 0 <= cx + dx < w
+                        and im[cy + dy, cx + dx] and (cy + dy, cx + dx) not in seen), None)
+            if not nxt:
+                break
+            cy, cx = nxt
+            seen.add(nxt)
+        vx, vy = float(x - cx), float(y - cy)
+        norm = (vx * vx + vy * vy) ** .5
+        if norm > 0:
+            gx, gy = int(x) - 1 + x0, int(y) - 1 + y0
+            if 0 <= gy < wh and 0 <= gx < ww:
+                cid = int(w_lbl[gy, gx])
+                area = int(w_stats[cid, 4]) if cid > 0 else 0
+                tips.append((gx, gy, vx / norm, vy / norm, cid, area))
+    capped = walls.copy()
+    for gx, gy, tx, ty, _, _ in tips:
+        for d in range(3, 13):
+            nx = int(round(gx + tx * d))
+            ny = int(round(gy + ty * d))
+            if 0 <= ny < wh and 0 <= nx < ww and walls[ny, nx]:
+                cv2.line(capped, (gx, gy), (nx, ny), 1, 2)
+                break
+    for i in range(len(tips)):
+        x1t, y1t, tx1, ty1, _, _ = tips[i]
+        for j in range(i + 1, len(tips)):
+            x2t, y2t, tx2, ty2, _, _ = tips[j]
+            dx, dy = float(x2t - x1t), float(y2t - y1t)
+            dist = (dx * dx + dy * dy) ** .5
+            if dist < 4. or dist > 10.:
+                continue
+            ux, uy = dx / dist, dy / dist
+            if (tx1 * ux + ty1 * uy > .45) and (-(tx2 * ux + ty2 * uy) > .45):
+                cv2.line(capped, (x1t, y1t), (x2t, y2t), 1, 2)
+    _, m_lbl, m_stats, _ = cv2.connectedComponentsWithStats(capped, connectivity=8)
+    mtips = [(gx, gy, tx, ty, int(m_lbl[gy, gx]), int(m_stats[m_lbl[gy, gx], 4])) for gx, gy, tx, ty, _, _ in tips]
+    same_mouth = set()
+    for i in range(len(mtips)):
+        x1t, y1t, tx1, ty1, c1, a1 = mtips[i]
+        for j in range(i + 1, len(mtips)):
+            x2t, y2t, tx2, ty2, c2, _ = mtips[j]
+            if c1 != c2 or a1 < 20:
+                continue
+            dx, dy = float(x2t - x1t), float(y2t - y1t)
+            dist = (dx * dx + dy * dy) ** .5
+            if not (4. <= dist <= 46.):
+                continue
+            ux, uy = dx / dist, dy / dist
+            if tx1 * tx2 + ty1 * ty2 > .5 and abs(tx1 * ux + ty1 * uy) < .75 and abs(tx2 * ux + ty2 * uy) < .75:
+                same_mouth.add(i)
+                same_mouth.add(j)
+    for i in range(len(mtips)):
+        x1t, y1t, tx1, ty1, c1, _ = mtips[i]
+        for j in range(i + 1, len(mtips)):
+            x2t, y2t, tx2, ty2, c2, _ = mtips[j]
+            dx, dy = float(x2t - x1t), float(y2t - y1t)
+            dist = (dx * dx + dy * dy) ** .5
+            if dist < 4. or dist > 46.:
+                continue
+            ux, uy = dx / dist, dy / dist
+            dot = tx1 * tx2 + ty1 * ty2
+            collinear = (tx1 * ux + ty1 * uy > .45) and (-(tx2 * ux + ty2 * uy) > .45)
+            parallel = (dot > .2) and (abs(tx1 * ux + ty1 * uy) < .75) and (abs(tx2 * ux + ty2 * uy) < .75)
+            if not ((c1 == c2 and dot > .1) or collinear or parallel):
+                continue
+            if c1 != c2 and (i in same_mouth or j in same_mouth):
+                continue
+            if dot > 0. and any(
+                k != i and k != j
+                and mtips[k][5] >= 20
+                and (tx1 * mtips[k][2] + ty1 * mtips[k][3]) > .5
+                and (tx2 * mtips[k][2] + ty2 * mtips[k][3]) > .5
+                and 0.15 * dist <= ((mtips[k][0] - x1t) * ux + (mtips[k][1] - y1t) * uy) <= 0.85 * dist
+                and abs((mtips[k][0] - x1t) * uy - (mtips[k][1] - y1t) * ux) <= 12.
+                for k in range(len(mtips))
+            ):
+                continue
+            cv2.line(capped, (x1t, y1t), (x2t, y2t), 1, 2)
+    return capped
+
+
+def _sea_opposite_bridges(cap_only, sea):
+    h, w = sea.shape
+    def within(dy, dx):
+        out = np.zeros((h, w), dtype=bool)
+        for s in (1, 2, 3):
+            sy, sx = dy * s, dx * s
+            y0, y1 = max(0, -sy), min(h, h - sy)
+            x0, x1 = max(0, -sx), min(w, w - sx)
+            out[y0 + sy:y1 + sy, x0 + sx:x1 + sx] |= sea[y0:y1, x0:x1]
+        return out
+    opp = ((within(1, 0) & within(-1, 0))
+           | (within(0, 1) & within(0, -1))
+           | (within(1, 1) & within(-1, -1))
+           | (within(1, -1) & within(-1, 1)))
+    return cap_only & opp
+
+
 def cost_surface(lines,origin,target):
-    kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(13,13))
-    expanded=cv2.dilate(lines,kernel)
-    cv2.floodFill(expanded,None,(0,0),2)
-    hull=cv2.erode((expanded!=2).astype(np.uint8),kernel)
-    return _surface(hull&(1-lines),origin,target,8)
+    walls=cv2.morphologyEx(lines,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5)))
+    capped=_cap_mouths(walls)
+    fl=capped.copy()
+    cv2.floodFill(fl,None,(0,0),2)
+    bridge=_sea_opposite_bridges((capped==1)&(walls==0),fl==2)
+    return _surface(((fl!=2)&(walls==0)&(~bridge)).astype(np.uint8),origin,target,8)
 
 
 def _surface(reach,origin,target,radius):
@@ -206,6 +342,10 @@ def _surface(reach,origin,target,radius):
     if len(candidates)!=1:
         return None
     key=candidates[0]
+    igx,igy=int(round(target[0])),int(round(target[1]))
+    if 0<=igy<labels.shape[0] and 0<=igx<labels.shape[1]:
+        if valid[labels[igy,igx]] and labels[igy,igx]!=key:
+            return None
     iy,ix=np.nonzero(near==key)
     j=np.argmin((iy-radius)**2+(ix-radius)**2)
     x+=int(ix[j])-radius

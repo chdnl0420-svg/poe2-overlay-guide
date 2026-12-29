@@ -656,9 +656,16 @@ def _pause_menu(frame):
                     continue
                 if modal is None:
                     modal = workbench_modal_close(frame) or False
+                inner = frame[118 + top + 2:118 + bottom - 1, 408:552].max(axis=2)
                 if (modal and modal[0] + 20 >= 408 and modal[0] - 280 <= 552
-                        and modal[1] - 6 <= 118 + top <= modal[1] + 28
-                        and 118 + bottom <= modal[1] + 125):
+                        and not _has_atlas_button_rect(frame, 118 + top, 118 + bottom)
+                        and ((modal[1] - 6 <= 118 + top <= modal[1] + 28
+                              and 118 + bottom <= modal[1] + 125
+                              and bottom - top <= 56)
+                             or (modal[1] - 6 <= 118 + top <= modal[1] + 64
+                                 and 118 + bottom <= modal[1] + 240
+                                 and int((inner > 120).sum()) < 24
+                                 and int(((inner[:, 12:-12] > 85).sum(axis=1) >= 10).sum()) < 6))):
                     continue
                 return True
     return False

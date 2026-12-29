@@ -742,6 +742,106 @@ def test_workbench_modal_linear_resize_fallback_recovers_when_wide_4x_ocr_garble
     assert demo._pause_menu(dialog)
 
 
+def test_artificer_workbench_gold_filigree_garbled_title_recovers_and_never_false_triggers_on_esc(monkeypatch):
+    import cv2
+    from pathlib import Path
+    from play_runtime import demo_recording as demo
+    import play_runtime.vision_score_scene as vss
+    from play_runtime.vision_score_scene import Reader
+
+    modal = np.zeros((576, 960, 3), np.uint8)
+    mx, my = _draw_workbench_modal(modal, 348, 188)
+
+    for garbled in (
+        "*특제던-장인의 작쳠[1墨",
+        "(체련 장인의 작업e까\\",
+        "상인의 작업하 하)구",
+        "(되련 장인의 작업e까\\",
+    ):
+        class _ArtificerGarbleReader(Reader):
+            def region(self, frame, box, scale=1.):
+                return [{"text": garbled, "x": 40, "y": 8, "w": 86, "h": 15}]
+
+        stub = _ArtificerGarbleReader()
+        monkeypatch.setattr(vss, "_WORKBENCH_READER", stub, raising=False)
+        assert vss.workbench_modal_close(modal, None) == (mx, my)
+        assert not demo._pause_menu(modal)
+        stub.bind(modal, modal, None)
+        scene = stub.read(modal, "hideout", "", None, False, False, private_hub=True)
+        assert scene is not None and "workbench_modal" in scene.signals
+        assert [t.name for t in scene.targets] == ["close"]
+
+    tall_fg_dlg = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(tall_fg_dlg, 348, 84, h=280)
+    tall_fg_dlg[150:310, 408:552] = 25
+    tall_fg_dlg[[150, 310], 408:552] = 130
+    tall_fg_dlg[200:215, 428:528:3] = 175
+    class _TallWorkbenchStub(Reader):
+        def region(self, frame, box, scale=1.):
+            return [{"text": "(되련 장인의 작업e까\\", "x": 40, "y": 8, "w": 86, "h": 15}]
+    monkeypatch.setattr(vss, "_WORKBENCH_READER", _TallWorkbenchStub(), raising=False)
+    assert demo._pause_menu(tall_fg_dlg)
+
+    low_lum_dlg = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(low_lum_dlg, 348, 84, h=280)
+    low_lum_dlg[150:310, 408:552] = 25
+    low_lum_dlg[[150, 310], 408:552] = 95
+    low_lum_dlg[200:215, 428:528:3] = 95
+    assert demo._pause_menu(low_lum_dlg)
+
+    fg2_42px_2btn = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(fg2_42px_2btn, 348, 188)
+    fg2_42px_2btn[198:304, 408:552] = 25
+    fg2_42px_2btn[[198, 304], 408:552] = 130
+    fg2_42px_2btn[225:236, 430:525:3] = 95
+    cv2.rectangle(fg2_42px_2btn, (416, 268), (470, 292), (120, 120, 120), 1)
+    cv2.rectangle(fg2_42px_2btn, (490, 268), (544, 292), (120, 120, 120), 1)
+    class _DisassemblyStub(Reader):
+        def region(self, frame, box, scale=1.):
+            return [{"text": "분해 작업대", "x": 40, "y": 8, "w": 86, "h": 15}]
+    monkeypatch.setattr(vss, "_WORKBENCH_READER", _DisassemblyStub(), raising=False)
+    assert demo._pause_menu(fg2_42px_2btn)
+
+    esc_menu = np.zeros((576, 960, 3), np.uint8)
+    for idx in range(6):
+        top = 132 + idx * 30
+        esc_menu[top:top + 20, 412:548] = 85
+        esc_menu[top + 2:top + 18, 414:546] = 28
+    assert demo._pause_menu(esc_menu)
+    assert vss.workbench_modal_close(esc_menu, None) is None
+
+    monkeypatch.undo()
+    watch = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v478-watch")
+    pause_img = watch / "v478_pause_chk.jpg"
+    if pause_img.exists():
+        raw_p = cv2.imread(str(pause_img))
+        for interp in (cv2.INTER_AREA, cv2.INTER_LINEAR):
+            frm_p = cv2.resize(raw_p, (960, 576), interpolation=interp)
+            assert vss.workbench_modal_close(frm_p, None) is not None
+            assert not demo._pause_menu(frm_p)
+            rd = Reader()
+            rd.bind(frm_p, raw_p, None)
+            pt_b = vss.workbench_modal_close(frm_p, rd)
+            assert pt_b is not None and abs(pt_b[0] - 598) <= 6 and abs(pt_b[1] - 97) <= 6
+            sc_b = rd.read(frm_p, "hideout", "", None, False, False, private_hub=True)
+            assert sc_b is not None and "workbench_modal" in sc_b.signals
+            assert [t.name for t in sc_b.targets] == ["close"]
+        fp_l = cv2.resize(raw_p, (960, 576), interpolation=cv2.INTER_LINEAR)
+        sh = np.zeros_like(fp_l)
+        sh[30:] = fp_l[:-30]
+        pt_sh = vss.workbench_modal_close(sh, None)
+        assert pt_sh is not None and abs(pt_sh[1] - 126) <= 6
+        assert not demo._pause_menu(sh)
+    for neg in (
+        watch / "v478_w0.jpg",
+        watch / "v478_w1.jpg",
+        Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v477-rec\v477_r0.jpg"),
+    ):
+        if neg.exists():
+            frm_n = cv2.resize(cv2.imread(str(neg)), (960, 576), interpolation=cv2.INTER_AREA)
+            assert vss.workbench_modal_close(frm_n, None) is None
+
+
 def test_landmark_targets_recovers_space_split_device_nameplate(monkeypatch):
     from play_runtime.vision_score_scene import Reader
 
@@ -1360,3 +1460,166 @@ def test_field_ladder_prefers_wide_split_pair_over_16_19px_fragment_and_pads_wid
     assert len(ladders) == 1
     assert abs(ladders[0].point[0] - 779) <= 2
     assert any(b[2] - b[0] >= 60 and b[0] <= 748 and b[2] >= 810 for b in calls)
+
+
+def test_wide_occluded_return_portal_detected_in_field_and_rejects_cyan_gem_beam(monkeypatch):
+    import cv2
+    from pathlib import Path
+    from play_runtime.vision_score_scene import Reader, rings
+
+    frame = np.full((576, 960, 3), 55, np.uint8)
+    cv2.ellipse(frame, (511, 161), (40, 52), 0, 200, 500, (250, 205, 95), 9)
+    frame[180:225, 495:528] = 55
+    frame[93:105, 490:534] = 15
+    frame[96:102, 496:528:2] = 220
+
+    assert rings(frame) == []
+    reader = Reader()
+    monkeypatch.setattr(reader, "region", lambda _f, box, _s: (
+        [{"text": "성소 은신처", "x": 512 - box[0] - 19, "y": 99 - box[1] - 4, "w": 38, "h": 8}]
+        if box[0] <= 512 <= box[2] and box[1] <= 99 <= box[3] else []
+    ))
+    field_rings = [t for t in reader.field(frame, True, False).targets if t.name == "ring"]
+    assert len(field_rings) == 1
+    assert abs(field_rings[0].point[0] - 512) <= 4 and abs(field_rings[0].point[1] - 99) <= 4
+
+    monkeypatch.setattr(reader, "region", lambda _f, box, _s: (
+        [{"text": "가속의 성소", "x": 512 - box[0] - 19, "y": 99 - box[1] - 4, "w": 38, "h": 8}]
+        if box[0] <= 512 <= box[2] and box[1] <= 99 <= box[3] else []
+    ))
+    assert [t for t in reader.field(frame, True, False).targets if t.name == "ring"] == []
+
+    beam_frame = np.full((576, 960, 3), 55, np.uint8)
+    beam_frame[321:370, 434:438] = (250, 205, 95)
+    assert rings(beam_frame, lambda x, y: (x, y)) == []
+
+    watch = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v478-watch")
+    if (watch / "v478_w1.jpg").exists() and (watch / "v478_w0.jpg").exists():
+        raw_w1 = cv2.imread(str(watch / "v478_w1.jpg"))
+        raw_w0 = cv2.imread(str(watch / "v478_w0.jpg"))
+        for interp in (cv2.INTER_AREA, cv2.INTER_LINEAR):
+            f_w1 = cv2.resize(raw_w1, (960, 576), interpolation=interp)
+            f_w0 = cv2.resize(raw_w0, (960, 576), interpolation=interp)
+            for do_bind in (False, True):
+                real_reader = Reader()
+                if do_bind:
+                    real_reader.bind(f_w1, raw_w1)
+                real_rings_w1 = [t for t in real_reader.field(f_w1, True, False).targets if t.name == "ring"]
+                assert len(real_rings_w1) == 1
+                if do_bind:
+                    real_reader.bind(f_w0, raw_w0)
+                real_rings_w0 = [t for t in real_reader.field(f_w0, True, False).targets if t.name == "ring"]
+                assert real_rings_w0 == []
+
+
+def test_field_portal_caption_scales_priority_anchor_clamp_and_ocr_prefilter(monkeypatch):
+    import cv2, inspect
+    from play_runtime.vision_score_scene import Reader, rings
+
+    assert tuple(inspect.signature(rings).parameters) == ("frame", "caption")
+
+    hub_scales = []
+    hub_frame = np.zeros((576, 960, 3), np.uint8)
+    for i in range(6):
+        cx = 120 + i * 140
+        cv2.ellipse(hub_frame, (cx, 250), (40, 52), 0, 200, 500, (250, 205, 95), 9)
+        hub_frame[268:312, cx - 16:cx + 16] = 0
+    hub_reader = Reader()
+    hub_reader.return_label = "직전 지도"
+    hub_boxes = []
+    monkeypatch.setattr(hub_reader, "region", lambda _f, box, sc: (
+        hub_scales.append(sc) or hub_boxes.append(box) or (
+            [{"text": "직전 지도", "x": 820 - box[0] - 14, "y": 188 - box[1] - 4, "w": 28, "h": 8}]
+            if box[0] <= 820 <= box[2] else []
+        )
+    ))
+    hub_rings = [t for t in hub_reader.hub(hub_frame, "hideout").targets if t.name == "ring"]
+    assert len(hub_rings) == 1 and abs(hub_rings[0].point[0] - 820) <= 4
+    assert len(hub_boxes) == 6 and all(sc == 2.0 for sc in hub_scales)
+
+    raw = np.full((1351, 2560, 3), 55, np.uint8)
+    f_lin = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_LINEAR)
+    cv2.ellipse(f_lin, (511, 161), (40, 52), 0, 200, 500, (250, 205, 95), 9)
+    f_lin[180:225, 495:528] = 55
+    f_lin[93:105, 490:534] = 15
+    f_lin[96:102, 496:528:2] = 220
+
+    reader = Reader()
+    reader.bind(f_lin, raw)
+    reader.return_label = "특수 피난처"
+    seen_scales = []
+
+    def fallback_ocr(_f, box, sc):
+        seen_scales.append(sc)
+        if sc == 3.0:
+            return [{"text": "특수 피난처", "x": 512 - box[0] - 18, "y": 99 - box[1] - 4, "w": 36, "h": 8}]
+        return []
+
+    monkeypatch.setattr(reader, "region", fallback_ocr)
+    found = [t for t in reader.field(f_lin, True, False).targets if t.name == "ring"]
+    assert len(found) == 1 and seen_scales == [2.0, 3.0]
+
+    reader.return_label = ""
+    for bad_text in ("은신처의 지도", "마을 차원문 주문서", "야영지 열쇠", "가속의 성소"):
+        monkeypatch.setattr(reader, "region", lambda _f, box, _sc, txt=bad_text: [
+            {"text": txt, "x": 512 - box[0] - 18, "y": 99 - box[1] - 4, "w": 36, "h": 8}
+        ])
+        assert [t for t in reader.field(f_lin, True, False).targets if t.name == "ring"] == []
+
+    edge_frame = np.full((576, 960, 3), 55, np.uint8)
+    cv2.ellipse(edge_frame, (511, 550), (40, 52), 0, 180, 360, (250, 205, 95), 9)
+    edge_frame[492:504, 490:534] = 15
+    edge_frame[495:501, 496:528:2] = 220
+    edge_boxes = []
+    edge_reader = Reader()
+    monkeypatch.setattr(edge_reader, "region", lambda _f, box, _sc: edge_boxes.append(box) or [])
+    edge_reader.field(edge_frame, True, False)
+    assert all(b[3] <= 576 for b in edge_boxes)
+
+    combat_fx = np.full((576, 960, 3), 30, np.uint8)
+    for i in range(15):
+        cx = 120 + (i % 5) * 170
+        cy = 140 + (i // 5) * 130
+        cv2.ellipse(combat_fx, (cx, cy), (34, 48), 0, 200, 490, (250, 120, 20), 9)
+        combat_fx[cy + 14:cy + 55, cx - 14:cx + 14] = 30
+    fx_calls = []
+    fx_reader = Reader()
+    monkeypatch.setattr(fx_reader, "region", lambda _f, box, _sc: fx_calls.append(box) or [])
+    assert [t for t in fx_reader.field(combat_fx, True, False).targets if t.name == "ring"] == []
+    assert len(fx_calls) == 0
+
+    plaque_spam = np.full((576, 960, 3), 55, np.uint8)
+    for i in range(6):
+        cx = 140 + i * 130
+        cv2.ellipse(plaque_spam, (cx, 250), (34, 48), 0, 200, 500, (250, 205, 95), 9)
+        plaque_spam[268:305, cx - 14:cx + 14] = 55
+        plaque_spam[182:194, cx - 22:cx + 22] = 15
+        plaque_spam[185:191, cx - 16:cx + 16:2] = 220
+    spam_calls = []
+    spam_reader = Reader()
+    monkeypatch.setattr(spam_reader, "region", lambda _f, box, _sc: spam_calls.append((box, _sc)) or [])
+    spam_reader.field(plaque_spam, True, False)
+    assert len({b for b, _ in spam_calls}) <= 3
+
+    early_calls = []
+    early_reader = Reader()
+    monkeypatch.setattr(early_reader, "region", lambda _f, box, sc: (
+        early_calls.append((box, sc)) or [
+            {"text": "성소 은신처", "x": 530 - box[0] - 19, "y": 188 - box[1] - 4, "w": 38, "h": 8}
+        ] if box[0] <= 530 <= box[2] else []
+    ))
+    early_rings = [t for t in early_reader.field(plaque_spam, True, False).targets if t.name == "ring"]
+    assert len(early_rings) == 1 and len(early_calls) == 1
+
+    blue_glare = np.full((576, 960, 3), 25, np.uint8)
+    cv2.ellipse(blue_glare, (511, 161), (40, 52), 0, 200, 500, (250, 120, 20), 9)
+    blue_glare[180:225, 495:528] = 25
+    blue_glare[93:105, 490:534] = 15
+    blue_glare[96:102, 496:528:2] = (255, 110, 20)
+    glare_calls = []
+    glare_reader = Reader()
+    monkeypatch.setattr(glare_reader, "region", lambda _f, box, sc: glare_calls.append(box) or [
+        {"text": "성소 은신처", "x": 512 - box[0] - 19, "y": 99 - box[1] - 4, "w": 38, "h": 8}
+    ])
+    assert [t for t in glare_reader.field(blue_glare, True, False).targets if t.name == "ring"] == []
+    assert len(glare_calls) == 0

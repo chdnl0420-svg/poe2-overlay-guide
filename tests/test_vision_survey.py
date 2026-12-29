@@ -413,3 +413,192 @@ def test_travel_cost_waypoint_preserves_steering_magnitude_around_narrow_wall_co
     assert wp_u is not None
     assert wp_u[1] > 0
     assert math.hypot(*wp_u) >= 60.
+
+
+def test_cost_surface_connects_open_mouthed_canyon_without_exterior_leak_or_wall_wrap():
+    from pathlib import Path
+    from play_runtime.vision_survey import cost_surface, wall_observation
+
+    canyon = np.zeros((338, 640), np.uint8)
+    cv2.line(canyon, (220, 200), (500, 95), 1, 2)
+    cv2.line(canyon, (232, 224), (512, 119), 1, 2)
+    canyon[130:142, 385:399] = 0
+
+    cs = cost_surface(canyon, (320, 174), (490, 112))
+    assert cs is not None
+    wp = cs.waypoint()
+    assert wp is not None and wp[0] > 0 and wp[1] < 0
+
+    assert cost_surface(canyon, (320, 174), (380, 95)) is None
+
+    split = canyon.copy()
+    cv2.line(split, (360, 145), (372, 175), 1, 2)
+    assert cost_surface(split, (320, 174), (490, 112)) is None
+
+    for width in (14, 20, 26, 34):
+        corridor = np.zeros((338, 640), np.uint8)
+        cv2.line(corridor, (220, 150), (460, 150), 1, 2)
+        cv2.line(corridor, (220, 150 + width), (460, 150 + width), 1, 2)
+        cs_w = cost_surface(corridor, (250, 150 + width // 2), (430, 150 + width // 2))
+        assert cs_w is not None
+        wp_w = cs_w.waypoint()
+        assert wp_w is not None and wp_w[0] > 0
+        assert cost_surface(corridor, (250, 150 + width // 2), (340, 120)) is None
+        split_w = corridor.copy()
+        cv2.line(split_w, (340, 150), (340, 150 + width), 1, 2)
+        assert cost_surface(split_w, (250, 150 + width // 2), (430, 150 + width // 2)) is None
+
+    watch = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v478-watch")
+    for fname, off in (("v478_w0.jpg", (720, -197)), ("v478_w1.jpg", (891, -285))):
+        p = watch / fname
+        if p.exists():
+            lines = wall_observation(cv2.imread(str(p)))
+            target = (round(320 + off[0] / 4), round(164 + off[1] / 4))
+            real_cs = cost_surface(lines, (320, 164), target)
+            assert real_cs is not None
+            real_wp = real_cs.waypoint()
+            assert real_wp is not None and real_wp[0] > 0 and real_wp[1] < 0
+            if fname == "v478_w1.jpg":
+                g = real_cs.dist
+                cx, cy = real_cs.x, real_cs.y
+                gx0, gy0 = 320 - cx, 164 - cy
+                seen = {(cx, cy)}
+                for _ in range(500):
+                    best = min(
+                        ((g[cy + dy, cx + dx], cx + dx, cy + dy)
+                         for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                         if (dx or dy) and 0 <= cy + dy < g.shape[0] and 0 <= cx + dx < g.shape[1]
+                         and (cx + dx, cy + dy) not in seen),
+                        default=(g[cy, cx], cx, cy),
+                    )
+                    if best[0] >= g[cy, cx]:
+                        break
+                    cx, cy = best[1], best[2]
+                    seen.add((cx, cy))
+                    if 440 <= cx + gx0 <= 449:
+                        assert cy + gy0 <= 135
+                    elif 450 <= cx + gx0 <= 480:
+                        assert cy + gy0 <= 134
+
+
+def test_cost_surface_blocks_disconnected_u_peninsulas_and_seals_1px_diagonal_crack():
+    from play_runtime.vision_survey import cost_surface
+
+    p8 = np.zeros((338, 640), np.uint8)
+    cv2.line(p8, (260, 140), (306, 140), 1, 2)
+    cv2.line(p8, (306, 140), (306, 188), 1, 2)
+    cv2.line(p8, (260, 188), (306, 188), 1, 2)
+    cv2.line(p8, (314, 140), (360, 140), 1, 2)
+    cv2.line(p8, (314, 140), (314, 188), 1, 2)
+    cv2.line(p8, (314, 188), (360, 188), 1, 2)
+    assert cost_surface(p8, (298, 164), (322, 164)) is None
+    assert cost_surface(p8, (275, 164), (345, 164)) is None
+
+    p8_20 = np.zeros((338, 640), np.uint8)
+    cv2.line(p8_20, (220, 154), (306, 154), 1, 2)
+    cv2.line(p8_20, (306, 154), (306, 174), 1, 2)
+    cv2.line(p8_20, (220, 174), (306, 174), 1, 2)
+    cv2.line(p8_20, (314, 154), (400, 154), 1, 2)
+    cv2.line(p8_20, (314, 154), (314, 174), 1, 2)
+    cv2.line(p8_20, (314, 174), (400, 174), 1, 2)
+    assert cost_surface(p8_20, (240, 164), (380, 164)) is None
+
+    lwall = np.zeros((338, 640), np.uint8)
+    cv2.line(lwall, (300, 120), (300, 150), 1, 2)
+    cv2.line(lwall, (300, 150), (330, 150), 1, 2)
+    assert cost_surface(lwall, (315, 135), (340, 135)) is None
+
+    adv = np.zeros((338, 640), np.uint8)
+    cv2.line(adv, (270, 100), (346, 100), 1, 2)
+    cv2.line(adv, (270, 250), (346, 250), 1, 2)
+    cv2.line(adv, (270, 120), (296, 120), 1, 2)
+    cv2.line(adv, (270, 120), (270, 230), 1, 2)
+    cv2.line(adv, (296, 120), (296, 230), 1, 2)
+    cv2.line(adv, (320, 120), (320, 230), 1, 2)
+    cv2.line(adv, (346, 120), (346, 230), 1, 2)
+    cv2.line(adv, (320, 230), (346, 230), 1, 2)
+    assert cost_surface(adv, (283, 175), (333, 175)) is None
+
+    m = cv2.getRotationMatrix2D((308, 175), 45, 1.0)
+    rot = (cv2.warpAffine(adv, m, (640, 338)) > 0).astype(np.uint8)
+    o_r = tuple(map(int, m @ np.array([283, 175, 1])))
+    t_r = tuple(map(int, m @ np.array([333, 175, 1])))
+    assert cost_surface(rot, o_r, t_r) is None
+
+    bay = np.zeros((338, 640), np.uint8)
+    cv2.line(bay, (260, 100), (500, 100), 1, 2)
+    cv2.line(bay, (260, 100), (260, 180), 1, 2)
+    cv2.line(bay, (500, 100), (500, 180), 1, 2)
+    cv2.line(bay, (260, 180), (500, 180), 1, 2)
+    cv2.line(bay, (260, 138), (454, 138), 1, 2)
+    cv2.line(bay, (458, 134), (500, 134), 1, 2)
+    bay[136, 453:456] = 1
+    bay[135, 455:458] = 0
+    bay[134, 457] = 1
+    cv2.line(bay, (400, 138), (400, 180), 1, 2)
+    assert cost_surface(bay, (320, 155), (480, 155)) is None
+
+
+def test_cost_surface_blocks_adjacent_same_direction_peninsulas_and_connects_t_junction_and_wide_corridor():
+    from play_runtime.vision_survey import cost_surface
+
+    g1 = np.zeros((320, 480), np.uint8)
+    for seg in ((200, 120, 214, 120), (200, 120, 200, 230), (214, 120, 214, 222),
+                (226, 120, 240, 120), (226, 120, 226, 222), (240, 120, 240, 230)):
+        cv2.line(g1, seg[:2], seg[2:], 1, 1)
+    assert cost_surface(g1, (207, 160), (233, 160)) is None
+
+    g2 = np.zeros((320, 480), np.uint8)
+    for seg in ((200, 120, 214, 120), (200, 120, 200, 230), (214, 120, 214, 230),
+                (226, 120, 240, 120), (226, 120, 226, 230), (240, 120, 240, 230)):
+        cv2.line(g2, seg[:2], seg[2:], 1, 1)
+    assert cost_surface(g2, (207, 160), (233, 160)) is None
+
+    m = cv2.getRotationMatrix2D((220, 175), 35, 1.0)
+    rot_g1 = (cv2.warpAffine(g1, m, (480, 320)) > 0).astype(np.uint8)
+    o_g = tuple(map(int, m @ np.array([207, 160, 1])))
+    t_g = tuple(map(int, m @ np.array([233, 160, 1])))
+    assert cost_surface(rot_g1, o_g, t_g) is None
+
+    same_rm = np.zeros((320, 480), np.uint8)
+    for seg in ((200, 120, 236, 120), (200, 120, 200, 230), (236, 120, 236, 230)):
+        cv2.line(same_rm, seg[:2], seg[2:], 1, 1)
+    assert cost_surface(same_rm, (215, 160), (225, 160)) is not None
+
+    tj = np.zeros((320, 480), np.uint8)
+    for seg in ((150, 100, 450, 100), (450, 100, 450, 240), (150, 240, 450, 240), (200, 109, 200, 240)):
+        cv2.line(tj, seg[:2], seg[2:], 1, 1)
+    tc_tj = cost_surface(tj, (250, 170), (400, 170))
+    assert tc_tj is not None and abs(float(tc_tj.distance) - 600.0) <= 1.0
+
+    w42 = np.zeros((320, 480), np.uint8)
+    for seg in ((100, 140, 220, 140), (100, 140, 100, 260), (100, 260, 220, 260),
+                (220, 140, 220, 180), (262, 140, 262, 180),
+                (220, 222, 220, 260), (262, 222, 262, 260),
+                (262, 140, 380, 140), (380, 140, 380, 260), (262, 260, 380, 260)):
+        cv2.line(w42, seg[:2], seg[2:], 1, 1)
+    assert cost_surface(w42, (150, 200), (330, 200)) is not None
+
+    roi_edge = np.zeros((320, 480), np.uint8)
+    for seg in ((40, 0, 80, 0), (40, 0, 40, 50), (80, 0, 80, 50)):
+        cv2.line(roi_edge, seg[:2], seg[2:], 1, 1)
+    assert cost_surface(roi_edge, (50, 25), (70, 25)) is not None
+
+    r12 = np.zeros((320, 480), np.uint8)
+    for seg in ((150, 140, 200, 140), (150, 140, 150, 170), (150, 170, 200, 170),
+                (220, 110, 270, 110), (270, 110, 270, 140), (220, 140, 270, 140)):
+        cv2.line(r12, seg[:2], seg[2:], 1, 1)
+    assert cost_surface(r12, (175, 155), (245, 125)) is None
+
+    g_split = np.zeros((320, 480), np.uint8)
+    for seg in ((200, 120, 204, 120), (210, 120, 214, 120), (200, 120, 200, 230), (214, 120, 214, 222),
+                (226, 120, 230, 120), (236, 120, 240, 120), (226, 120, 226, 222), (240, 120, 240, 230)):
+        cv2.line(g_split, seg[:2], seg[2:], 1, 1)
+    assert cost_surface(g_split, (207, 160), (233, 160)) is None
+
+    for gap in (8, 10, 20, 42):
+        indoor = np.zeros((320, 480), np.uint8)
+        for seg in ((100, 100, 300, 100), (300, 100, 300, 220),
+                    (100, 220, 300, 220), (100, 100, 100, 220), (200, 100 + gap, 200, 220)):
+            cv2.line(indoor, seg[:2], seg[2:], 1, 1)
+        assert cost_surface(indoor, (150, 160), (250, 160)) is not None

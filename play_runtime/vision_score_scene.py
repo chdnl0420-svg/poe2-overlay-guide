@@ -811,6 +811,13 @@ _WORKBENCH_READER = None
 _WORKBENCH_LOCK = threading.Lock()
 
 
+def _matches_workbench_part(part):
+    return part in _WORKBENCH_TITLES or bool(re.search(
+        r"(?:분해|부해|문해|문하)작업대|재련작업|제련작업|장인의작|[장상]인의작업|(?:^[가-힣a-z0-9]{2,}작업대$)",
+        part,
+    ))
+
+
 def _is_workbench_title(rows):
     kept = []
     for r in rows:
@@ -821,7 +828,7 @@ def _is_workbench_title(rows):
         row, part = kept[0]
         if row.get("w", 0) < 34 or not 9 <= row.get("h", 0) <= 21:
             return False
-        return part in _WORKBENCH_TITLES or (len(part) >= 5 and part.endswith("작업대"))
+        return _matches_workbench_part(part)
     if len(kept) == 2:
         (r1, p1), (r2, p2) = sorted(kept, key=lambda item: item[0].get("x", 0))
         cy1 = r1.get("y", 0) + r1.get("h", 0) / 2.
@@ -1123,18 +1130,48 @@ def _has_inventory_grid_frame(frame):
     return _has_periodic_grid_lines(rows, 22, 30) and _has_periodic_grid_lines(cols, 21, 29)
 
 
+def _has_portal_plaque(frame, cx, y):
+    h, w = frame.shape[:2]
+    y0, y1 = max(0, y - 44), min(h, y + 30)
+    x0, x1 = max(0, cx - 46), min(w, cx + 46)
+    if y1 - y0 < 11 or x1 - x0 < 28:
+        return False
+    roi = frame[y0:y1, x0:x1]
+    peak = roi.max(axis=2)
+    trough = roi.min(axis=2)
+    dark = (peak < 73).astype(np.float32)
+    bright = ((peak > 120) & (trough > 70)).astype(np.float32)
+    dark_avg = cv2.boxFilter(dark, -1, (28, 11), normalize=True, borderType=cv2.BORDER_CONSTANT)
+    bright_sum = cv2.boxFilter(bright, -1, (28, 11), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    return bool(np.any((dark_avg[5:-5, 14:-13] >= .5) & (bright_sum[5:-5, 14:-13] >= 30)))
+
+
 def rings(frame,caption=None):
     ellipses, blue, mask = _portal_ellipses(frame)
     locations = [(x, y) for x, y, _, _, _ in ellipses]
     if caption and not locations:
+        precheck = getattr(caption, "precheck", None)
+        limit = getattr(caption, "limit", None)
+        stop_first = bool(getattr(caption, "stop_first", False))
+        candidates = []
         for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:]:
-            if not (60<h<175 and 8<w<.66*h and n>.12*w*h and y>=42):
+            if not (60<h<175 and 8<w<1.15*h and n>.12*w*h and y>=42):
                 continue
             if np.count_nonzero(blue[y:y+h,x:x+w])<.18*n:
                 continue
-            point=caption(int(x+w//2),int(y))
+            cx = int(x + w // 2)
+            if precheck and not precheck(frame, cx, int(y)):
+                continue
+            candidates.append(((cx - 480) ** 2 + (int(y + h // 2) - 245) ** 2, -int(n), cx, int(y)))
+        if limit is not None:
+            candidates.sort()
+            candidates = candidates[:limit]
+        for _, _, cx, cy in candidates:
+            point = caption(cx, cy)
             if point and point not in locations:
                 locations.append(point)
+                if stop_first:
+                    break
     return locations
 
 
@@ -2047,27 +2084,41 @@ class Reader:
                   and cv2.contourArea(cv2.convexHull(np.asarray(pts,np.int32)))>1200]
         return tuple(p for p in clusters[0] if p[1]>=60) if len(clusters)==1 else ()
 
-    def hub(self, frame, kind):
-        def caption(x,y):
-            left,top=max(0,x-72),max(0,y-44)
-            rows=self.region(frame,(left,top,min(960,x+72),y+32),2.)
-            match=[]
-            for row in rows:
-                if "".join(row["text"].split())!="".join(self.return_label.split()):
-                    continue
-                px=left+round(row["x"]+row["w"]/2)
-                py=top+round(row["y"]+row["h"]/2)
-                if abs(px-x)<32 and -24<=y-py<40 and 65<=px<895 and 60<=py<435:
-                    match.append((px,py))
-            return match[0] if len(match)==1 else None
+    def _portal_caption(self, frame, accept, *, dark_plaque=False, scales=(2.,)):
+        def caption(x, y):
+            left, top = max(0, x - 72), max(0, y - 44)
+            box = (left, top, min(960, x + 72), min(frame.shape[0], y + 32))
+            for sc in scales:
+                match = []
+                for row in self.region(frame, box, sc):
+                    if not accept(row["text"]):
+                        continue
+                    px = left + round(row["x"] + row["w"] / 2)
+                    py = top + round(row["y"] + row["h"] / 2)
+                    if not (abs(px - x) < 32 and -24 <= y - py < 40 and 65 <= px < 895 and 60 <= py < 435):
+                        continue
+                    if dark_plaque:
+                        patch = frame[max(0, py - 5):min(frame.shape[0], py + 6),
+                                      max(0, px - 14):min(frame.shape[1], px + 14)]
+                        peak = patch.max(axis=2)
+                        trough = patch.min(axis=2)
+                        if (peak < 73).mean() < .5 or ((peak > 120) & (trough > 70)).sum() < 30:
+                            continue
+                    match.append((px, py))
+                if len(match) == 1:
+                    return match[0]
+            return None
+        return caption
 
+    def hub(self, frame, kind):
         targets = []
         waypoint = _waypoint(frame, self.region)
         if kind == "hideout":
             targets.extend(self._landmark_targets(frame))
         if waypoint:
             targets.append(Target("waypoint", waypoint))
-        matcher=caption if kind=="hideout" and self.return_label else None
+        matcher = (self._portal_caption(frame, lambda text: "".join(text.split()) == "".join(self.return_label.split()))
+                   if kind == "hideout" and self.return_label else None)
         targets.extend(Target("ring", point) for point in rings(frame,matcher)
                        if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65)
         return Scene(kind, tuple(targets))
@@ -2131,7 +2182,20 @@ class Reader:
         if portal:
             targets.append(Target("ring", portal))
         else:
-            targets.extend(Target("ring", p) for p in rings(frame))
+            def accept_field_portal(text):
+                if self.return_label and "".join(text.split()) == "".join(self.return_label.split()):
+                    return True
+                return bool(re.fullmatch(
+                    r"\W*(?:[가-힣A-Za-z0-9]{1,12}\s*){0,3}(?:은신[처저]|야영지|카라반|지구라트\s*도시|hideout|encampment|caravan|town)\W*",
+                    text.strip(),
+                    re.I,
+                ))
+            scales = (2., 3.) if self.original is not None and frame is self.frame else (2., 3., 2.5)
+            matcher = self._portal_caption(frame, accept_field_portal, dark_plaque=True, scales=scales)
+            matcher.precheck = _has_portal_plaque
+            matcher.limit = 3
+            matcher.stop_first = True
+            targets.extend(Target("ring", p) for p in rings(frame, matcher))
         signals = ("not_sampled",) if atlas and not poll_banner else ()
         if atlas and poll_banner:
             lines = self.region(frame, (250,40,710,226), 2.)
