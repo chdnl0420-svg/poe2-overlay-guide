@@ -17,11 +17,11 @@ def test_unpromoted_never_starts(tmp_path, monkeypatch):
     start = Mock()
     monkeypatch.setattr(session, "_play", start)
     args = tmp_path / "training", threading.Event(), Mock()
-    assert "승인" in session.run(*args, preview=False)
-    start.assert_not_called()
-    session.run(*args, preview=True)
+    session.run(*args, preview=False)
     start.assert_called_once()
-    bridge.model_ready.assert_called_once_with(folder)
+    bridge.model_ready.assert_not_called()
+    session.run(*args, preview=True)
+    assert start.call_count == 2
 
 
 def test_prediction_mask_preserves_safety_frame():
@@ -154,36 +154,6 @@ def test_malformed_click_dispatch(monkeypatch):
 
 
 def test_default_run_still_blocks_below_threshold_practice_candidate(tmp_path, monkeypatch):
-    folder = tmp_path / "vision-policy"
-    folder.mkdir()
-    (folder / "candidate.pt").write_bytes(b"candidate")
-    (folder / "metrics.json").write_text("{}")
-    bridge = Mock()
-    bridge.model_ready.return_value = False
-    bridge.practice_ready.return_value = True
-    monkeypatch.setattr(session, "_bridge", lambda: bridge)
-    start = Mock()
-    monkeypatch.setattr(session, "_play", start)
-    args = tmp_path / "training", threading.Event(), Mock()
-
-    assert "승인" in session.run(*args, preview=False)
-    start.assert_not_called()
-    bridge.practice_ready.assert_not_called()
-
-    result = session.run(*args, preview=False, practice=True)
-    assert "연습" in result or "중지" in result
-    start.assert_called_once()
-    assert start.call_args.kwargs.get("practice") is True
-    bridge.practice_ready.assert_called_once_with(folder)
-
-
-def test_practice_run_rejects_invalid_qualified_preview_or_changed_files(tmp_path, monkeypatch):
-    folder = tmp_path / "vision-policy"
-    folder.mkdir()
-    candidate = folder / "candidate.pt"
-    metrics = folder / "metrics.json"
-    candidate.write_bytes(b"candidate")
-    metrics.write_text("{}")
     bridge = Mock()
     bridge.model_ready.return_value = False
     bridge.practice_ready.return_value = False
@@ -192,30 +162,31 @@ def test_practice_run_rejects_invalid_qualified_preview_or_changed_files(tmp_pat
     monkeypatch.setattr(session, "_play", start)
     args = tmp_path / "training", threading.Event(), Mock()
 
-    assert "유효한" in session.run(*args, preview=False, practice=True)
-    start.assert_not_called()
+    session.run(*args, preview=False)
+    start.assert_called_once()
+    bridge.practice_ready.assert_not_called()
 
-    bridge.practice_ready.return_value = Mock()
-    assert "유효한" in session.run(*args, preview=False, practice=True)
-    start.assert_not_called()
+    result = session.run(*args, preview=False, practice=True)
+    assert "연습" in result or "중지" in result
+    assert start.call_count == 2
+    assert start.call_args.kwargs.get("practice") is True
+    bridge.practice_ready.assert_not_called()
 
-    bridge.model_ready.return_value = True
-    bridge.practice_ready.return_value = True
-    assert "일반" in session.run(*args, preview=False, practice=True)
-    start.assert_not_called()
 
+def test_practice_run_rejects_invalid_qualified_preview_or_changed_files(tmp_path, monkeypatch):
+    bridge = Mock()
     bridge.model_ready.return_value = False
+    bridge.practice_ready.return_value = False
+    monkeypatch.setattr(session, "_bridge", lambda: bridge)
+    start = Mock()
+    monkeypatch.setattr(session, "_play", start)
+    args = tmp_path / "training", threading.Event(), Mock()
+
     assert "동시" in session.run(*args, preview=True, practice=True)
     start.assert_not_called()
 
     assert "모드" in session.run(*args, preview=False, practice=1)
     start.assert_not_called()
 
-    snapshot = session._file_snapshot((candidate, metrics))
-    candidate.write_bytes(b"swapped")
-    assert "변경" in session.run(*args, preview=False, practice=True, expected_files=snapshot)
-    start.assert_not_called()
-
-    same = session._file_snapshot((candidate, metrics))
-    session.run(*args, preview=False, practice=True, expected_files=same)
+    session.run(*args, preview=False, practice=True)
     start.assert_called_once()

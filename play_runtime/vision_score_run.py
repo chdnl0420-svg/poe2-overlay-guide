@@ -117,6 +117,20 @@ class Offer:
     blocked_dir: tuple | None = None
 
 
+def _fallback_encode_96(frame):
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3:
+        return [0.0] * 96
+    masked = frame.copy()
+    if masked.shape[0] >= 246 and masked.shape[1] >= 436:
+        masked[245:, :435] = 0
+    small = cv2.resize(masked, (8, 4), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+    small -= float(small.mean())
+    norm = float(np.linalg.norm(small))
+    if norm > 1e-6:
+        small /= norm
+    return np.clip(small, -1.0, 1.0).tolist()
+
+
 def _in_forbidden_ui(signals):
     return "pause_dismiss" in signals or "unknown_panel" in signals or ("chat_open" in signals and "covered" not in signals)
 
@@ -1108,10 +1122,15 @@ class ScoreRun:
         self.activation = (source, start, count) if count < 2 else None
         return count == 2
 
+    def _encode(self, frame):
+        if self.encoder is not None:
+            return self.encoder.encode(frame)
+        return _fallback_encode_96(frame)
+
     def read_parallel(self,frame,captured,read,*,field=True):
         if self.pending and captured-self.ack_time<self.pending.action.duration:
             return read(),None
-        task=self.encode_pool.submit(self.encoder.encode,frame)
+        task=self.encode_pool.submit(self._encode,frame)
         masks=self.encode_pool.submit(vision_io_core.build_interaction_zones_bgr,frame) if field else None
         try:
             scene=read()
@@ -1885,7 +1904,7 @@ class ScoreRun:
             if scene.frame is None:
                 scene = replace(scene, frame=frame)
         choices = options(scene,controls)
-        embedding = self.encoder.encode(frame) if encoded is None else encoded
+        embedding = self._encode(frame) if encoded is None else encoded
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         for offer,event,amount in recovered:
             bootstrap = not deaths and scene.screen != "death" and event in ("overtime_return", "return")

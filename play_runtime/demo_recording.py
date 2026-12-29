@@ -1832,8 +1832,6 @@ class DemoRecorder:
                 source.close()
 
     def _record(self, read_frame, hwnd, bot, keys, check, lost):
-        from .evasion_demo import EvasionDemo
-
         def field_check():
             check()
 
@@ -2178,7 +2176,6 @@ class DemoRecorder:
 
                 self._stage = "save"
                 if folder is None:
-                    evasion = EvasionDemo(getattr(keys, "slots", {}))
                     folder = self.root / "sessions" / uuid.uuid4().hex
                     (folder / "frames").mkdir(parents=True)
                     try:
@@ -2195,9 +2192,7 @@ class DemoRecorder:
                     val = log_ctx.get(key_name)
                     if val is not None:
                         row[key_name] = val
-                attempt = evasion.observe(frame, t, actions, previous) if not panels else None
-                if attempt:
-                    row["evasion"] = attempt
+                row["evasion"] = None
                 with (folder / "events.jsonl").open("a", encoding="utf8") as stream:
                     for edge in edges:
                         stream.write(json.dumps(edge)+"\n")

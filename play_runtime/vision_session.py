@@ -3008,6 +3008,31 @@ def _maybe_refresh_healthy_hud_diag(
         return float(last_refresh_mono)
 
 
+def _score_file_snapshot(root_path):
+    score_path = root_path / "score_rl" / "score_policy_v1.npz"
+    reward_ai = root_path / "reward_ai" / "reward_net_v1.npz"
+    reward_sc = root_path / "score_rl" / "reward_net_v1.npz"
+    reward_path = reward_ai if reward_ai.is_file() else reward_sc
+    items = []
+    for idx, path in enumerate((score_path, reward_path)):
+        try:
+            if not path.is_file():
+                if idx == 0:
+                    items.append((0, 0, 0, hashlib.sha256(b"pure_score_run_v1").hexdigest()))
+                else:
+                    items.append(None)
+                continue
+            stat = path.stat()
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1048576), b""):
+                    digest.update(chunk)
+            items.append((stat.st_ino, stat.st_mtime_ns, stat.st_size, digest.hexdigest()))
+        except OSError:
+            return None
+    return tuple(items)
+
+
 def _file_snapshot(paths):
     items = []
     for path in paths:
@@ -3335,42 +3360,44 @@ def run(
             diag.fail("invalid_mode", msg, category="guard")
             return msg
         folder = root_path.parent / "vision-policy"
-        if not (folder / "candidate.pt").is_file():
-            msg = "학습된 후보 모델이 없습니다."
-            diag.fail("missing_model", msg, category="guard")
-            return msg
-        bridge = _bridge()
-        files = (folder / "candidate.pt", folder / "metrics.json")
-        baseline = demo._flags(files)
-        snapshot = _file_snapshot(files)
-        if snapshot is None:
-            msg = "모델 파일을 읽을 수 없어 시작할 수 없습니다."
-            diag.fail("model_corrupt", msg, category="guard")
-            return msg
-        if isinstance(snapshot, tuple) and snapshot and isinstance(snapshot[0], tuple) and len(snapshot[0]) >= 4:
-            diag.set_model_id(snapshot[0][3])
-        if expected_files is not None and snapshot != expected_files:
-            msg = "모델 파일이 변경되어 시작할 수 없습니다."
-            diag.fail("model_changed", msg, category="guard")
-            return msg
-        if not preview:
-            if practice:
-                if bridge.model_ready(folder) is True:
-                    msg = "검증을 통과한 모델은 일반 AI 플레이로 실행하세요."
-                    diag.fail("model_already_ready", msg, category="guard")
-                    return msg
-                if bridge.practice_ready(folder) is not True:
-                    msg = "연습 플레이할 유효한 후보 모델이 필요합니다."
-                    diag.fail("practice_not_ready", msg, category="guard")
-                    return msg
-            elif bridge.model_ready(folder) is not True:
-                msg = "검증을 통과해 승인된 모델이 필요합니다."
-                diag.fail("model_not_ready", msg, category="guard")
+        if preview:
+            bridge = _bridge()
+            if not (folder / "candidate.pt").is_file():
+                msg = "학습된 후보 모델이 없습니다."
+                diag.fail("missing_model", msg, category="guard")
                 return msg
-        if demo._flags(files) != baseline or _file_snapshot(files) != snapshot:
-            msg = "모델 파일이 변경되어 시작할 수 없습니다."
-            diag.fail("model_changed", msg, category="guard")
-            return msg
+            files = (folder / "candidate.pt", folder / "metrics.json")
+            baseline = demo._flags(files)
+            snapshot = _file_snapshot(files)
+            if snapshot is None:
+                msg = "모델 파일을 읽을 수 없어 시작할 수 없습니다."
+                diag.fail("model_corrupt", msg, category="guard")
+                return msg
+            if isinstance(snapshot, tuple) and snapshot and isinstance(snapshot[0], tuple) and len(snapshot[0]) >= 4:
+                diag.set_model_id(snapshot[0][3])
+            if expected_files is not None and snapshot != expected_files:
+                msg = "모델 파일이 변경되어 시작할 수 없습니다."
+                diag.fail("model_changed", msg, category="guard")
+                return msg
+            if demo._flags(files) != baseline or _file_snapshot(files) != snapshot:
+                msg = "모델 파일이 변경되어 시작할 수 없습니다."
+                diag.fail("model_changed", msg, category="guard")
+                return msg
+        else:
+            bridge = None
+            files = ()
+            baseline = ()
+            snapshot = _score_file_snapshot(root_path)
+            if snapshot is None:
+                msg = "모델 파일을 읽을 수 없어 시작할 수 없습니다."
+                diag.fail("model_corrupt", msg, category="guard")
+                return msg
+            if isinstance(snapshot, tuple) and snapshot and isinstance(snapshot[0], tuple) and len(snapshot[0]) >= 4:
+                diag.set_model_id(snapshot[0][3])
+            if expected_files is not None and snapshot != expected_files:
+                msg = "모델 파일이 변경되어 시작할 수 없습니다."
+                diag.fail("model_changed", msg, category="guard")
+                return msg
         diag.stage_ok("preflight")
         _current_diag.value = diag
         try:
@@ -4129,13 +4156,13 @@ def _play(
     from . import vision_io_core as bot
 
     root_path = Path(root)
-    folder = files[0].parent
+    folder = files[0].parent if files else (root_path.parent / "vision-policy")
     diag = getattr(_current_diag, "value", None)
     if diag is None:
         diag = _SessionDiag(root_path, preview=preview, practice=practice)
         stack.callback(diag.close)
         diag.stage_ok("preflight")
-    if expected_snapshot is None:
+    if files and expected_snapshot is None:
         expected_snapshot = _file_snapshot(files)
     if (
         isinstance(expected_snapshot, tuple)
@@ -4370,28 +4397,8 @@ def _play(
                     detail=path.name,
                 )
         if expected_bindings is not None and not preview:
-            if expected_snapshot is not None and _file_snapshot(files) != expected_snapshot:
+            if expected_snapshot is not None and _score_file_snapshot(root_path) != expected_snapshot:
                 raise _Stop("실행 중 모델 파일이 변경되어 중지했습니다.", code="model_changed", category="guard")
-            if verify_readiness:
-                if practice:
-                    if bridge.model_ready(folder) is True:
-                        raise _Stop(
-                            "검증을 통과한 모델은 일반 AI 플레이로 실행하세요.",
-                            code="model_already_ready",
-                            category="guard",
-                        )
-                    if bridge.practice_ready(folder) is not True:
-                        raise _Stop(
-                            "연습 플레이할 유효한 후보 모델이 필요합니다.",
-                            code="practice_not_ready",
-                            category="guard",
-                        )
-                elif bridge.model_ready(folder) is not True:
-                    raise _Stop(
-                        "검증을 통과해 승인된 모델이 필요합니다.",
-                        code="model_not_ready",
-                        category="guard",
-                    )
             try:
                 re_text = config.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
@@ -4647,17 +4654,19 @@ def _play(
             diag.stage("focus", "게임 창 전환 확인", detail=focus_detail)
 
         diag.stage("model", "모델 초기화")
-        try:
-            predictor = bridge.Predictor(folder)
-            stack.callback(predictor.close)
-            predictor.reset()
-        except Exception as exc:
-            raise _Stop(
-                f"모델 초기화에 실패해 중지했습니다 ({type(exc).__name__}).",
-                code="model_init_failed",
-                category="guard",
-                detail=type(exc).__name__,
-            )
+        predictor = None
+        if preview:
+            try:
+                predictor = bridge.Predictor(folder)
+                stack.callback(predictor.close)
+                predictor.reset()
+            except Exception as exc:
+                raise _Stop(
+                    f"모델 초기화에 실패해 중지했습니다 ({type(exc).__name__}).",
+                    code="model_init_failed",
+                    category="guard",
+                    detail=type(exc).__name__,
+                )
         check_fatal(deep=False)
         diag.stage_ok("model")
 
@@ -5664,7 +5673,8 @@ def _play(
                             diag.record_gate("movement_release_refused")
                     _require_idle_keyboard()
                 if had_recovery:
-                    predictor.reset()
+                    if predictor is not None:
+                        predictor.reset()
                     if isinstance(getattr(feedback, "epoch", None), int):
                         feedback.epoch += 1
                     had_recovery = False
@@ -5786,7 +5796,8 @@ def _play(
                                 continue
                             raise_liveness_block(live_snap)
                     if liveness_was_recovering:
-                        predictor.reset()
+                        if predictor is not None:
+                            predictor.reset()
                         diag.mark_running()
                         liveness_was_recovering = False
                     screen_check_exc = None

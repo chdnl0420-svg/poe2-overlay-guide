@@ -516,7 +516,8 @@ def _make_liveness_env(
     monkeypatch.setattr(session.time, "time", lambda: wall[0])
     monkeypatch.setattr(vision_actions, "monotonic", lambda: clock[0])
     import ui_header_detector
-    from play_runtime import vision_score_scene
+    from play_runtime import vision_score_run, vision_score_scene
+    monkeypatch.setattr(vision_score_run.ScoreRun, "_encode", lambda self, frame: predictor.encode(frame))
     monkeypatch.setattr(
         ui_header_detector,
         "detect_ui_headers",

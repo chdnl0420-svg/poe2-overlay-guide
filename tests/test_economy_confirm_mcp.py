@@ -893,20 +893,6 @@ class EconomyConfirmMcpTests(unittest.TestCase):
         finally:
             self.page._recording = False
 
-        train_entered = threading.Event()
-        train_release = threading.Event()
-        self.bridge.train_vision.side_effect = lambda root, cancel, emit, **kw: (
-            train_entered.set() or (train_release.wait(2) and "학습 중지")
-        )
-        self.page.vision_train.click()
-        self.assertTrue(train_entered.wait(2))
-        is_err, _ = self._call_mcp_ipc("confirm_exalted_change", self._valid_spend_args(fx))
-        self.assertTrue(is_err)
-        self.assertTrue(self.page.is_training())
-        self.assertFalse(self.page._cancel.is_set())
-        train_release.set()
-        self._finish_worker()
-
         practice_entered = threading.Event()
         seen_reason = []
 
@@ -917,7 +903,7 @@ class EconomyConfirmMcpTests(unittest.TestCase):
             return "정지"
 
         self.session.run.side_effect = fake_practice
-        sha = hashlib.sha256(b"candidate-model").hexdigest()
+        sha = self.page.vision_practice_status()["model_sha256"]
         start_res = self.page.start_vision_practice_mcp(
             {"confirmed": True, "model_sha256": sha, "request_id": "req-1", "issued_at": time.time()}
         )

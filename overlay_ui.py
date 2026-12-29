@@ -2463,15 +2463,36 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_mcp_status.setText(f"⚠ MCP 등록 오류: {exc}")
             self.lbl_mcp_status.setStyleSheet("color: #F87171; font-weight: bold;")
 
+    def _is_ai_recording_or_playing(self) -> bool:
+        page = getattr(self, "learning_page", None)
+        if page is None:
+            return False
+        return bool(
+            (callable(getattr(page, "is_recording", None)) and page.is_recording())
+            or (callable(getattr(page, "is_playing", None)) and page.is_playing())
+        )
+
     def _focus_self_for_vision_practice(self) -> None:
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        hide_fn = getattr(self, "_hide_all_ingame_overlays", None)
+        if callable(hide_fn):
+            hide_fn(keep_manual_preview=False)
+        show_min = getattr(self, "showMinimized", None)
+        if callable(show_min):
+            is_vis = getattr(self, "isVisible", None)
+            is_min = getattr(self, "isMinimized", None)
+            if not callable(is_vis) or (is_vis() and not (callable(is_min) and is_min())):
+                show_min()
 
     def _focus_self_for_recording(self) -> None:
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        hide_fn = getattr(self, "_hide_all_ingame_overlays", None)
+        if callable(hide_fn):
+            hide_fn(keep_manual_preview=False)
+        show_min = getattr(self, "showMinimized", None)
+        if callable(show_min):
+            is_vis = getattr(self, "isVisible", None)
+            is_min = getattr(self, "isMinimized", None)
+            if not callable(is_vis) or (is_vis() and not (callable(is_min) and is_min())):
+                show_min()
 
     def _handle_play_command(self, action, args=None):
         if self._quitting:
@@ -2940,6 +2961,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _poll_gem_cutting_panel(self) -> None:
         """300ms 주기로 POE2 13종 상단 배너(젬 가공·스킬·패시브·인벤·세계 등)를 물리 캡처 감지해 오버레이를 동기화합니다."""
+        if self._is_ai_recording_or_playing():
+            self._ui_pause_minimap = False
+            self._gem_cutting_hit_streak = 0
+            self._gem_cutting_miss_streak = 0
+            if self.gem_cutting_overlay.isVisible():
+                self.gem_cutting_overlay.hide()
+            self._skill_links_hit_streak = 0
+            self._skill_links_miss_streak = 0
+            if self.skill_links_overlay.isVisible():
+                self.skill_links_overlay.hide()
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+            if self.map_sync_banner.isVisible():
+                self.map_sync_banner.hide()
+            return
         info = self._last_poe_rect
         # 보관함 자동 스캔은 POE2 창이 최소화만 아니면(다른 모니터에서 가이드 앱을 보고 있어도) 즉시 동작
         if (
@@ -3254,7 +3290,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["completed_zones"] = completed
         save_user_state(self.user_state)
 
-        if self.guide_active and self.show_zone_tutorial:
+        if self.guide_active and self.show_zone_tutorial and not self._is_ai_recording_or_playing():
             self.tutorial_banner.show_custom_banner(
                 title=f"✅ [{zone_ko}] 퀘스트·보스 완료!",
                 body=f"→ 다음 이동: {next_zone}  ({event_text})",
@@ -3263,6 +3299,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             )
 
     def _show_zone_tutorial_banner(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
+        if self._is_ai_recording_or_playing():
+            if self.tutorial_banner.isVisible():
+                self.tutorial_banner.hide()
+            return
         if zone_data:
             act = zone_data.get("act", "?")
             name_ko = zone_data.get("name_ko", raw_name)
@@ -3293,6 +3333,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         QtCore.QTimer.singleShot(900, self._poll_quest_tracker)
 
     def _show_level_tutorial_banner(self, level: int) -> None:
+        if self._is_ai_recording_or_playing():
+            if self.tutorial_banner.isVisible():
+                self.tutorial_banner.hide()
+            return
         # 레벨업 안내는 사용자가 [× 닫기] 버튼을 누를 때까지 닫히지 않도록 수동 닫기 전용(duration_ms=0)!
         self.tutorial_banner.show_level_up(
             level=level,
@@ -3436,7 +3480,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _poll_ai_direction(self, force: bool = False) -> None:
         info = self._last_poe_rect
         if (
-            (not force and not self.ai_nav_enabled)
+            self._is_ai_recording_or_playing()
+            or (not force and not self.ai_nav_enabled)
             or not self.guide_active
             or info is None
             or info.is_minimized
@@ -3803,6 +3848,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._sync_town_goal_display()
 
     def _poll_quest_tracker(self) -> None:
+        if self._is_ai_recording_or_playing():
+            return
         if not self._is_town_goal_tracking_active():
             self._invalidate_town_goal("가이드 및 자동 진행 비활성", bump_scene=True, reset_watcher=True)
             return
@@ -4654,6 +4701,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _poll_hover_item_eval(self) -> None:
         """인벤토리/장착/보관함 호버 시 즉시 소형 평가 팝업을 띄우고, 커서를 치우면 즉시 닫습니다."""
+        if self._is_ai_recording_or_playing():
+            if self.hover_eval_popup.isVisible():
+                self.hover_eval_popup.hide()
+            self._hover_anchor_xy = None
+            self._hover_still_xy = None
+            return
         if not self.guide_active or not self.show_item_toast or not self._clipboard_enabled:
             if self.hover_eval_popup.isVisible():
                 self.hover_eval_popup.hide()
@@ -4865,6 +4918,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._start_async_price_lookup(ev, raw_text=text)
 
     def _check_clipboard(self) -> None:
+        if self._is_ai_recording_or_playing():
+            return
         if not self._clipboard_enabled:
             return
         seq = self._get_clipboard_sequence_number()
@@ -5124,6 +5179,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _on_price_quote_ready(self, req_id: int, quote: Any) -> None:
         if req_id != self._price_req_seq:
             return
+        if self._is_ai_recording_or_playing():
+            if self.toast_banner.isVisible():
+                self.toast_banner.hide()
+            if hasattr(self, "price_check_window") and self.price_check_window.isVisible():
+                self.price_check_window.hide()
+            return
         if quote is None or (isinstance(quote, dict) and "error" in quote):
             self._current_trade_url = "https://poe2.kakaogames.com/trade/search/poe2"
             self.lbl_price_summary.setText("거래소 매물 없음 — 공식 거래소 버튼으로 확인")
@@ -5340,14 +5401,19 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self.lbl_poe_dot.setText("● POE2 활성")
         self.lbl_poe_dot.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold; padding: 6px 14px;")
-        if self.passive_canvas.isVisible():
-            self.passive_canvas.sync_to_target_rect(info)
-        if self.guide_active:
-            self.tutorial_banner.restore_if_pending(info)
-        self._sync_status_pill()
+        if self._is_ai_recording_or_playing():
+            self._hide_all_ingame_overlays(keep_manual_preview=False)
+            if self.isVisible() and not self.isMinimized():
+                self.showMinimized()
+        else:
+            if self.passive_canvas.isVisible():
+                self.passive_canvas.sync_to_target_rect(info)
+            if self.guide_active:
+                self.tutorial_banner.restore_if_pending(info)
+            self._sync_status_pill()
 
     def _poll_passive_tree_screen(self) -> None:
-        if not self.guide_active or not (self.show_ingame_ui_overlays or self.show_passive_overlay):
+        if self._is_ai_recording_or_playing() or not self.guide_active or not (self.show_ingame_ui_overlays or self.show_passive_overlay):
             self._passive_hit_streak = 0
             self._passive_miss_streak = 0
             if self._passive_auto_opened and self.passive_canvas.isVisible():

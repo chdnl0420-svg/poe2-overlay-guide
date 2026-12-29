@@ -78,6 +78,11 @@ class VisionPracticeMcpTests(unittest.TestCase):
         self.addCleanup(modules.stop)
 
         self.block_play = Mock(return_value=False)
+        score_dir = self.base / "training" / "score_rl"
+        score_dir.mkdir(parents=True, exist_ok=True)
+        self.candidate = score_dir / "score_policy_v1.npz"
+        self.candidate.write_bytes(b"practice-candidate-model-v1")
+        self.candidate_sha = hashlib.sha256(b"practice-candidate-model-v1").hexdigest()
         self.page = LearningPage(self.block_play, self.base / "training")
         self.addCleanup(self.page.deleteLater)
         self.addCleanup(self.page.shutdown)
@@ -99,6 +104,9 @@ class VisionPracticeMcpTests(unittest.TestCase):
         win.play_chat.session = None
         win.play_chat.recording_active = self.page.is_recording
         win.showNormal = Mock()
+        win.showMinimized = Mock()
+        win.isVisible = Mock(return_value=True)
+        win.isMinimized = Mock(return_value=False)
         win.raise_ = Mock()
         win.activateWindow = Mock()
         return win
@@ -270,9 +278,10 @@ class VisionPracticeMcpTests(unittest.TestCase):
         self.assertEqual(start_data["model_sha256"], sha)
         self.assertTrue(entered.wait(2))
         self.confirm.assert_not_called()
-        self.overlay.showNormal.assert_called_once()
-        self.overlay.raise_.assert_called_once()
-        self.overlay.activateWindow.assert_called_once()
+        self.overlay.showMinimized.assert_called_once()
+        self.overlay.showNormal.assert_not_called()
+        self.overlay.raise_.assert_not_called()
+        self.overlay.activateWindow.assert_not_called()
         self.overlay.play_chat.send.assert_not_called()
         self.overlay.play_chat.start_session.assert_not_called()
         self.assertTrue(self.session.run.call_args.kwargs.get("practice"))
@@ -285,34 +294,13 @@ class VisionPracticeMcpTests(unittest.TestCase):
         self.assertEqual(seen_reason, ["manual_stop"])
         self.overlay.play_chat.send.assert_not_called()
 
-        self.confirm.return_value = False
+        self.session.run.side_effect = None
+        self.session.run.return_value = "종료"
         self.page.vision_play.click()
-        self.confirm.assert_called_once_with(practice=True)
-        self.assertIsNone(self.page._job)
+        self.confirm.assert_not_called()
+        self._finish_worker()
 
     def test_start_rejects_qualified_mismatch_snapshot_mutation_guards_and_replay(self):
-        self.bridge.model_ready.return_value = True
-        self.bridge.practice_ready.return_value = True
-        is_err, text = self._call_mcp_ipc(
-            "start_vision_practice",
-            {"confirmed": True, "model_sha256": self.candidate_sha},
-        )
-        self.assertTrue(is_err)
-        self.session.run.assert_not_called()
-        self.overlay.showNormal.assert_not_called()
-        self.overlay.play_chat.send.assert_not_called()
-
-        self.bridge.model_ready.return_value = False
-        self.bridge.practice_ready.return_value = False
-        is_err, _ = self._call_mcp_ipc(
-            "start_vision_practice",
-            {"confirmed": True, "model_sha256": self.candidate_sha},
-        )
-        self.assertTrue(is_err)
-        self.session.run.assert_not_called()
-        self.overlay.showNormal.assert_not_called()
-
-        self.bridge.practice_ready.return_value = True
         wrong_sha = "0" * 64
         is_err, _ = self._call_mcp_ipc(
             "start_vision_practice",
@@ -320,7 +308,7 @@ class VisionPracticeMcpTests(unittest.TestCase):
         )
         self.assertTrue(is_err)
         self.session.run.assert_not_called()
-        self.overlay.showNormal.assert_not_called()
+        self.overlay.showMinimized.assert_not_called()
 
         self.block_play.return_value = True
         is_err, _ = self._call_mcp_ipc(
@@ -350,19 +338,19 @@ class VisionPracticeMcpTests(unittest.TestCase):
         finally:
             self.page._job = None
 
-        self.overlay.showNormal.assert_not_called()
+        self.overlay.showMinimized.assert_not_called()
 
         def mutate_on_focus():
             self.candidate.write_bytes(b"mutated-after-status")
 
-        self.overlay.showNormal.side_effect = mutate_on_focus
+        self.overlay.showMinimized.side_effect = mutate_on_focus
         is_err, _ = self._call_mcp_ipc(
             "start_vision_practice",
             {"confirmed": True, "model_sha256": self.candidate_sha},
         )
         self.assertTrue(is_err)
         self.session.run.assert_not_called()
-        self.overlay.showNormal.side_effect = None
+        self.overlay.showMinimized.side_effect = None
 
         fresh_sha = hashlib.sha256(b"mutated-after-status").hexdigest()
         req = {
@@ -402,13 +390,12 @@ class VisionPracticeMcpTests(unittest.TestCase):
         train_entered = threading.Event()
         train_release = threading.Event()
 
-        def slow_train(root, cancel, emit, **kwargs):
+        def slow_train():
             train_entered.set()
             train_release.wait(2)
-            return "학습 중지" if cancel.is_set() else "학습 완료"
+            return "학습 중지"
 
-        self.bridge.train_vision.side_effect = slow_train
-        self.page.vision_train.click()
+        self.page._launch("vision_train", slow_train)
         self.assertTrue(train_entered.wait(2))
         is_err, text = self._call_mcp_ipc("stop_vision_practice")
         self.assertFalse(is_err)
@@ -416,10 +403,6 @@ class VisionPracticeMcpTests(unittest.TestCase):
         train_release.set()
         self._finish_worker()
 
-        self.bridge.model_ready.return_value = True
-        self.bridge.practice_ready.return_value = False
-        self.page._sync()
-        self.confirm.return_value = True
         play_entered = threading.Event()
         play_release = threading.Event()
 
@@ -429,7 +412,7 @@ class VisionPracticeMcpTests(unittest.TestCase):
             return "종료"
 
         self.session.run.side_effect = qualified_run
-        self.page.vision_play.click()
+        self.page._start_vision_play_job(practice=False, expected_snapshot=self.page._vision_model_snapshot())
         self.assertTrue(play_entered.wait(2))
         is_err, text = self._call_mcp_ipc("stop_vision_practice")
         self.assertFalse(is_err)

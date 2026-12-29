@@ -76,12 +76,12 @@ class LearningPageTests(unittest.TestCase):
         self.assertIn("42", self.page.counts.text())
         self.page.record_stop.click()
         self.assertTrue(self.page.is_recording())
-        self.assertFalse(self.page.vision_train.isEnabled())
+        self.assertFalse(self.page.vision_play.isEnabled())
         self.page._worker.join(2)
         self.app.processEvents()
         self.recorder.cancel.assert_called_once()
         self.assertFalse(self.page.is_recording())
-        self.assertTrue(self.page.vision_train.isEnabled())
+        self.assertTrue(self.page.vision_play.isEnabled())
 
     def test_shutdown_stops_once(self):
         self.page.record_start.click()
@@ -94,31 +94,31 @@ class LearningPageTests(unittest.TestCase):
     def test_defaults_enabled_and_persisted_for_fresh_and_existing_installs(self):
         markers = ("demo_teacher.enabled", "vision_auto.enabled", "vision_judge.enabled")
         for name in markers:
-            self.assertTrue((self.root / name).is_file(), name)
-        self.assertTrue(self.page.teacher.isChecked())
-        self.assertTrue(self.page.vision_auto.isChecked())
-        self.assertTrue(self.page.vision_judge.isChecked())
+            self.assertFalse((self.root / name).exists(), name)
+        self.assertFalse(self.page.teacher.isChecked())
+        self.assertFalse(self.page.vision_auto.isChecked())
+        self.assertFalse(self.page.vision_judge.isChecked())
 
         existing = self.root.parent / "existing_training"
         (existing / "sessions" / "old").mkdir(parents=True)
         (existing / "sessions" / "old" / "manifest.jsonl").write_text("{}\n")
         for name in markers:
-            self.assertFalse((existing / name).exists())
+            (existing / name).touch()
         migrated = LearningPage(self.busy, existing)
         self.addCleanup(migrated.deleteLater)
         self.addCleanup(migrated.shutdown)
         for name in markers:
-            self.assertTrue((existing / name).is_file(), name)
-        self.assertTrue(migrated.teacher.isChecked())
-        self.assertTrue(migrated.vision_auto.isChecked())
-        self.assertTrue(migrated.vision_judge.isChecked())
+            self.assertFalse((existing / name).exists())
+        self.assertFalse(migrated.teacher.isChecked())
+        self.assertFalse(migrated.vision_auto.isChecked())
+        self.assertFalse(migrated.vision_judge.isChecked())
 
     def test_default_marker_oserror_does_not_crash_init(self):
         blocked = self.root.parent / "readonly_training"
-        with patch.object(Path, "touch", side_effect=PermissionError):
+        with patch.object(Path, "unlink", side_effect=PermissionError):
             page = LearningPage(self.busy, blocked)
             self.addCleanup(page.deleteLater)
             self.addCleanup(page.shutdown)
-        self.assertTrue(page.teacher.isChecked())
-        self.assertTrue(page.vision_auto.isChecked())
-        self.assertTrue(page.vision_judge.isChecked())
+        self.assertFalse(page.teacher.isChecked())
+        self.assertFalse(page.vision_auto.isChecked())
+        self.assertFalse(page.vision_judge.isChecked())

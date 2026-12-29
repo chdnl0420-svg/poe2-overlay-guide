@@ -316,50 +316,13 @@ class LearningRecordingMcpTests(unittest.TestCase):
         self.assertEqual(stopped_rdata["active_seconds"], 21.75)
 
     def test_stop_learning_cancels_manual_and_auto_and_persists_suppression_across_launch(self):
-        sample = self.root / "sessions" / "s1" / "manifest.jsonl"
-        sample.parent.mkdir(parents=True, exist_ok=True)
-        sample.write_text('{"frame": 1}\n', encoding="utf-8")
-
-        entered = threading.Event()
-
-        def slow_train(root, cancel, emit, **kwargs):
-            emit("학습 진행 35% 모델 학습 중")
-            entered.set()
-            cancel.wait(2)
-            return "학습 중지" if cancel.is_set() else "학습 완료"
-
-        self.bridge.train_vision.side_effect = slow_train
-        self.page.vision_train.click()
-        self.assertTrue(entered.wait(2))
-        self.app.processEvents()
-
-        is_err, st_text = self._call_mcp_ipc("get_learning_status")
-        self.assertFalse(is_err)
-        st = json.loads(st_text)
-        self.assertTrue(st["running"])
-        self.assertEqual(st["stage"], "training")
-        self.assertEqual(st["progress"]["percent"], 35)
-
-        is_err, stop_text = self._call_mcp_ipc("stop_learning")
-        self.assertFalse(is_err, stop_text)
-        stop_data = json.loads(stop_text)
-        self.assertTrue(stop_data["stopped"])
-        self.assertFalse(stop_data["pending"])
-        self.assertFalse(stop_data["already_stopped"])
-        self.assertFalse(stop_data["running"])
-        self.assertEqual(stop_data["result"], "stopped")
-        self.assertEqual(stop_data["last_stop_result"]["status"], "stopped")
-
+        self.assertFalse(self.page.learning_status()["auto_enabled"])
         is_err, again_text = self._call_mcp_ipc("stop_learning")
         self.assertFalse(is_err, again_text)
         again = json.loads(again_text)
         self.assertTrue(again["already_stopped"])
         self.assertTrue(again["stopped"])
         self.assertEqual(again["result"], "already_stopped")
-
-        self.bridge.train_vision.side_effect = None
-        self.bridge.train_vision.return_value = "학습 완료"
-        self.bridge.train_vision.reset_mock()
 
         relaunched = LearningPage(self.block_play, self.root)
         self.addCleanup(relaunched.deleteLater)
@@ -369,42 +332,17 @@ class LearningRecordingMcpTests(unittest.TestCase):
         self.assertIsNone(relaunched._job)
         self.bridge.train_vision.assert_not_called()
 
-        sample.write_text('{"frame": 1}\n{"frame": 2}\n', encoding="utf-8")
-        auto_entered = threading.Event()
-        self.bridge.train_vision.side_effect = lambda root, cancel, emit, **kw: (
-            auto_entered.set() or (cancel.wait(2) and "학습 중지")
-        )
-        relaunched._auto_tick()
-        self.assertTrue(auto_entered.wait(2))
-        self.overlay.learning_page = relaunched
-        is_err, auto_stop_text = self._call_mcp_ipc("stop_learning")
-        self.assertFalse(is_err, auto_stop_text)
-        auto_stop = json.loads(auto_stop_text)
-        self.assertTrue(auto_stop["stopped"])
-        self.assertFalse(auto_stop["running"])
-
-        self.bridge.train_vision.reset_mock()
-        self.bridge.train_vision.side_effect = None
-        relaunched2 = LearningPage(self.block_play, self.root)
-        self.addCleanup(relaunched2.deleteLater)
-        self.addCleanup(relaunched2.shutdown)
-        relaunched2._auto_tick()
-        self.app.processEvents()
-        self.assertIsNone(relaunched2._job)
-        self.bridge.train_vision.assert_not_called()
-
     def test_stop_learning_reports_truthful_pending_when_worker_exceeds_wait(self):
         entered = threading.Event()
         release = threading.Event()
 
-        def stubborn_train(root, cancel, emit, **kwargs):
+        def stubborn_train():
             entered.set()
             release.wait(2)
             return "학습 중지"
 
-        self.bridge.train_vision.side_effect = stubborn_train
         self.page._MCP_STOP_WAIT_SEC = 0.05
-        self.page.vision_train.click()
+        self.page._launch("vision_train", stubborn_train)
         self.assertTrue(entered.wait(2))
 
         is_err, text = self._call_mcp_ipc("stop_learning")
@@ -558,7 +496,7 @@ class LearningRecordingMcpTests(unittest.TestCase):
             return "정지"
 
         self.session.run.side_effect = practice_run
-        sha = __import__("hashlib").sha256(b"candidate-model").hexdigest()
+        sha = self.page.vision_practice_status()["model_sha256"]
         res = self.page.start_vision_practice_mcp(
             {"confirmed": True, "model_sha256": sha, "request_id": "r1", "issued_at": time.time()}
         )

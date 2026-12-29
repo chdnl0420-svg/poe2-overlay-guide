@@ -175,10 +175,13 @@ class StartRecordingMcpTests(unittest.TestCase):
             "_save_window_geometry",
             "quit_app",
             "showNormal",
+            "showMinimized",
             "raise_",
             "activateWindow",
         ):
             setattr(win, attr, Mock())
+        win.isVisible = Mock(return_value=True)
+        win.isMinimized = Mock(return_value=False)
         win.btn_check_update.isEnabled.return_value = True
         return win
 
@@ -219,11 +222,13 @@ class StartRecordingMcpTests(unittest.TestCase):
 
     def _reset_focus_mocks(self):
         self.overlay.showNormal.reset_mock()
+        self.overlay.showMinimized.reset_mock()
         self.overlay.raise_.reset_mock()
         self.overlay.activateWindow.reset_mock()
 
     def _assert_not_focused(self):
         self.overlay.showNormal.assert_not_called()
+        self.overlay.showMinimized.assert_not_called()
         self.overlay.raise_.assert_not_called()
         self.overlay.activateWindow.assert_not_called()
 
@@ -358,7 +363,7 @@ class StartRecordingMcpTests(unittest.TestCase):
         self.assertEqual(first["error"], "")
         self.assertTrue(first["running"])
         self.assertEqual(first["stage"], "starting")
-        self.overlay.showNormal.assert_called_once()
+        self.overlay.showMinimized.assert_called_once()
 
         self.page._stop()
         self._finish_worker()
@@ -383,9 +388,10 @@ class StartRecordingMcpTests(unittest.TestCase):
             start_spy.assert_called_once_with()
 
         self.assertEqual(self.start_calls, [{"resume": False}])
-        self.overlay.showNormal.assert_called_once()
-        self.overlay.raise_.assert_called_once()
-        self.overlay.activateWindow.assert_called_once()
+        self.overlay.showMinimized.assert_called_once()
+        self.overlay.showNormal.assert_not_called()
+        self.overlay.raise_.assert_not_called()
+        self.overlay.activateWindow.assert_not_called()
         self.overlay.play_chat.send.assert_not_called()
         self.overlay.play_chat.start_session.assert_not_called()
         self.bridge.train_vision.assert_not_called()
@@ -506,27 +512,15 @@ class StartRecordingMcpTests(unittest.TestCase):
         self.overlay.play_chat.send.assert_not_called()
         self.block_play.return_value = False
 
-        # 4) Active local play via overlay play_chat.session
-        live_session = Mock()
-        live_session.is_alive.return_value = True
-        self.overlay.play_chat.session = live_session
-        is_err, _ = self._call_mcp_ipc("start_recording", {"confirmed": True})
-        self.assertTrue(is_err)
-        self._assert_not_focused()
-        self.overlay.play_chat.send.assert_not_called()
-        self.overlay.play_chat.session = None
-
-        # 5) Active learning / paid API training (never cancelled or interrupted)
         train_entered = threading.Event()
         train_release = threading.Event()
 
-        def slow_train(root, cancel, emit, **kwargs):
+        def slow_train():
             train_entered.set()
             train_release.wait(2)
-            return "학습 중지" if cancel.is_set() else "학습 완료"
+            return "학습 중지"
 
-        self.bridge.train_vision.side_effect = slow_train
-        self.page.vision_train.click()
+        self.page._launch("vision_train", slow_train)
         self.assertTrue(train_entered.wait(2))
         is_err, _ = self._call_mcp_ipc("start_recording", {"confirmed": True})
         self.assertTrue(is_err)
@@ -537,7 +531,6 @@ class StartRecordingMcpTests(unittest.TestCase):
         train_release.set()
         self._finish_worker()
 
-        # 6) Active vision AI play / practice play (never cancelled or interrupted)
         play_entered = threading.Event()
         play_release = threading.Event()
 
@@ -547,10 +540,11 @@ class StartRecordingMcpTests(unittest.TestCase):
             return "정지"
 
         self.session.run.side_effect = slow_play
+        sha = self.page.vision_practice_status()["model_sha256"]
         practice_res = self.page.start_vision_practice_mcp(
             {
                 "confirmed": True,
-                "model_sha256": self.candidate_sha,
+                "model_sha256": sha,
                 "request_id": "practice-busy-1",
                 "issued_at": time.time(),
             }
@@ -612,13 +606,13 @@ class StartRecordingMcpTests(unittest.TestCase):
         def flip_busy_during_focus():
             self.block_play.return_value = True
 
-        self.overlay.showNormal.side_effect = flip_busy_during_focus
+        self.overlay.showMinimized.side_effect = flip_busy_during_focus
         before_calls = len(self.start_calls)
         is_err, _ = self._call_mcp_ipc("start_recording", {"confirmed": True})
         self.assertTrue(is_err)
         self.assertEqual(len(self.start_calls), before_calls)
         self.assertFalse(self.page.is_recording())
-        self.overlay.showNormal.side_effect = None
+        self.overlay.showMinimized.side_effect = None
         self.block_play.return_value = False
 
         # 10) Clean start succeeds now
@@ -627,7 +621,7 @@ class StartRecordingMcpTests(unittest.TestCase):
         self.assertFalse(is_err, ok_text)
         self.assertTrue(json.loads(ok_text)["running"])
         self.assertEqual(json.loads(ok_text)["stage"], "starting")
-        self.overlay.showNormal.assert_called_once()
+        self.overlay.showMinimized.assert_called_once()
         self.page._stop()
         self._finish_worker()
 

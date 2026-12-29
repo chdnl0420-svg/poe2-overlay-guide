@@ -1,5 +1,5 @@
 {
-  "version": "1.1.485",
-  "release_notes": "모든 인게임 UI·단축키에서 녹화 끊김/대기 없이 전 구간(576p 로컬 무마스킹·Ctrl/Shift/Alt/Tab/물약/인벤/포탈·클라이언트 로그 문맥 포함) 연속 녹화, 비공개 GitHub Releases 양방향 동기화(녹화/감사 분할 압축 마스킹 업로드·최신 모델 ETag/해시·차원 검증 수신), 2ms 미만 NumPy VisionRewardNet 채점·감사 연동, 저평가 행동 4% 무작위 탐험 FLOOR 완화, 정지 화면 오차단·클라이언트 로그 복원·가방/필드 경로석 관측을 개선했습니다.",
-  "notes": "v1.1.485 전 구간 UI 무차단 녹화 · 비공개 GitHub 양방향 동기화 · VisionRewardNet · AI 플레이 차단 해제"
+  "version": "1.1.486",
+  "release_notes": "기존 30초 자동 모방학습·API 자동판정 타이머와 .enabled 마커, 구형 AI 학습/재학습/모방 시험 UI를 제거하고, PyTorch·candidate.pt 없이도 순수 NumPy/OpenCV ScoreRun(ScorePolicy + VisionRewardNet) 단일 경로로 [AI 플레이]가 즉시 동작하도록 통합했습니다. 또한 녹화 중 EvasionDemo 연산을 제거하고 녹화·AI 플레이 중 일반 가이드 팝업·백그라운드 캡처·본체 창 화면 가림을 전면 차단했습니다.",
+  "notes": "v1.1.486 구형 중첩 모방/자동판정/팝업·캡처 제거 및 ScoreRun 단일화"
 }

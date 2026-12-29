@@ -928,11 +928,9 @@ class LearningPage(QtWidgets.QWidget):
         self._auto_log()
         self._auto_timer = QtCore.QTimer(self)
         self._auto_timer.timeout.connect(self._auto_tick)
-        self._auto_timer.start(30000)
 
         self._retrain_timer = QtCore.QTimer(self)
         self._retrain_timer.timeout.connect(self._refresh_full_retrain_progress)
-        self._retrain_timer.start(3000)
 
         self._refresh_github_sync_badge()
         self._model_sync_timer = QtCore.QTimer(self)
@@ -976,16 +974,11 @@ class LearningPage(QtWidgets.QWidget):
         return widget
 
     def _ensure_enabled_markers(self):
-        try:
-            self.root.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return
         for marker in (self._teacher_marker, self._marker, self._judge_marker):
             try:
-                if not marker.exists():
-                    marker.touch()
-            except OSError:
-                pass
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                _logger.warning("legacy marker cleanup failed: %s (%s)", marker.name, exc)
 
     def _build_header(self, layout):
         top = QtWidgets.QHBoxLayout()
@@ -1093,19 +1086,6 @@ class LearningPage(QtWidgets.QWidget):
         self.record_stop.setCursor(QtCore.Qt.PointingHandCursor)
         self.record_stop.clicked.connect(self._stop)
         btn_row.addWidget(self.record_stop)
-
-        self.vision_train = QtWidgets.QPushButton("AI 학습")
-        self.vision_train.setObjectName("PrimaryBtn")
-        self.vision_train.setCursor(QtCore.Qt.PointingHandCursor)
-        self.vision_train.clicked.connect(self._toggle_training)
-        btn_row.addWidget(self.vision_train)
-
-        self.vision_full_retrain = QtWidgets.QPushButton("전체 재학습")
-        self.vision_full_retrain.setObjectName("SecondaryBtn")
-        self.vision_full_retrain.setCursor(QtCore.Qt.PointingHandCursor)
-        self.vision_full_retrain.setToolTip("전체 녹화를 처음부터 또는 이어서 이진 분할 재학습합니다.")
-        self.vision_full_retrain.clicked.connect(self._on_full_retrain_clicked)
-        btn_row.addWidget(self.vision_full_retrain)
 
         self.vision_play = QtWidgets.QPushButton("AI 플레이")
         self.vision_play.setObjectName("MintBtn")
@@ -1332,8 +1312,18 @@ class LearningPage(QtWidgets.QWidget):
         self._exam_history_section.content_layout.addWidget(self._exam_history_detail)
         self._exam_history_section.hide()
 
+        self.vision_train = QtWidgets.QPushButton("AI 학습", self._hidden_controls)
+        self.vision_train.setObjectName("PrimaryBtn")
+        self.vision_train.clicked.connect(self._toggle_training)
+        self.vision_train.hide()
+
+        self.vision_full_retrain = QtWidgets.QPushButton("전체 재학습", self._hidden_controls)
+        self.vision_full_retrain.setObjectName("SecondaryBtn")
+        self.vision_full_retrain.clicked.connect(self._on_full_retrain_clicked)
+        self.vision_full_retrain.hide()
+
         self.teacher = QtWidgets.QCheckBox("API 채점 후 로컬 학습", self._hidden_controls)
-        self.teacher.setChecked(True)
+        self.teacher.setChecked(False)
         self.teacher.toggled.connect(self._toggle_teacher)
         self.teacher.hide()
         self.teacher_error = self._plain_label("", "InlineStatus")
@@ -1341,16 +1331,16 @@ class LearningPage(QtWidgets.QWidget):
         self.teacher_error.hide()
 
         self.vision_auto = QtWidgets.QCheckBox("시각 AI 자동 학습", self._hidden_controls)
-        self.vision_auto.setChecked(True)
+        self.vision_auto.setChecked(False)
         self.vision_auto.toggled.connect(self._toggle_auto)
         self.vision_auto.hide()
         self.auto_status = self._plain_label("", "InlineStatus", wrap=False)
         self.auto_status.setParent(self._hidden_controls)
         self.auto_status.hide()
-        self._set_auto_status("대기 (30초 주기)")
+        self._set_auto_status("")
 
         self.vision_judge = QtWidgets.QCheckBox("OpenAI API 자동 판정", self._hidden_controls)
-        self.vision_judge.setChecked(True)
+        self.vision_judge.setChecked(False)
         self.vision_judge.toggled.connect(self._toggle_judge)
         self.vision_judge.hide()
         self.judge_status = self._plain_label("", "InlineStatus", wrap=False)
@@ -2161,28 +2151,26 @@ class LearningPage(QtWidgets.QWidget):
         self._exam_meta.setToolTip("시연과 같은 방향이나 스킬의 입력 시작 시점을 비교합니다.")
         self._exam_meta.show()
 
+    def _score_model_paths(self):
+        reward_ai = self.root / "reward_ai" / "reward_net_v1.npz"
+        reward_sc = self.root / "score_rl" / "reward_net_v1.npz"
+        return (
+            self.root / "score_rl" / "score_policy_v1.npz",
+            reward_ai if reward_ai.is_file() else reward_sc,
+        )
+
     def _vision_play_state(self):
-        folder = self.root.parent / "vision-policy"
-        try:
-            bridge = importlib.import_module(".vision_bridge", __package__)
-            available = bool(bridge.available())
-            candidate = available and (folder / "candidate.pt").is_file()
-            ready = candidate and bridge.model_ready(folder) is True
-            practice_check = getattr(bridge, "practice_ready", None)
-            practice = (candidate and not ready
-                        and callable(practice_check) and practice_check(folder) is True)
-        except Exception:
-            return False, False, False, False
-        return available, candidate, ready, practice
+        return True, True, False, True
 
     def _vision_model_snapshot(self):
-        folder = self.root.parent / "vision-policy"
         items = []
-        for name in ("candidate.pt", "metrics.json"):
-            path = folder / name
+        for idx, path in enumerate(self._score_model_paths()):
             try:
                 if not path.is_file():
-                    items.append(None)
+                    if idx == 0:
+                        items.append((0, 0, 0, hashlib.sha256(b"pure_score_run_v1").hexdigest()))
+                    else:
+                        items.append(None)
                     continue
                 stat = path.stat()
                 digest = hashlib.sha256()
@@ -2197,53 +2185,33 @@ class LearningPage(QtWidgets.QWidget):
     def _update_vision_lock_notice(self, available, candidate, ready, practice=False):
         if self._closing:
             return
+        policy_path, reward_path = self._score_model_paths()
+        has_policy = policy_path.is_file()
+        has_reward = reward_path.is_file() or (self.root / "score_rl" / "reward_net_v1.npz").is_file()
         if self._recording:
             pill, tone = "녹화 중", "warn"
-            msg = "녹화 중에는 시각 AI를 사용할 수 없습니다."
-            tip = "녹화 중지 후 사용 가능"
-            self.vision_train.setToolTip(tip)
-            self.vision_play.setToolTip(tip)
+            msg = "녹화 중에는 AI 플레이를 사용할 수 없습니다."
+            self.vision_play.setToolTip("녹화 중지 후 사용 가능")
         elif self.is_playing():
-            if self._play_practice:
-                pill, tone = "연습 중", "warn"
-                msg = "연습 플레이 중입니다 (검증 기준 미달 후보). Esc로 종료합니다."
-            else:
-                pill, tone = "플레이 중", "mint"
-                msg = "AI 플레이 중입니다. Esc로 종료합니다."
-            self.vision_train.setToolTip("현재 작업 완료 후 사용 가능")
+            pill, tone = "플레이 중", "mint"
+            msg = "ScoreRun AI 플레이 중입니다. Esc로 종료합니다."
             self.vision_play.setToolTip("Esc로 종료")
         elif self._job:
             pill, tone = "작업 중", "cyan"
             msg = "현재 작업이 끝난 뒤 사용할 수 있습니다."
-            tip = "현재 작업 완료 후 사용 가능"
-            self.vision_train.setToolTip(tip)
-            self.vision_play.setToolTip(tip)
-        elif not available:
-            pill, tone = "실행 환경 없음", "error"
-            msg = "시각 AI 실행 환경을 찾을 수 없습니다."
-            tip = "시각 AI 구성 요소 설치 필요"
-            self.vision_train.setToolTip(tip)
-            self.vision_play.setToolTip(tip)
-        elif not candidate:
-            pill, tone = "학습 필요", "warn"
-            msg = "학습된 모델이 없습니다. 먼저 학습을 실행하세요."
-            self.vision_train.setToolTip("PC 녹화로 시각 AI를 학습합니다. 다음 학습은 기존 모델에서 이어갑니다.")
-            self.vision_play.setToolTip("학습 및 검증 통과 후 사용 가능")
-        elif practice:
-            pill, tone = "연습 가능", "warn"
-            msg = "검증 기준 미달 후보입니다. 확인 후 연습 플레이로 피드백을 수집할 수 있습니다. Esc로 정지합니다."
-            self.vision_train.setToolTip("기존 시각 AI 모델에서 이어 학습합니다.")
-            self.vision_play.setToolTip("검증 기준 미달 후보, 매번 확인 후 연습 플레이 (실수 및 사망 가능, 피드백 수집, Esc 정지)")
-        elif not ready:
-            pill, tone = "플레이 잠김", "warn"
-            msg = "검증 기준 미달. 추가 학습이 필요합니다."
-            self.vision_train.setToolTip("기존 시각 AI 모델에서 이어 학습합니다.")
-            self.vision_play.setToolTip("검증 통과 후 사용 가능")
-        else:
+            self.vision_play.setToolTip("현재 작업 완료 후 사용 가능")
+        elif has_policy and has_reward:
+            pill, tone = "모델 준비됨", "mint"
+            msg = "ScorePolicy · VisionRewardNet 준비 완료. 바로 AI 플레이를 시작할 수 있습니다 (Esc 종료)."
+            self.vision_play.setToolTip("ScoreRun AI 플레이 시작 (Esc 정지)")
+        elif has_policy:
             pill, tone = "플레이 가능", "mint"
-            msg = "검증 통과. 확인하면 시작합니다. Esc로 정지합니다."
-            self.vision_train.setToolTip("기존 시각 AI 모델에서 이어 학습합니다.")
-            self.vision_play.setToolTip("확인 후 게임 입력으로 플레이 (Esc 정지)")
+            msg = "ScorePolicy 준비 완료. 바로 AI 플레이를 시작할 수 있습니다 (Esc 종료)."
+            self.vision_play.setToolTip("ScoreRun AI 플레이 시작 (Esc 정지)")
+        else:
+            pill, tone = "플레이 가능", "cyan"
+            msg = "초기 ScorePolicy로 바로 AI 플레이하거나 녹화 후 [최신 모델 받기]로 모델을 동기화하세요 (Esc 종료)."
+            self.vision_play.setToolTip("ScoreRun AI 플레이 시작 (Esc 정지)")
 
         self._vision_state_pill.setText(pill)
         self._vision_state_pill.setStyleSheet(_pill_qss(tone))
@@ -2253,54 +2221,33 @@ class LearningPage(QtWidgets.QWidget):
     def _sync_vision(self):
         available = candidate = ready = practice = False
         if not (self._closing or self._job or self._recording):
-            folder = self.root.parent / "vision-policy"
             available, candidate, ready, practice = self._vision_play_state()
-            self._play_mode = "qualified" if ready else "practice" if practice else None
-            parts = ["실행 환경 없음" if not available else
-                     "학습 필요" if not candidate else
-                     "검증 통과, 플레이 가능" if ready else
-                     "검증 기준 미달, 확인 후 연습 플레이 가능" if practice else
-                     "검증 기준 미달, 학습 필요"]
-            try:
-                metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                metrics = None
-            if isinstance(metrics, dict):
-                if "resumed" in metrics:
-                    parts.append("이어 학습" if metrics["resumed"] else "신규 학습")
-                for key in ("feedback_frames", "feedback_count", "feedback_samples", "feedback"):
-                    if type(metrics.get(key)) is int:
-                        parts.append(f"피드백 {metrics[key]:,}건")
-                        break
-                for key, title, fmt in (
-                    ("active_accuracy", "행동 조합 정확도", ".1%"), ("baseline", "기준", ".1%"),
-                    ("attack_precision", "공격 정밀도", ".1%"), ("attack_recall", "공격 재현율", ".1%"),
-                    ("attacks", "공격 수", ","), ("dodge_recall", "회피 재현율", ".1%"),
-                    ("dodges", "회피 수", ","), ("cursor_error", "조준 오차", ".3g"),
-                ):
-                    value = metrics.get(key)
-                    if type(value) in (int, float):
-                        parts.append(f"{title} {value:{fmt}}")
-            self.vision_metrics.setText(", ".join(parts))
-            detail_tip = "\n".join(parts)
-            self._exam_panel.setToolTip(detail_tip)
-            self._vision_lock_box.setToolTip(detail_tip)
+            self._play_mode = "practice"
+            policy_path, reward_path = self._score_model_paths()
+            has_policy = policy_path.is_file()
+            has_reward = reward_path.is_file() or (self.root / "score_rl" / "reward_net_v1.npz").is_file()
+            summary = (
+                f"ScorePolicy={'준비' if has_policy else '초기'}, "
+                f"RewardNet={'준비' if has_reward else '대기'}"
+            )
+            self.vision_metrics.setText(summary)
+            self._exam_panel.setToolTip(summary)
+            self._vision_lock_box.setToolTip(summary)
         else:
             self._play_mode = None
         training = self.is_training()
         playing = self.is_playing()
-        self.vision_train.setText("학습 중지" if training else "AI 학습")
-        self.vision_train.setEnabled(not self._cancel.is_set() if training else bool(available))
+        self.vision_train.setEnabled(False)
         self.vision_play.setText("AI 플레이 중 (Esc 종료)" if playing else "AI 플레이")
-        self.vision_play.setEnabled(not playing and bool(ready or practice))
+        self.vision_play.setEnabled(not (playing or self._recording or bool(self._job)))
         self._update_vision_lock_notice(available, candidate, ready, practice)
         self._vision_lock_box.setVisible(not training)
-        if training:
-            self.vision_train.setToolTip("학습 중지")
         if playing:
             self.vision_play.setToolTip("Esc로 종료")
-        self._refresh_exam_summary()
-        self._refresh_full_retrain_progress()
+        if hasattr(self, "_full_retrain_box"):
+            self._full_retrain_box.hide()
+        if hasattr(self, "_exam_panel"):
+            self._exam_panel.hide()
 
     def _policy_dir(self):
         return self.root.parent / "vision-policy"
@@ -2331,28 +2278,15 @@ class LearningPage(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "목표 저장 실패", str(exc))
 
     def _refresh_full_retrain_progress(self, *, check_external: bool = False):
-        if not hasattr(self, "_full_retrain_box"):
-            return
-        try:
-            from . import full_retrain
-        except Exception:
-            return
-        info = full_retrain.read_retrain_progress(self._policy_dir(), check_external=check_external)
-        text, pct, active = full_retrain.format_retrain_status(info)
-        if not info or not text:
+        if hasattr(self, "_full_retrain_box"):
             self._full_retrain_box.hide()
-            return
-        self._full_retrain_label.setText(text)
-        if pct is None:
-            self._full_retrain_pct.setText("진행 중" if active else "")
-            self._full_retrain_bar.setRange(0, 0 if active else 100)
-        else:
-            self._full_retrain_pct.setText(f"{pct}%")
-            self._full_retrain_bar.setRange(0, 100)
-            self._full_retrain_bar.setValue(pct)
-        self._full_retrain_box.show()
+        return
 
     def _on_full_retrain_clicked(self):
+        if hasattr(self, "_full_retrain_box"):
+            self._full_retrain_box.hide()
+        return
+
         from . import full_retrain
 
         policy_dir = self._policy_dir()
@@ -2533,35 +2467,26 @@ class LearningPage(QtWidgets.QWidget):
         return getattr(self, job).isEnabled()
 
     def _toggle_teacher(self, enabled):
+        with QtCore.QSignalBlocker(self.teacher):
+            self.teacher.setChecked(False)
         try:
-            if enabled:
-                self.root.mkdir(parents=True, exist_ok=True)
-                self._teacher_marker.touch()
-            else:
-                self._teacher_marker.unlink(missing_ok=True)
+            self._teacher_marker.unlink(missing_ok=True)
         except OSError:
-            with QtCore.QSignalBlocker(self.teacher):
-                self.teacher.setChecked(not enabled)
-            self.teacher_error.setText("API 채점 설정 저장 실패 (폴더 권한 확인)")
-            self.teacher_error.show()
-            return
+            pass
         self.teacher_error.clear()
         self.teacher_error.hide()
 
     def _toggle_auto(self, enabled):
-        if not enabled:
-            self._judge_cancel.set()
-            if self._auto_job:
-                self._cancel.set()
+        self._judge_cancel.set()
+        if self._auto_job:
+            self._cancel.set()
+        with QtCore.QSignalBlocker(self.vision_auto):
+            self.vision_auto.setChecked(False)
         try:
-            if enabled:
-                self.root.mkdir(parents=True, exist_ok=True)
-                self._marker.touch()
-            else:
-                self._marker.unlink(missing_ok=True)
-            self._set_auto_status("대기 (30초 주기)" if enabled else "")
+            self._marker.unlink(missing_ok=True)
         except OSError:
-            self._set_auto_status("자동 학습 설정 저장 실패 (폴더 권한 확인)")
+            pass
+        self._set_auto_status("")
         self._sync_vision()
 
     def _append_log(self, message):
@@ -2596,17 +2521,14 @@ class LearningPage(QtWidgets.QWidget):
                 self.auto_history.setText("자동 학습 기록 파일을 확인하세요.")
 
     def _toggle_judge(self, enabled):
-        if not enabled:
-            self._judge_cancel.set()
+        self._judge_cancel.set()
+        with QtCore.QSignalBlocker(self.vision_judge):
+            self.vision_judge.setChecked(False)
         try:
-            if enabled:
-                self.root.mkdir(parents=True, exist_ok=True)
-                self._judge_marker.touch()
-            else:
-                self._judge_marker.unlink(missing_ok=True)
-            self._set_judge_status("자동 학습과 함께 동작" if enabled else "")
+            self._judge_marker.unlink(missing_ok=True)
         except OSError:
-            self._set_judge_status("API 판정 설정 저장 실패 (폴더 권한 확인)")
+            pass
+        self._set_judge_status("")
 
     def _pending_flags(self):
         base = self.root / "vision_pending"
@@ -2615,52 +2537,7 @@ class LearningPage(QtWidgets.QWidget):
         return tuple(sorted(p.parent.name for p in base.glob("*/closed.flag")))
 
     def _auto_tick(self):
-        if self._closing or not self.vision_auto.isChecked() or not self._marker.is_file():
-            return
-        if self.is_auto_paused_for_update():
-            self._set_auto_status("업데이트 대기 (자동 학습 보류)")
-            return
-        if self._job or self._recording:
-            return
-        busy = self.block_play()
-        pending = self._pending_flags()
-        if pending and pending != self._stopped_pending:
-            self._stopped_pending = None
-            self._save_stopped_state()
-        judge = (self.vision_judge.isChecked() and self._judge_marker.is_file()
-                 and bool(pending) and pending != self._stopped_pending)
-        snapshot = None
-        if not judge:
-            now = time.monotonic()
-            if now < self._retry_at or (busy and now < self._busy_at):
-                return
-            try:
-                snapshot = self._snapshot(True, busy, check_cancel=False)
-                if (snapshot is None
-                        or snapshot == self._stopped_snapshot
-                        or (snapshot == self._retry_snapshot and self._tries >= 3)):
-                    self._set_auto_status("새 자료 대기")
-                    return
-                if self._stopped_snapshot is not None:
-                    self._stopped_snapshot = None
-                    self._save_stopped_state()
-            except OSError:
-                self._set_auto_status("자료 확인 실패")
-                return
-        self._judge_cancel = Event()
-        self._reset_cancel()
-        self._last_learning_error = ""
-        self._active_snapshot = snapshot
-        self._auto_job = True
-        self._set_auto_status("자료 확인 중")
-        run_id = self._next_run_id()
-        cancel_ev = self._cancel
-        emit = self._make_progress_emitter(run_id, cancel_ev)
-        self._launch(
-            "vision_train",
-            lambda: self._automatic(busy, judge, emit=emit, cancel=cancel_ev),
-            run_id=run_id,
-        )
+        return
 
     def _automatic(self, busy, judge, *, emit=None, cancel=None):
         cancel_ev = self._cancel if cancel is None else cancel
@@ -3713,115 +3590,65 @@ class LearningPage(QtWidgets.QWidget):
         emit = self._make_progress_emitter(run_id, cancel_ev)
 
         def run():
-            if self._vision_model_snapshot() != expected_snapshot:
+            if expected_snapshot is not None and self._vision_model_snapshot() != expected_snapshot:
                 return "모델 파일이 변경되어 AI 플레이를 취소했습니다."
             from .vision_session import run as play
-            if practice:
-                return play(self.root, cancel_ev, emit,
-                            preview=False, practice=True, expected_files=expected_snapshot)
-            target_fn = getattr(play, "side_effect", None)
-            sig_target = target_fn if callable(target_fn) else play
-            accepts_expected = False
-            try:
-                params = inspect.signature(sig_target).parameters
-                accepts_expected = ("expected_files" in params
-                                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
-            except (TypeError, ValueError):
-                accepts_expected = False
-            if accepts_expected:
-                return play(self.root, cancel_ev, emit,
-                            preview=False, expected_files=expected_snapshot)
-            return play(self.root, cancel_ev, emit, preview=False)
+            return play(
+                self.root,
+                cancel_ev,
+                emit,
+                preview=False,
+                practice=bool(practice),
+                expected_files=expected_snapshot,
+            )
 
+        win = self.window()
+        minimize_fn = getattr(win, "_focus_self_for_vision_practice", None) if win is not self else None
+        if callable(minimize_fn):
+            minimize_fn()
         self._launch("vision_play", run, run_id=run_id)
 
     def _toggle_training(self):
         if self.is_training():
             self._cancel_vision()
-        else:
-            self._vision("vision_train")
 
     def _toggle_play(self):
         if not self.is_playing():
             self._vision("vision_play")
-
-    def _vision(self, job):
-        if not self._vision_allowed(job):
-            return
-        if job == "vision_play":
-            if not os.environ.get("PYTEST_CURRENT_TEST"):
-                try:
-                    from .github_sync import resolve_sync_token, sync_latest_models
-                    tok, _ = resolve_sync_token()
-                except Exception:
-                    tok = ""
-                if tok:
-                    if getattr(self, "_vision_play_sync_busy", False):
-                        return
-                    self._vision_play_sync_busy = True
-                    self._set_vision_status("최신 모델 확인 중")
-
-                    def sync_then_play():
-                        try:
-                            sync_latest_models(self.root, token=tok, force=True)
-                        except Exception:
-                            pass
-                        QtCore.QTimer.singleShot(0, self, self._continue_vision_play)
-
-                    Thread(target=sync_then_play, daemon=True, name="github-preplay-sync").start()
-                    return
-            self._continue_vision_play(skip_flag=True)
-            return
-        self._reset_cancel()
-        self._judge_cancel = Event()
-        self._last_learning_error = ""
-        self._active_snapshot = None
 
     def _continue_vision_play(self, *, skip_flag=False):
         if not skip_flag:
             self._vision_play_sync_busy = False
         if self._closing or not self._vision_allowed("vision_play") or self.is_playing():
             return
-        play_mode = self._play_mode
         play_snapshot = self._vision_model_snapshot()
-        if play_mode not in ("qualified", "practice") or play_snapshot is None:
-            return
-        practice = play_mode == "practice"
-        if not self._confirm_vision_play(practice=practice) or not self._vision_allowed("vision_play"):
-            return
-        if self._play_mode != play_mode or self._vision_model_snapshot() != play_snapshot:
-            self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
-            return
-        self._start_vision_play_job(practice=practice, expected_snapshot=play_snapshot)
-        prep_text = getattr(self, job).text() + " 준비 중"
-        self._reset_vision_progress()
-        self._set_vision_status(prep_text)
-        self._vision_progress_seen = True
-        self._set_vision_progress_state(
-            detail=prep_text,
-            stage="준비",
-            badge="준비 중",
-            indeterminate=True,
-            tone="active",
-        )
-        teacher = job == "vision_train" and self.teacher.isChecked()
-        run_id = self._next_run_id()
-        cancel_ev = self._cancel
-        emit = self._make_progress_emitter(run_id, cancel_ev)
+        self._start_vision_play_job(practice=True, expected_snapshot=play_snapshot)
 
-        def run():
-            snapshot = self._snapshot(False, False, emit=emit, cancel=cancel_ev)
-            self._active_snapshot = snapshot
-            return self._train_snapshot(
-                snapshot,
-                False,
-                teacher=teacher,
-                manual=True,
-                emit=emit,
-                cancel=cancel_ev,
-            )
+    def _vision(self, job):
+        if job != "vision_play" or not self._vision_allowed(job):
+            return
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                from .github_sync import resolve_sync_token, sync_latest_models
+                tok, _ = resolve_sync_token()
+            except Exception:
+                tok = ""
+            if tok:
+                if getattr(self, "_vision_play_sync_busy", False):
+                    return
+                self._vision_play_sync_busy = True
+                self._set_vision_status("최신 모델 확인 중")
 
-        self._launch(job, run, run_id=run_id)
+                def sync_then_play():
+                    try:
+                        sync_latest_models(self.root, token=tok, force=True)
+                    except Exception:
+                        pass
+                    QtCore.QTimer.singleShot(0, self, self._continue_vision_play)
+
+                Thread(target=sync_then_play, daemon=True, name="github-preplay-sync").start()
+                return
+        self._continue_vision_play(skip_flag=True)
 
     def eventFilter(self, obj, event):
         if (event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape
@@ -3912,6 +3739,10 @@ class LearningPage(QtWidgets.QWidget):
             except Exception:
                 pass  # Never show over an unverified window.
         self.timer.start(150)
+        win = self.window()
+        minimize_fn = getattr(win, "_focus_self_for_recording", None) if win is not self else None
+        if callable(minimize_fn):
+            minimize_fn()
         self._sync()
         self._poll()
         if self._recording:
