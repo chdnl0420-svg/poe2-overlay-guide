@@ -29,8 +29,8 @@ def parse_gold_price(cost_rows):
     texts = [r["text"] if isinstance(r, dict) else r for r in cost_rows]
     if len(texts) != 1 or not isinstance(texts[0], str):
         return None
-    m = re.fullmatch(r"(?:비용|가격|cost|price)\s*[:：]\s*([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)\s*(?:골드|금화|gold)", texts[0].strip(), re.I)
-    return int(m[1].replace(",", "")) if m else None
+    m = re.fullmatch(r"(?:비용|가격|cost|price)\s*[:：]\s*([1-9]\d{0,2}(?:(?:,\d{3})+|(?:\.\d{3})+)|[1-9]\d*)\s*(?:골드|금화|gold)", texts[0].strip(), re.I)
+    return int(re.sub(r"[.,]", "", m[1])) if m else None
 
 
 def stash_t1_count(raw):
@@ -174,7 +174,7 @@ class WaystoneSupply:
         self.stash_seen = self.device_seen = self.received = 0
         self.quote = None
         self.armed_at = -math.inf
-        self.dialog_at = self.shop_at = -math.inf
+        self.dialog_at = self.shop_at = self.shop_entered_at = -math.inf
         self.vendor_plate = None
         self.shelf = None
         self.verified_body = None
@@ -212,6 +212,7 @@ class WaystoneSupply:
         if screen!="vendor":
             self.shelf = None
             self.verified_body = None
+            self.shop_entered_at = -math.inf
         if not zone or not zone.startswith("Hideout") or self.tier is None:
             return ()
         if self.tier != 1 or bag_target_count is not None:
@@ -446,8 +447,8 @@ def _bag_gold(reader,frame):
     rows = reader.region(frame,(670,456,716,485),4.)
     if len(rows) != 1:
         return None
-    m = re.fullmatch(r"(0|[1-9]\d{0,2}(?:,\d{3})*|[1-9]\d{0,7})", rows[0]["text"].strip())
-    return int(m[1].replace(",","")) if m else None
+    m = re.fullmatch(r"(0|[1-9]\d{0,2}(?:(?:,\d{3})+|(?:\.\d{3})+)|[1-9]\d{0,7})", rows[0]["text"].strip())
+    return int(re.sub(r"[.,]", "", m[1])) if m else None
 
 
 _DORYANI_PORTRAIT = np.frombuffer(bytes.fromhex(
@@ -513,7 +514,13 @@ def _single_item_title(chip):
             and np.count_nonzero(title[:,:158]>75)<=8 and np.count_nonzero(title[:,370:]>75)<=2)
 
 
+def _parse_shop_amount(text):
+    m = re.fullmatch(r"([1-9]\d{0,2}(?:(?:,\d{3})+|(?:\.\d{3})+)|[1-9]\d*)", text.strip())
+    return int(re.sub(r"[.,]", "", m[1])) if m else None
+
+
 def _native_t1_offer(reader,point):
+    from .vision_score_scene import waystone_tier
     raw=reader.original
     x,y=point
     if raw.shape!=(1351,2560,3) or not (184<=x<=192 and 156<=y<=442):
@@ -528,29 +535,34 @@ def _native_t1_offer(reader,point):
     chip=area[start:start+252]
     if not _single_item_title(chip):
         return {}
-    gray=gray[start:start+252]
-    body=np.vstack((gray[85:116],gray[125:156],gray[157:187]))>=90
-    ink=body[body.any(1)]
-    if ink.shape!=(60,526) or hashlib.sha256(np.packbits(ink).tobytes()).hexdigest() not in (
-            "9b5cd564aad4ece4cd3bcda378ca21998d4e9ad98efd1d58644c746672d0601b",
-            "01a79c96125e7781188581528b6cb169d14062d8f384c22697eb7ef25806123c"):
+    if np.any(chip[199:245,10:215].max(axis=2)>75) or np.any(chip[199:245,346:516].max(axis=2)>75):
         return {}
-    for gap in (gray[116:125],gray[187:199]):
-        if np.count_nonzero((gap>90).any(1))>1:
-            return {}
     gold=cv2.inRange(cv2.cvtColor(chip[199:245,219:253],cv2.COLOR_BGR2HSV),(8,51,54),(35,255,255))
-    if (not 250<=cv2.countNonZero(gold)<=270 or np.any(gray[199:,:219]>55) or np.any(gray[199:,342:]>55)
-            or not 650<=np.count_nonzero(gray[199:]>60)<=690
-            or np.any(gray[45:85,:174]>80) or np.any(gray[45:85,355:]>80)):
+    if cv2.countNonZero(gold) < 160:
         return {}
+    parsed_prices = set()
+    levels_ok = 0
     for scale in (2.,3.):
         title=reader.read_text(chip[6:42,158:370],scale)
         level=reader.read_text(chip[48:85,181:353],scale)
-        amount=reader.read_text(chip[201:244,254:346],scale)
-        if (len(title)!=1 or len(level)!=1 or strict_waystone_level(title+level,1)!=65
-                or len(amount)!=1 or amount[0]["text"].strip()!="5,000"):
+        if len(title)!=1 or len(level)!=1 or waystone_tier([title[0]["text"]])!=1:
             return {}
-    return dict(tier=1,level=65,quantity=1,price_gold=5000,item_point=point)
+        lv_txt="".join(level[0]["text"].lower().split())
+        if strict_waystone_level(title+level,1)==65:
+            levels_ok += 1
+        elif not re.search(r"65$",lv_txt):
+            return {}
+        amount=reader.read_text(chip[201:244,254:346],scale)
+        if len(amount) > 1:
+            return {}
+        if len(amount)==1 and (val := _parse_shop_amount(amount[0]["text"])) is not None:
+            parsed_prices.add(val)
+    if levels_ok < 1 or len(parsed_prices) != 1:
+        return {}
+    price = next(iter(parsed_prices))
+    if not 1000 <= price <= 50000:
+        return {}
+    return dict(tier=1,level=65,quantity=1,price_gold=price,item_point=point)
 
 
 def _single_t1_offer(reader,frame,point,cache=None):
@@ -563,7 +575,8 @@ def _single_t1_offer(reader,frame,point,cache=None):
         return {}
     if (getattr(reader,"frame",None) is frame and reader.original is not None
             and reader.original.shape==(1351,2560,3)):
-        if not np.array_equal(cv2.resize(reader.original,(960,576)),frame):
+        if not (np.array_equal(cv2.resize(reader.original,(960,576),interpolation=cv2.INTER_AREA),frame)
+                or np.array_equal(cv2.resize(reader.original,(960,576)),frame)):
             return {}
         return _native_t1_offer(reader,point)
     gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
@@ -743,7 +756,7 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         if count == 0:
             bag,_,bag_points = _bag_stock(reader,frame,cursor,supply.tier,supply)
             supply.observe(screen,zone,captured,bag_target_count=bag,stash_target_count=0,map_tab_active=True)
-            if device_confirmed and not supply.slot_occupied and supply.device_at < 0 and supply.stash_at == captured:
+            if device_confirmed and not supply.slot_occupied and captured - supply.device_at > 180. and supply.stash_at == captured:
                 supply.device_at = captured
             if bag is None and bag_points:
                 return replace(scene,targets=with_options(Target("unread",p) for p in bag_points))
@@ -763,9 +776,12 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         return scene
     recent_shop = 0 <= captured-supply.shop_at <= 6.
     shelf=supply.shelf
-    inspected=bool(shelf and cursor and shelf[:2]==(zone,supply.tier) and 0<captured-shelf[2]<=3.
-                   and tuple(cursor) in shelf[3])
-    combined = (recent_shop or supply.pending) and _combined_shop(reader,frame,inspected)
+    covered=bool(not supply.pending and shelf and cursor and shelf[:2]==(zone,supply.tier)
+                 and 0<captured-shelf[2]<=30. and tuple(cursor) in shelf[3]
+                 and (supply.shop_entered_at<0 or captured-supply.shop_entered_at<=30.))
+    combined = (recent_shop or supply.pending) and _combined_shop(reader,frame,covered)
+    inspected=bool(covered and (captured-shelf[2]<=3. or (combined and captured-shelf[2]<=12.
+                   and (supply.shop_entered_at<0 or captured-supply.shop_entered_at<=12.))))
     vendor = combined or ((recent_shop or supply.pending) and inventory.vendor_open(frame,{"inventory"}))
     if vendor:
         header=[]
@@ -778,9 +794,11 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
                                             for text in header)==1
                         and not any(re.fullmatch(r"(?:아이템\s*)?판매|sell(?: items)?",text) for text in header))
         if not purchase:
-            supply.shop_at = supply.dialog_at = -math.inf
+            supply.shop_at = supply.dialog_at = supply.shop_entered_at = -math.inf
             supply.observe("vendor",zone,captured)
             return Scene("vendor")
+        if supply.shop_entered_at < 0:
+            supply.shop_entered_at = min(captured, supply.shop_at) if supply.shop_at > 0 else captured
         supply.shop_at = captured
         count_tier = supply.tier
         if supply.pending:
@@ -795,9 +813,13 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
                                           else _vendor_stock(reader,frame,supply.tier))
         hovered = next((p for p in items if cursor and max(abs(a-b) for a,b in zip(cursor,p))<=5),None)
         observed_tier = None
-        if combined and not hovered and items and not inspected:
+        shelf_age = captured - supply.shop_entered_at if supply.shop_entered_at >= 0 else 0.
+        if combined and items and shelf_age <= 12. and (
+                (not hovered and (not shelf or shelf[:2]!=(zone,supply.tier) or captured-shelf[2]>3.))
+                or (shelf and shelf[:2]==(zone,supply.tier) and 3.<captured-shelf[2]<=12.)):
             supply.shelf=zone,supply.tier,captured,items
-            supply.verified_body=None
+            if not hovered:
+                supply.verified_body=None
         if combined and hovered and supply.tier==1:
             if inspected and hovered==tuple(cursor) and reader.item_tier(frame,hovered)==1:
                 fields.update(_single_t1_offer(reader,frame,hovered,supply))
@@ -821,6 +843,17 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             return purchased()
         if not targets:
             targets = tuple(Target("unread",p) for p in (bag_marks if supply.pending or bag is None else items))
+        stalled = supply.shop_entered_at >= 0 and captured - supply.shop_entered_at >= 12.
+        if not targets or lower or stalled:
+            from .panels import close_point
+            from .vision_score_scene import _close_button
+            if combined:
+                close_pt = _close_button(frame,(465,98,486,118)) or ((475,105) if close_point(frame,475,105) else None)
+            else:
+                pt = inventory.vendor_close(frame)
+                close_pt = pt if pt and close_point(frame,*pt) else None
+            if close_pt and not any(t.name == "close" for t in targets):
+                targets = (*targets, Target("close", close_pt))
         return Scene("vendor",targets,signals=(f"supply_lower_tier_{lower}",) if lower else ())
     if scene is None or screen in ("hideout","vendor_dialog"):
         rows = _dialog_rows(reader,frame)
@@ -831,7 +864,7 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             return Scene("vendor_dialog",targets)
     if screen == "hideout" and scene.inventory_closed and not detail:
         supply.observe(screen,zone,captured)
-        if device_confirmed and not supply.slot_occupied and supply.device_at < 0 and captured - supply.stash_at <= 180.:
+        if device_confirmed and not supply.slot_occupied and captured - supply.device_at > 180. and captured - supply.stash_at <= 180.:
             supply.device_at = captured
         supply.shop_at = -math.inf
         if captured-supply.device_at > 180. and not supply.pending:

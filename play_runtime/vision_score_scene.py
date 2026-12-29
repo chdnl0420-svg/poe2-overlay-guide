@@ -689,7 +689,7 @@ def map_complete(lines):
 
 
 def _tooltip_level(text):
-    match = re.fullmatch(r"[^\w\d]{0,2}(?:몬스터레벨|monsterlevel)[:：](\d{2})", "".join(text.lower().split()))
+    match = re.fullmatch(r"[^\w\d]{0,2}(?:[가-힣]?스터레벨|monsterlevel)[:：](\d{2})", "".join(text.lower().split()))
     return int(match[1]) if match else None
 
 

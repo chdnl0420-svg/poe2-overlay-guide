@@ -822,6 +822,7 @@ def test_tier2_ordinary_empty_stash_and_combined_doryani_downgrade_to_t1(tmp_pat
     from play_runtime.vision_score_scene import Scene, Target
 
     f = np.zeros((576, 960, 3), np.uint8)
+    f[99:112, 469:482] = (35, 35, 180)
     reader = SimpleNamespace(frame=f, original=f, item_tier=lambda *a: 1, region=lambda *a: [])
     supply = WaystoneSupply(tmp_path)
     supply.tier = 2
@@ -908,5 +909,193 @@ def test_restarted_expedition_selected_without_supply_skips_device_recheck_for_v
     assert Target("supply_vendor", (681, 71)) in floor_obs.targets
     assert floor_obs.offset == (110, 45)
     run.close()
+
+
+def test_translucent_native_t1_offer_and_period_gold_parsing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod, vision_score_scene as sc
+    from play_runtime.vision_score_scene import _glyph
+
+    assert sc._tooltip_level("꼰스터 레벨: 65") == 65
+    assert sc._tooltip_level("곤스터 레벨: 65") == 65
+    assert sc._tooltip_level("요구 레벨: 65") is None
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    coin = _glyph(17, "0 0 1c0 1e0 1c0 be0 fe0 6f8 1f8 f8 0 0 0 0")
+    f[463:477, 654:671][coin > 0] = (45, 130, 175)
+    reader_g = SimpleNamespace(region=lambda *a: [dict(text="159.637", x=6, y=10, w=26, h=7)])
+    assert mod._bag_gold(reader_g, f) == 159637
+
+    raw = np.zeros((1351, 2560, 3), np.uint8)
+    pt = (188, 189)
+    cx, cy = round(pt[0] * 2560 / 960), round(pt[1] * 1351 / 576)
+    raw[cy - 280, cx - 260:cx + 260] = 120
+    chip_top = cy - 280
+    raw[chip_top + 100:chip_top + 140, cx - 120:cx + 120] = 135
+    hsv_coin = np.zeros((46, 34, 3), np.uint8)
+    hsv_coin[10:28, 8:26] = (20, 180, 180)
+    raw[chip_top + 199:chip_top + 245, cx - 263 + 219:cx - 263 + 253] = cv2.cvtColor(hsv_coin, cv2.COLOR_HSV2BGR)
+
+    def fake_read(crop, scale):
+        h_c, w_c = crop.shape[:2]
+        if w_c == 212:
+            return [dict(text="경로석 (1등급)")]
+        if w_c == 172:
+            return [dict(text="꼰스터 레벨: 65")]
+        if w_c == 92:
+            return [dict(text="5.000")] if scale == 2. else [dict(text="石.000")]
+        return []
+
+    reader = SimpleNamespace(original=raw, read_text=fake_read)
+    offer = mod._native_t1_offer(reader, pt)
+    assert offer == dict(tier=1, level=65, quantity=1, price_gold=5000, item_point=pt)
+
+    assert mod.parse_gold_price(["가격: 1,234.567 골드"]) is None
+    assert mod._parse_shop_amount("1,234.567") is None
+    reader_mix = SimpleNamespace(region=lambda *a: [dict(text="1,234.567", x=6, y=10, w=26, h=7)])
+    assert mod._bag_gold(reader_mix, f) is None
+
+    bad_margin = raw.copy()
+    bad_margin[chip_top + 210:chip_top + 220, cx - 263 + 380:cx - 263 + 390] = 120
+    assert mod._native_t1_offer(SimpleNamespace(original=bad_margin, read_text=fake_read), pt) == {}
+
+    def multi_amt_read(crop, scale):
+        if crop.shape[1] == 92 and scale == 3.:
+            return [dict(text="5.000"), dict(text="1")]
+        return fake_read(crop, scale)
+
+    assert mod._native_t1_offer(SimpleNamespace(original=raw, read_text=multi_amt_read), pt) == {}
+
+    def low_price_read(crop, scale):
+        if crop.shape[1] == 92:
+            return [dict(text="500")]
+        return fake_read(crop, scale)
+
+    assert mod._native_t1_offer(SimpleNamespace(original=raw, read_text=low_price_read), pt) == {}
+
+
+def test_combined_shop_hover_beyond_3s_refreshes_inspected_and_exposes_close(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import inventory, vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import Scene, Target
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    f[99:112, 469:482] = (35, 35, 180)
+    reader = SimpleNamespace(frame=f, original=f, item_tier=lambda *a: 1, region=lambda *a: [])
+    supply = WaystoneSupply(tmp_path)
+    supply.zone = ZONE
+    supply.device_at = 1.0
+    supply.stash_at = 1.0
+
+    seen_covered = []
+    def fake_combined(_r, _f, cov=False):
+        seen_covered.append(cov)
+        return cov or supply.shelf is None
+    real_combined = mod._combined_shop
+    monkeypatch.setattr(mod, "_combined_shop", fake_combined)
+    monkeypatch.setattr(mod, "_vendor_stock", lambda *a, **kw: (POINT,))
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 42, ()))
+    monkeypatch.setattr(mod, "_bag_gold", lambda *a: 159637)
+    monkeypatch.setattr(mod, "_single_t1_offer", lambda *a: dict(tier=1, level=65, quantity=1, price_gold=5000, item_point=POINT))
+
+    supply.shop_at = 2.0
+    s0 = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), None, "", True, ZONE, 2.1)
+    assert Target("unread", POINT) in s0.targets
+    assert all(t.name != "close" for t in s0.targets)
+
+    s1 = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), POINT, "", True, ZONE, 6.0)
+    assert Target("unread", POINT) in s1.targets
+    assert all(t.name != "close" for t in s1.targets)
+    s2 = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), POINT, "", True, ZONE, 6.5)
+    assert Target("buy_t1", POINT) in s2.targets
+    assert all(t.name != "close" for t in s2.targets)
+
+    s2_keep = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), POINT, "", True, ZONE, 10.5)
+    assert all(t.name != "close" for t in s2_keep.targets)
+    assert supply.shelf[2] == 10.5
+
+    s3 = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), POINT, "", True, ZONE, 14.5)
+    assert seen_covered[-1] is True
+    assert supply.shelf[2] == 10.5
+    assert s3.screen == "vendor" and Target("close", (475, 105)) in s3.targets
+
+    supply.shop_at = 30.0
+    s4 = mod.observe_supply_scene(supply, reader, f, Scene("hideout", inventory_closed=True), POINT, "", True, ZONE, 32.5)
+    assert seen_covered[-1] is False
+    assert s4.screen == "hideout"
+
+    closed_f = np.zeros((576, 960, 3), np.uint8)
+    assert real_combined(SimpleNamespace(frame=closed_f), closed_f, covered=True) is False
+
+    supply.pending = True
+    seen_covered.clear()
+    supply.shop_at = 32.5
+    supply.shelf = (ZONE, 1, 32.0, (POINT,))
+    mod.observe_supply_scene(supply, reader, f, Scene("vendor"), POINT, "", True, ZONE, 32.8)
+    assert seen_covered[-1] is False
+
+    supply_empty = WaystoneSupply(tmp_path / "empty")
+    supply_empty.zone = ZONE
+    supply_empty.device_at = 1.0
+    supply_empty.stash_at = 1.0
+    supply_empty.shop_at = 2.0
+    monkeypatch.setattr(mod, "_combined_shop", lambda *a, **kw: True)
+    monkeypatch.setattr(mod, "_vendor_stock", lambda *a, **kw: ())
+    se = mod.observe_supply_scene(supply_empty, reader, f, Scene("vendor"), None, "", True, ZONE, 2.1)
+    assert Target("close", (475, 105)) in se.targets
+
+    monkeypatch.setattr(mod, "_combined_shop", lambda *a, **kw: False)
+    monkeypatch.setattr(inventory, "vendor_open", lambda *a: True)
+    monkeypatch.setattr(inventory, "vendor_close", lambda *a: None)
+    supply_noncomb = WaystoneSupply(tmp_path / "noncomb")
+    supply_noncomb.zone = ZONE
+    supply_noncomb.device_at = 1.0
+    supply_noncomb.stash_at = 1.0
+    supply_noncomb.shop_at = 2.0
+    reader_nc = SimpleNamespace(
+        frame=f, original=f, item_tier=lambda *a: 1,
+        region=lambda *a: [dict(text="도리아니"), dict(text="아이템 구매")],
+    )
+    sn = mod.observe_supply_scene(supply_noncomb, reader_nc, f, Scene("vendor"), None, "", True, ZONE, 2.1)
+    assert sn.screen == "vendor" and sn.targets == ()
+
+
+def test_expired_device_at_refreshes_after_180s_when_device_confirmed_and_stash_checked(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import Scene, Target
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    reader = SimpleNamespace(frame=f, original=f, region=lambda *a: [])
+    supply = WaystoneSupply(tmp_path)
+    supply.zone = ZONE
+    supply.device_at = 10.0
+    monkeypatch.setattr(mod, "stash_t1_count", lambda *_: 0)
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 42, ()))
+    monkeypatch.setattr(mod, "doryani_target", lambda *a: (681, 71))
+
+    stash = Scene("stash", (Target("close", (294, 35)),), signals=("personal", "bag_unmarked"))
+    floor = Scene("hideout", (Target("device", (410, 315)), Target("stash", (308, 278))), inventory_closed=True)
+
+    obs_stash = mod.observe_supply_scene(supply, reader, f, stash, None, "", True, ZONE, 200.0, device_confirmed=True)
+    assert supply.device_at == 200.0
+    assert "supply_empty_t1" in obs_stash.signals
+
+    obs_floor = mod.observe_supply_scene(supply, reader, f, floor, None, "", True, ZONE, 201.0, device_confirmed=True)
+    assert "supply_check_device" not in obs_floor.signals
+    assert "supply_seek_vendor" in obs_floor.signals
+
+    supply2 = WaystoneSupply(tmp_path / "hideout_refresh")
+    supply2.zone = ZONE
+    supply2.device_at = 10.0
+    mod.observe_supply_scene(supply2, reader, f, stash, None, "", True, ZONE, 200.0, device_confirmed=False)
+    assert supply2.device_at == 10.0
+    obs_floor2 = mod.observe_supply_scene(supply2, reader, f, floor, None, "", True, ZONE, 201.0, device_confirmed=True)
+    assert supply2.device_at == 201.0
+    assert "supply_seek_vendor" in obs_floor2.signals
 
 
