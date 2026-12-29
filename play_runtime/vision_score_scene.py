@@ -804,7 +804,7 @@ def _close_button(frame, bounds, max_y=None):
 
 
 _WORKBENCH_TITLES = frozenset({
-    "분해작업대", "부해작업대", "문해작업대", "제련장인의작업대", "재련작업대",
+    "분해작업대", "부해작업대", "문해작업대", "문하작업대", "제련장인의작업대", "재련작업대",
     "salvagebench", "artificersbench", "artificerbench", "reforgingbench",
 })
 _WORKBENCH_READER = None
@@ -871,9 +871,15 @@ def workbench_modal_close(frame, reader=None):
                 _WORKBENCH_READER = Reader()
             reader = _WORKBENCH_READER
     for cx, cy in candidates:
-        rows = reader.region(frame, (max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 4.)
-        if _is_workbench_title(rows):
-            return cx, cy
+        probes = (
+            ((max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 4.),
+            ((max(0, cx - 190), max(0, cy - 12), cx - 16, cy + 12), 4.),
+            ((max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 5.),
+            ((max(0, cx - 270), max(0, cy - 16), cx - 12, cy + 16), 3.),
+        )
+        for box, scale in probes:
+            if box[2] - box[0] >= 40 and _is_workbench_title(reader.region(frame, box, scale)):
+                return cx, cy
     return None
 
 

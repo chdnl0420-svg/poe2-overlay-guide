@@ -698,6 +698,50 @@ def test_workbench_modal_not_blocked_as_pause_menu_and_exposes_close_target(monk
     assert vss.workbench_modal_close(noisy_modal, split_title_stub) == (nx, ny)
 
 
+def test_workbench_modal_linear_resize_fallback_recovers_when_wide_4x_ocr_garbles(monkeypatch):
+    from play_runtime import demo_recording as demo
+    import play_runtime.vision_score_scene as vss
+    from play_runtime.vision_score_scene import Reader
+
+    modal = np.zeros((576, 960, 3), np.uint8)
+    mx, my = _draw_workbench_modal(modal, 348, 188)
+
+    class _LinearGarbleReader(Reader):
+        def region(self, frame, box, scale=1.):
+            if scale == 4. and (box[2] - box[0]) >= 220:
+                return [{"text": "분하작업:ll 고수,", "x": 158, "y": 16, "w": 72, "h": 10}]
+            return [{"text": "문하 작업대", "x": 78, "y": 10, "w": 45, "h": 10}]
+
+    stub = _LinearGarbleReader()
+    monkeypatch.setattr(vss, "_WORKBENCH_READER", stub, raising=False)
+    assert vss.workbench_modal_close(modal, None) == (mx, my)
+    assert not demo._pause_menu(modal)
+    stub.bind(modal, modal, None)
+    scene = stub.read(modal, "hideout", "", None, False, False, private_hub=True)
+    assert scene is not None and "workbench_modal" in scene.signals
+    assert [t.name for t in scene.targets] == ["close"]
+
+    class _LinearSplitGarbleReader(Reader):
+        def region(self, frame, box, scale=1.):
+            if scale == 4. and (box[2] - box[0]) >= 220:
+                return [{"text": "분하작업:ll 고수,", "x": 158, "y": 16, 'w': 72, 'h': 10}]
+            return [{"text": "문하", "x": 78, "y": 10, "w": 18, "h": 10},
+                    {"text": "작업대", "x": 98, "y": 10, "w": 24, "h": 10}]
+
+    monkeypatch.setattr(vss, "_WORKBENCH_READER", _LinearSplitGarbleReader(), raising=False)
+    assert vss.workbench_modal_close(modal, None) == (mx, my)
+    assert not demo._pause_menu(modal)
+
+    dialog = np.zeros((576, 960, 3), np.uint8)
+    _draw_workbench_modal(dialog, 348, 188)
+    class _NpcDialogReader(Reader):
+        def region(self, frame, box, scale=1.):
+            return [{"text": "도리아니", "x": 90, "y": 10, "w": 40, "h": 12}]
+    monkeypatch.setattr(vss, "_WORKBENCH_READER", _NpcDialogReader(), raising=False)
+    assert vss.workbench_modal_close(dialog, None) is None
+    assert demo._pause_menu(dialog)
+
+
 def test_landmark_targets_recovers_space_split_device_nameplate(monkeypatch):
     from play_runtime.vision_score_scene import Reader
 
