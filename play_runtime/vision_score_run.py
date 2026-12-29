@@ -184,6 +184,51 @@ class ScoreRun:
         self._shot_bar = None
         self._matched_hit = False
         self._prev_ring_min_d = self._proposal_ring_min_d = self._best_ring_min_d = None
+        self._valid_portal_zone = ""
+        self._valid_portal_at = -math.inf
+
+    def _activating_now(self, zone, now):
+        return (
+            self.activation is not None
+            and bool(zone)
+            and self.activation[0] == zone
+            and 0. <= now - self.activation[1] <= 15.
+        )
+
+    def _stale_portal_state(self):
+        return (
+            "activated" not in self.book.stages
+            and self.activation is None
+            and (
+                (bool(self.book.unfinished) and self.book.unfinished in (self.book.overtime_return, self.book.early_exited))
+                or (bool(self.book.last_clear) and self.book.last_clear in self.book.cleared and self.book.last_clear in self.book.returned)
+            )
+        )
+
+    def _clear_valid_portal(self):
+        self._valid_portal_zone = ""
+        self._valid_portal_at = -math.inf
+
+    def has_portal_available(self, scene, zone, now=None):
+        at = self.last_frame if now is None else now
+        if self._activating_now(zone, at) or "activated" in self.book.stages:
+            return True
+        if not zone or zone != self.book.private_hub or self._stale_portal_state():
+            self._clear_valid_portal()
+            return False
+        if scene is not None and scene.screen == "hideout":
+            names = {t.name for t in scene.targets}
+            if "ring" in names:
+                self._valid_portal_zone = zone
+                self._valid_portal_at = at
+                return True
+            if "device" in names:
+                self._clear_valid_portal()
+                return False
+        if self._valid_portal_zone == zone and 0. <= at - self._valid_portal_at <= 30.:
+            return True
+        self._clear_valid_portal()
+        return False
 
     def supply_device_confirmed(self):
         return (not self.book.supplied and self.book.slot_tier is None
@@ -476,11 +521,18 @@ class ScoreRun:
                 and offer.zone and offer.zone not in self._boss_entry_zones
                 and "boss_visible" not in getattr(offer, "signals", ())):
             self.ui_actions["boss_entry"] = (offer, now, None)
-        if offer.screen == "atlas" and offer.action.label in ("node","close","stone"):
+        signals = getattr(offer, "signals", ()) or ()
+        activating = (
+            self._activating_now(offer.zone, now)
+            and "atlas" in signals
+            and "occupied" not in signals
+            and offer.action.label in ("node", "close")
+        )
+        if offer.screen == "atlas" and offer.action.label in ("node","close","stone") and not activating:
             self.activation = None
             self._activation_inserted = None
-            if (offer.action.label!="close" or "occupied" not in getattr(offer,"signals",())
-                    or "tier_incompatible" in offer.signals):
+            if (offer.action.label!="close" or "occupied" not in signals
+                    or "tier_incompatible" in signals):
                 self.ui_actions.pop("activated",None)
         if offer.screen == "atlas" and offer.action.label == "activate":
             self._device_receipt = None
@@ -1192,6 +1244,7 @@ class ScoreRun:
             self.ranger = RangerCombat()
             self._hub_target_best.clear()
             self._prev_ring_min_d = self._proposal_ring_min_d = self._best_ring_min_d = None
+            self._clear_valid_portal()
         if zone!=self.zone and self.zone:
             self.atlas_progress = AtlasProgress()
             self.supply.observe("",zone,captured)
@@ -1227,11 +1280,14 @@ class ScoreRun:
             self._route_zone = ""
             self._route_goal = None
             self.ui_actions.pop("boss_entry", None)
+        activating_now = self._activating_now(zone, captured)
         if (scene.screen == "atlas" and bool(zone) and zone == self.book.private_hub
+                and not activating_now and "activated" not in self.book.stages
                 and {"bag_unmarked","bag_tier_mismatch"}.intersection(scene.signals)
                 and not {"occupied", "bag_marked", "supplied"}.intersection(scene.signals)):
             self._depleted_streak += 1
             if self._depleted_streak >= 2:
+                self._clear_valid_portal()
                 self.book.mark_depleted()
         else:
             self._depleted_streak = 0
@@ -1240,14 +1296,24 @@ class ScoreRun:
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
         stale_portal = (scene.screen == "hideout" and self.is_private_hub(scene, zone)
-                        and "ring" in visible and bool(self.book.unfinished)
-                        and "activated" not in self.book.stages and self.activation is None
-                        and self.book.unfinished in (self.book.overtime_return, self.book.early_exited))
-        if stale_portal and "stale_portal" not in scene.signals:
-            scene = replace(scene, signals=scene.signals + ("stale_portal",))
+                        and "ring" in visible and self._stale_portal_state())
+        if stale_portal:
+            self._clear_valid_portal()
+            if "stale_portal" not in scene.signals:
+                scene = replace(scene, signals=scene.signals + ("stale_portal",))
+        elif scene.screen == "hideout" and bool(zone) and zone == self.book.private_hub:
+            if "ring" in visible and not self._stale_portal_state():
+                self._valid_portal_zone = zone
+                self._valid_portal_at = captured
+            elif "device" in visible and not activating_now and "activated" not in self.book.stages:
+                self._clear_valid_portal()
+        if (self._valid_portal_zone == zone
+                and not (0. <= captured - self._valid_portal_at <= 30.)
+                and not activating_now and "activated" not in self.book.stages):
+            self._clear_valid_portal()
         supply = (scene.screen=="hideout" and self.is_private_hub(scene, zone)
                   and "workbench_modal" not in scene.signals
-                  and {"supply_check_device","supply_seek_vendor"}.isdisjoint(scene.signals)
+                  and {"supply_check_device","supply_seek_vendor","supply_empty_tier","supply_empty_t1"}.isdisjoint(scene.signals)
                   and "activated" not in self.book.stages
                   and self.needs_supply
                   and "bag_unmarked" in scene.signals and ("ring" not in visible or stale_portal))
@@ -1257,6 +1323,7 @@ class ScoreRun:
                        and not supply and "supply_seek_vendor" not in scene.signals
                        and "workbench_modal" not in scene.signals
                        and ("supply_check_device" in scene.signals
+                            or not {"supply_empty_tier", "supply_empty_t1"}.isdisjoint(scene.signals)
                             or (self.book.supplied and "activated" not in self.book.stages)))
         key = (zone+"/vendor" if "supply_seek_vendor" in scene.signals
                else zone+"/supply" if supply
@@ -1264,13 +1331,21 @@ class ScoreRun:
                else zone)
         if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
                 and "workbench_modal" not in scene.signals
-                and "activated" in self.book.stages and self.book.slot_tier==self.book.desired_tier
+                and (("activated" in self.book.stages and self.book.slot_tier==self.book.desired_tier)
+                     or (not stale_portal and not self._stale_portal_state()
+                         and (self._valid_portal_zone == zone
+                              or not {"supply_empty_tier", "supply_empty_t1"}.isdisjoint(scene.signals))))
                 and frame is self.reader.frame):
             from .vision_score_scene import portal_group_offset
             offset = portal_group_offset(self.reader.original)
             if offset is not None:
                 scene=replace(scene,offset=offset)
                 key=zone+"/entry"
+        if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
+                and "workbench_modal" not in scene.signals
+                and not {"supply_empty_tier", "supply_empty_t1"}.isdisjoint(scene.signals)
+                and scene.offset is None and key == zone + "/device"):
+            scene = replace(scene, offset=(12, -210))
         self.enemy = 0.
         self.xp = None
         self.killed = False
@@ -1506,7 +1581,10 @@ class ScoreRun:
                     signals.add(stage+"_setup")
         if self.book.supplied:
             self._device_checked_unsupplied = None
-        scores=self.book.observe(zone, kind, atlas, deaths, signals)
+        book_signals = (signals - {"slot_empty"}
+                        if (activating_now and "occupied" not in signals and "tier_incompatible" not in signals)
+                        else signals)
+        scores=self.book.observe(zone, kind, atlas, deaths, book_signals)
         if self.book.supplied and self.book.stages.isdisjoint(("inserted", "activated")) and zone == self.book.private_hub and not deaths:
             self._uninserted_setup_bonus += sum(scores.get(k, 0.) for k in ("atlas", "selected"))
         else:

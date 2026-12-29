@@ -155,6 +155,8 @@ class WaystoneSupply:
         self.portal_available = False
         self.zone = ""
         self.last_frame = -math.inf
+        self.shop_empty_at = -math.inf
+        self.shop_empty_tier = None
         self._reset()
 
     @property
@@ -174,7 +176,8 @@ class WaystoneSupply:
         self.stash_seen = self.device_seen = self.received = 0
         self.quote = None
         self.armed_at = -math.inf
-        self.dialog_at = self.shop_at = self.shop_entered_at = -math.inf
+        self.dialog_at = self.dialog_entered_at = self.shop_at = self.shop_entered_at = -math.inf
+        self.shop_empty_seen = 0
         self.vendor_plate = None
         self.shelf = None
         self.verified_body = None
@@ -183,7 +186,12 @@ class WaystoneSupply:
         self.slot_occupied = False
         if not keep_bag:
             self.bag_readings = {}
+            self.shop_empty_at = -math.inf
+            self.shop_empty_tier = None
         self._unsent_receipt = None
+
+    def shop_empty(self, captured):
+        return self.shop_empty_tier == self.tier and 0 <= captured - self.shop_empty_at <= 180.
 
     def shop_opened(self, zone, captured):
         if self.zone == zone and 0 <= captured-self.dialog_at <= 1.5:
@@ -198,7 +206,8 @@ class WaystoneSupply:
     def observe(self, screen, zone, captured, *, rows=(), bag_t1=None, stash_t1=None, slot_empty=None,
                 bag_free=None, gold=None, tier=None, level=None, price_gold=None, other_cost=False,
                 item_point=None, map_tab_active=False, merchant_confirmed=False, purchase_tab=False,
-                quantity=None, bag_target_count=None, stash_target_count=None, count_tier=None):
+                quantity=None, bag_target_count=None, stash_target_count=None, count_tier=None,
+                leave_only=False):
         from .vision_score_scene import Target
         if not math.isfinite(captured) or captured <= self.last_frame:
             return ()
@@ -206,13 +215,21 @@ class WaystoneSupply:
             self._reset()
             self.zone = zone
         elif captured-self.last_frame > 3.:
-            self.stash_seen = self.device_seen = self.received = 0
+            self.stash_seen = self.device_seen = self.received = self.shop_empty_seen = 0
             self.quote = None
         self.last_frame = captured
+        if self.shop_empty_at >= 0 and (captured - self.shop_empty_at > 180. or self.shop_empty_tier != self.tier):
+            self.shop_empty_at = -math.inf
+            self.shop_empty_tier = None
+        if screen != "vendor_dialog":
+            self.dialog_entered_at = -math.inf
+        elif self.dialog_entered_at < 0:
+            self.dialog_entered_at = captured
         if screen!="vendor":
             self.shelf = None
             self.verified_body = None
             self.shop_entered_at = -math.inf
+            self.shop_empty_seen = 0
         if not zone or not zone.startswith("Hideout") or self.tier is None:
             return ()
         if self.tier != 1 or bag_target_count is not None:
@@ -226,7 +243,8 @@ class WaystoneSupply:
         if self.portal_available:
             self.quote = None
             self.armed_at = -math.inf
-            return ()
+            if screen != "vendor_dialog":
+                return ()
         if type(bag_t1) is int and bag_t1 > 0:
             self._reset(keep_bag=True)
             return ()
@@ -248,15 +266,28 @@ class WaystoneSupply:
             self.stash_at = captured
         last_quote, self.quote = self.quote, None
         self.armed_at = -math.inf
-        if captured - self.stash_at > 180.:
+        if captured - self.stash_at > 180. and screen != "vendor_dialog":
             return ()
         if screen == "hideout":
+            if self.shop_empty(captured):
+                return ()
             point = _unique_point(rows, {"도리아니", "doryani"}, (65,45,890,435))
             return (Target("supply_vendor", point),) if point else ()
         if screen == "vendor_dialog" and merchant_confirmed is True:
-            point = _unique_point(rows, _SHOP_NAMES, (65,50,890,538))
-            return (Target("supply_shop", point),) if point else ()
-        if (screen != "vendor" or merchant_confirmed is not True or purchase_tab is not True or
+            leave = _unique_point(rows, {"떠나기", "leave"}, (65,50,890,565))
+            shop = _unique_point(rows, _SHOP_NAMES, (65,50,890,538))
+            stalled = self.dialog_entered_at >= 0 and captured - self.dialog_entered_at >= 8.
+            need_shop = (not leave_only and not self.portal_available and not self.shop_empty(captured)
+                         and captured - self.stash_at <= 180.)
+            if need_shop:
+                if shop and stalled and leave:
+                    return (Target("supply_shop", shop), Target("close", leave))
+                if shop:
+                    return (Target("supply_shop", shop),)
+                return (Target("close", leave),) if (stalled and leave) else ()
+            return (Target("close", leave),) if leave else ()
+        if (self.portal_available or captured - self.stash_at > 180. or screen != "vendor"
+                or merchant_confirmed is not True or purchase_tab is not True or
                 other_cost is not False or captured - self.device_at > 180. or
                 not all(type(v) is int for v in (tier,level,quantity,bag_t1,bag_free,gold,price_gold)) or
                 (tier,level,quantity,bag_t1) != (self.tier,_WAYSTONE_LEVELS[self.tier-1],1,0) or
@@ -404,28 +435,41 @@ def _dialog_rows(reader,frame):
     gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
     scores = cv2.matchTemplate(cv2.threshold(gray,88,255,cv2.THRESH_BINARY)[1],name,cv2.TM_CCOEFF_NORMED)
     _,confidence,_,(x,y) = cv2.minMaxLoc(scores)
+    if confidence < .58:
+        low = cv2.matchTemplate(cv2.threshold(gray,60,255,cv2.THRESH_BINARY)[1],name,cv2.TM_CCOEFF_NORMED)
+        _,conf_low,_,loc_low = cv2.minMaxLoc(low)
+        if conf_low > confidence:
+            confidence,(x,y) = conf_low,loc_low
     framed=False
     if confidence>=.58 and 119<=x<=800 and 35<=y<=413:
         panel=gray[y:y+163,x-119:x+145].astype(np.int16)
         edges=(np.abs(np.diff(panel,axis=0))>8).mean(axis=1)
-        framed=(np.count_nonzero(edges[21:27]>.71)>=2 and np.count_nonzero(edges[153:162]>.78)>=2
+        framed=(edges[21:27].max()>=.70 and edges[153:162].max()>=.70
+                and np.count_nonzero(edges[153:162]>=.59)>=2
                 and np.mean(panel[40:141,11:255]<55)>.86)
     if framed:
         title = _absolute_rows(reader,frame,(x-9,y-7,x+49,y+22))
         speaker = _unique_point(title,{"도리아니"},(x+13,y+1,x+25,y+14))
+        if not speaker:
+            title = [dict(r,x=r["x"]+x-9,y=r["y"]+y-7) for r in reader.region(frame,(x-9,y-7,x+49,y+22),3.)]
+            speaker = _unique_point(title,{"도리아니"},(x+13,y+1,x+25,y+14))
         if not speaker:
             return None
         box=x+55,y+81,x+160,y+155
         rows=_absolute_rows(reader,frame,box)
         shop=_unique_point(rows,_SHOP_NAMES,(x+105,y+113,x+120,y+124))
         leave=_unique_point(rows,{"떠나기"},(x+126,y+138,x+142,y+150))
-        if not shop or not leave or not 20<=leave[1]-shop[1]<=30:
+        if not leave:
             return None
         check=[dict(r,x=r["x"]+box[0],y=r["y"]+box[1]) for r in reader.region(frame,box,3.)]
-        second=_unique_point(check,_SHOP_NAMES,box)
-        if second and math.dist(shop,second)<=2:
-            return title+rows
-        return None
+        second_leave=_unique_point(check,{"떠나기"},box)
+        if not second_leave or math.dist(leave,second_leave)>3:
+            return None
+        if shop and 20<=leave[1]-shop[1]<=30:
+            second=_unique_point(check,_SHOP_NAMES,box)
+            if second and math.dist(shop,second)<=2:
+                return title+rows
+        return [r for r in title+rows if "".join(r["text"].split()).casefold() in {"도리아니","떠나기"}]
     if _dialog_exit_point(frame) is None:
         return ()
     box = (200,76,764,485)
@@ -671,7 +715,7 @@ def _lower_stock(supply, items, point, tier, total, frame):
     return max((t for t in readings if t<supply.tier),default=None)
 
 
-def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zone,captured,*,device_confirmed=False):
+def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zone,captured,*,device_confirmed=False,need_supply=True):
     from . import inventory
     from .vision_score_scene import Scene, Target, stash_border_only, landmark_offset
     chat = detail=="채팅 입력창"
@@ -700,23 +744,43 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         close = [t.point for t in scene.targets if t.name=="close" and 282<=t.point[0]<344 and 23<=t.point[1]<54]
         if len(close)!=1 or not stash_border_only(frame,close[0]):
             return None
-    if supply.portal_available and not supply.pending:
-        supply.quote = None
-        supply.armed_at = -math.inf
-        return scene
     if captured <= supply.last_frame:
         return scene
+    def leave_dialog():
+        if scene is None or screen in ("hideout", "vendor_dialog"):
+            rows = _dialog_rows(reader, frame)
+            if rows:
+                targets = supply.observe("vendor_dialog", zone, captured, merchant_confirmed=True, rows=rows, leave_only=True)
+                if targets:
+                    supply.dialog_at = -math.inf
+                    return Scene("vendor_dialog", targets)
+            elif rows is None:
+                return Scene("vendor_dialog")
+        return None
     def purchased():
         close=(475,105) if _combined_shop(reader,frame) else inventory.vendor_close(frame)
         return Scene("vendor",(Target("close",close),),
                      signals=("supplied","purchase_verified",f"purchased_tier_{supply.tier}"))
     if supply.closing_shop:
-        if supply.zone == zone and (_combined_shop(reader,frame) or inventory.vendor_open(frame,{"inventory"})):
+        if zone != supply.zone:
+            supply.closing_shop = False
+            return scene
+        if _combined_shop(reader,frame) or inventory.vendor_open(frame,{"inventory"}):
             supply.last_frame = captured
             return purchased()
-        if screen == "hideout" and scene.inventory_closed and not detail or zone != supply.zone:
+        dialog = leave_dialog()
+        if dialog is not None:
+            if dialog.targets:
+                supply.closing_shop = False
+            return dialog
+        if screen == "hideout" and scene.inventory_closed and not detail:
             supply.closing_shop = False
         return scene
+    if (supply.portal_available or not need_supply) and not supply.pending:
+        supply.quote = None
+        supply.armed_at = -math.inf
+        dialog = leave_dialog()
+        return dialog if dialog is not None else scene
     if screen == "atlas":
         selected = "selected" in scene.signals and not {"tier_incompatible","travel_only"}.intersection(scene.signals)
         empty_evidence = not {"slot_empty","bag_tier_mismatch","bag_unmarked"}.isdisjoint(scene.signals)
@@ -769,6 +833,11 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             supply.observe(screen,zone,captured)
         return scene
     if supply.zone != zone or (captured-supply.stash_at > 180. and not supply.pending):
+        dialog = leave_dialog()
+        if dialog is not None:
+            if not dialog.targets:
+                supply.observe(screen,zone,captured)
+            return dialog
         supply.observe(screen,zone,captured)
         return scene
     if screen not in ("","hideout","stash","vendor","vendor_dialog"):
@@ -838,6 +907,16 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             r"(?:전체\s*경로석|all\s*waystones)\s*\(\s*1\s*/\s*1\s*\)\s*[:：]\s*(\d{1,2})(?:개)?",line,re.I))]
         full_count = (len(items) if combined and items else totals[0] if len(totals)==1 else None) if purchase and supply.tier > 1 else None
         lower = _lower_stock(supply,items,hovered,observed_tier,full_count,frame)
+        if not supply.pending:
+            if not items or lower:
+                supply.shop_empty_seen += 1
+                if supply.shop_empty_seen >= 2 and (lower or captured - supply.shop_entered_at >= .8):
+                    supply.shop_empty_at = captured
+                    supply.shop_empty_tier = supply.tier
+            else:
+                supply.shop_empty_seen = 0
+                supply.shop_empty_at = -math.inf
+                supply.shop_empty_tier = None
         targets = supply.observe("vendor",zone,captured,**fields)
         if supply.closing_shop:
             return purchased()
@@ -859,14 +938,20 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
         rows = _dialog_rows(reader,frame)
         if rows or rows is None:
             targets = supply.observe("vendor_dialog",zone,captured,merchant_confirmed=bool(rows),rows=rows or ())
-            if targets:
+            if any(t.name == "supply_shop" for t in targets):
                 supply.dialog_at = captured
-            return Scene("vendor_dialog",targets)
+            else:
+                supply.dialog_at = -math.inf
+            signals = ("supply_empty_tier",) if (rows and supply.shop_empty(captured) and not any(t.name == "supply_shop" for t in targets)) else ()
+            return Scene("vendor_dialog",targets,signals=signals)
     if screen == "hideout" and scene.inventory_closed and not detail:
         supply.observe(screen,zone,captured)
         if device_confirmed and not supply.slot_occupied and captured - supply.device_at > 180. and captured - supply.stash_at <= 180.:
             supply.device_at = captured
         supply.shop_at = -math.inf
+        if supply.shop_empty(captured) and not supply.pending:
+            extra = (("supply_empty_t1",) if supply.tier == 1 else ()) + ("supply_empty_tier",)
+            return replace(scene, signals=scene.signals + tuple(k for k in extra if k not in scene.signals))
         if captured-supply.device_at > 180. and not supply.pending:
             return replace(scene,signals=scene.signals+("supply_check_device",))
         if not supply.pending:

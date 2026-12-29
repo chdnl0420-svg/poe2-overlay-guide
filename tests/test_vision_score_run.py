@@ -4342,3 +4342,139 @@ def test_non_combat_prep_and_escape_shot_penalized_when_zero_enemies_and_exempt_
         run.offer(frame, scene=sc_after, captured=11.0, zone="MapFight:1", kind="combat", atlas=True, deaths=0, bound=controls)
         assert run.last_rewards.get("whiff", 0.0) == 0.0
         run.close()
+
+
+def test_post_activate_accidental_empty_atlas_node_close_preserves_activation_and_confirms_portal(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import Option, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "post-activate-protect")
+    hub = run.book.private_hub = run.book.zone = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.supplied = True
+    run.book.unfinished = "MapCliffside:1"
+    run.book.stages.update(("atlas", "selected", "inserted"))
+    run.book.slot_tier = 1
+    frame = np.zeros((576, 960, 3), np.uint8)
+
+    def pick_label(t, scene, label):
+        opts = options(scene, ())
+        idx = next(i for i, o in enumerate(opts) if o.label == label)
+        monkeypatch.setattr(run.policy, "choose", lambda *a: idx)
+        offer = run.offer(frame, scene=scene, captured=t, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(offer, True, t + 0.03)
+        return offer
+
+    act_scene = Scene(
+        "atlas",
+        (Target("activate", (412, 375)), Target("close", (600, 16))),
+        signals=("atlas", "selected", "occupied", "slot_tier_1", "slot_tier_one", "inserted"),
+    )
+    pick_label(10.0, act_scene, "activate")
+    assert run.activation is not None and "activated" in run.ui_actions
+
+    reopen_node = Scene("atlas", (Target("node", (685, 354)), Target("close", (600, 16))), signals=("atlas",))
+    pick_label(11.0, reopen_node, "node")
+    assert run.activation is not None and "activated" in run.ui_actions
+
+    reopen_empty = Scene(
+        "atlas",
+        (Target("close", (600, 16)),),
+        signals=("atlas", "selected", "slot_empty", "bag_unmarked"),
+    )
+    run.offer(frame, scene=reopen_empty, captured=11.6, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    pick_label(12.2, reopen_empty, "close")
+    assert run.activation is not None and "activated" in run.ui_actions
+    assert run.book.supplied is True
+    assert run.book.slot_tier == 1
+    assert "inserted" in run.book.stages
+
+    portal_floor = Scene("hideout", (Target("device", (460, 180)), Target("ring", (490, 210)), Target("ring", (520, 230))), inventory_closed=True)
+    run.offer(frame, scene=portal_floor, captured=13.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.offer(frame, scene=portal_floor, captured=13.6, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert "activated" in run.book.stages
+
+    run.activation = (hub, 20.0, 0)
+    run.arm_verification(SimpleNamespace(screen="atlas", zone=hub, signals=("atlas", "occupied"), action=Option("click", label="close")), 21.0)
+    assert run.activation is None
+    run.activation = (hub, 22.0, 0)
+    run.arm_verification(SimpleNamespace(screen="atlas", zone=hub, signals=("atlas",), action=Option("transfer", label="stone")), 23.0)
+    assert run.activation is None
+    run.close()
+
+
+def test_non_stale_valid_ring_sets_portal_available_and_stale_portal_does_not(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "valid-ring-portal-available")
+    hub = run.book.private_hub = run.book.zone = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.unfinished = "MapCliffside:2"
+    run.book.supplied = False
+
+    ring_floor = Scene(
+        "hideout",
+        (Target("device", (460, 180)), Target("ring", (490, 210)), Target("stash", (280, 300))),
+        signals=("bag_unmarked",),
+        inventory_closed=True,
+    )
+    assert run.has_portal_available(ring_floor, hub, 10.0) is True
+    assert run.has_portal_available(Scene("vendor_dialog", ()), hub, 12.0) is True
+
+    no_ring_with_device = Scene("hideout", (Target("device", (460, 180)),), signals=("bag_unmarked",), inventory_closed=True)
+    assert run.has_portal_available(no_ring_with_device, hub, 13.0) is False
+
+    assert run.has_portal_available(ring_floor, hub, 14.0) is True
+    assert run.has_portal_available(Scene("vendor_dialog", ()), hub, 50.0) is False
+
+    assert run.has_portal_available(ring_floor, hub, 51.0) is True
+    frame = np.zeros((576, 960, 3), np.uint8)
+    atlas_empty = Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "selected", "slot_empty", "bag_unmarked"))
+    run._observe(frame, atlas_empty, 52.0, hub, "hideout", False, 0)
+    run._observe(frame, atlas_empty, 53.0, hub, "hideout", False, 0)
+    assert run.has_portal_available(Scene("vendor_dialog", ()), hub, 54.0) is False
+
+    run.activation = (hub, 1.0, 0)
+    assert run.has_portal_available(Scene("vendor_dialog", ()), hub, 20.0) is False
+    run.activation = None
+
+    run.book.overtime_return = "MapCliffside:2"
+    assert run.has_portal_available(ring_floor, hub, 55.0) is False
+
+    run.book.overtime_return = ""
+    run.book.unfinished = ""
+    run.book.last_clear = "MapCliffside:1"
+    run.book.cleared.add("MapCliffside:1")
+    run.book.returned.add("MapCliffside:1")
+    assert run.has_portal_available(ring_floor, hub, 56.0) is False
+
+    run.book.stages.add("activated")
+    assert run.has_portal_available(ring_floor, hub, 57.0) is True
+    run.close()
+
+
+def test_exp_r2_empty_supply_clears_south_stash_goal_and_steers_north(tmp_path):
+    import json
+    import shutil
+    from pathlib import Path
+
+    exp_r2 = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v477-rec\exp_r2.json")
+    if not exp_r2.is_file():
+        pytest.skip("live exp_r2 fixture missing")
+
+    rl_dir = tmp_path / "score_rl"
+    rl_dir.mkdir(parents=True)
+    shutil.copy2(exp_r2, rl_dir / "expedition_v1.json")
+    run = ScoreRun(tmp_path, FakeEncoder(), "exp-r2-north")
+    hub = run.book.private_hub
+    frame = np.zeros((576, 960, 3), np.uint8)
+    empty_south_floor = Scene(
+        "hideout",
+        (Target("stash", (346, 377)),),
+        signals=("bag_unmarked", "supply_empty_t1", "supply_empty_tier"),
+        supply_offset=(-65, 35),
+        offset=None,
+        inventory_closed=True,
+    )
+    offer = run.offer(frame, scene=empty_south_floor, captured=100.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=("move_up",))
+    assert offer is not None
+    assert run.landmark_key == f"{hub}/device"
+    assert offer.offset == (12, -210)
+    run.close()

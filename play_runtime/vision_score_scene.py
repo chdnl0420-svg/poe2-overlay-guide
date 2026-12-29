@@ -1495,6 +1495,10 @@ class Reader:
                         return "vendor"
                 if (observed is None or observed.screen == "hideout") and _dialog_rows(self, frame):
                     return "vendor_dialog"
+            if kind == "hideout" and private_hub and (observed is None or observed.screen == "hideout"):
+                from .vision_waystone_supply import _dialog_rows
+                if _dialog_rows(self, frame):
+                    return "vendor_dialog"
             if observed is not None and observed.screen in allowed:
                 return observed.screen
             return None

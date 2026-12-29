@@ -1099,3 +1099,169 @@ def test_expired_device_at_refreshes_after_180s_when_device_confirmed_and_stash_
     assert "supply_seek_vendor" in obs_floor2.signals
 
 
+def test_sold_out_vendor_remembers_shop_empty_and_dialog_exposes_leave_close(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import Scene, Target
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    f[99:112, 469:482] = (35, 35, 180)
+    reader = SimpleNamespace(frame=f, original=f, item_tier=lambda *a: 1, region=lambda *a: [])
+    supply = WaystoneSupply(tmp_path)
+    supply.zone = ZONE
+    supply.device_at = 0.5
+    supply.stash_at = 1.0
+
+    dialog_rows = [
+        dict(text="도리아니", x=417, y=388, w=33, h=12),
+        dict(text="아이템 구입 및 판매", x=495, y=500, w=64, h=9),
+        dict(text="떠나기", x=538, y=526, w=21, h=9),
+    ]
+    shop_open = [False]
+    dialog_open = [True]
+    monkeypatch.setattr(mod, "_dialog_rows", lambda *a: dialog_rows if dialog_open[0] else ())
+    monkeypatch.setattr(mod, "_combined_shop", lambda *a, **kw: shop_open[0])
+    monkeypatch.setattr(mod, "_vendor_stock", lambda *a, **kw: ())
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 42, ()))
+    monkeypatch.setattr(mod, "_bag_gold", lambda *a: 159637)
+    monkeypatch.setattr(mod, "doryani_target", lambda *a: (681, 71))
+
+    pre_buy_dialog = mod.observe_supply_scene(supply, reader, f, Scene("hideout", inventory_closed=True), None, "", True, ZONE, 1.5)
+    assert pre_buy_dialog.screen == "vendor_dialog"
+    assert pre_buy_dialog.targets == (Target("supply_shop", (527, 504)),)
+
+    shop_open[0] = True
+    supply.shop_opened(ZONE, 2.0)
+    fade_shop = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), None, "", True, ZONE, 2.2)
+    assert supply.shop_empty_at < 0
+    assert Target("close", (475, 105)) in fade_shop.targets
+    sold_out_shop = mod.observe_supply_scene(supply, reader, f, Scene("vendor"), None, "", True, ZONE, 2.9)
+    assert Target("close", (475, 105)) in sold_out_shop.targets
+    assert supply.shop_empty_at == 2.9 and supply.shop_empty_tier == 1
+
+    shop_open[0] = False
+    after_empty_dialog = mod.observe_supply_scene(supply, reader, f, Scene("hideout", inventory_closed=True), None, "", True, ZONE, 3.0)
+    assert after_empty_dialog.screen == "vendor_dialog"
+    assert after_empty_dialog.targets == (Target("close", (548, 530)),)
+
+    dialog_open[0] = False
+    floor = Scene("hideout", (Target("device", (410, 315)), Target("stash", (308, 278))), inventory_closed=True)
+    floor_empty = mod.observe_supply_scene(supply, reader, f, floor, None, "", True, ZONE, 4.0)
+    assert "supply_seek_vendor" not in floor_empty.signals
+    assert all(t.name != "supply_vendor" for t in floor_empty.targets)
+
+    supply.tier = 2
+    assert supply.shop_empty_at < 0 and supply.shop_empty_tier is None
+    supply.tier = 1
+    supply.shop_empty_at = 2.9
+    supply.shop_empty_tier = 1
+    supply.stash_at = 5.0
+    supply.device_at = 5.0
+    after_expiry = mod.observe_supply_scene(supply, reader, f, floor, None, "", True, ZONE, 183.0)
+    assert "supply_seek_vendor" in after_expiry.signals
+
+    dialog_open[0] = True
+    supply.stash_at = 184.0
+    supply.portal_available = True
+    portal_dialog = mod.observe_supply_scene(supply, reader, f, floor, None, "", True, ZONE, 186.0)
+    assert portal_dialog.screen == "vendor_dialog"
+    assert portal_dialog.targets == (Target("close", (548, 530)),)
+
+    supply.portal_available = False
+    supply.shop_empty_at = float("-inf")
+    supply.shop_empty_tier = None
+    supply.closing_shop = True
+    after_buy_dialog = mod.observe_supply_scene(supply, reader, f, floor, None, "", True, ZONE, 187.0, need_supply=False)
+    assert after_buy_dialog.screen == "vendor_dialog"
+    assert after_buy_dialog.targets == (Target("close", (548, 530)),)
+
+    low_leave_rows = [dict(text="도리아니", x=417, y=420, w=33, h=12), dict(text="떠나기", x=538, y=558, w=21, h=9)]
+    supply_low = WaystoneSupply(tmp_path / "low_y")
+    supply_low.zone = ZONE
+    assert supply_low.observe("vendor_dialog", ZONE, 10.0, rows=low_leave_rows, merchant_confirmed=True) == (Target("close", (548, 562)),)
+
+    supply_stall = WaystoneSupply(tmp_path / "stall")
+    supply_stall.zone = ZONE
+    supply_stall.device_at = 0.0
+    supply_stall.stash_at = 0.0
+    s_first = mod.observe_supply_scene(supply_stall, reader, f, floor, None, "", True, ZONE, 5.0)
+    assert s_first.targets == (Target("supply_shop", (527, 504)),)
+    s_stalled = mod.observe_supply_scene(supply_stall, reader, f, floor, None, "", True, ZONE, 14.0)
+    assert Target("close", (548, 530)) in s_stalled.targets
+
+
+def test_real_v477_r2_dialog_exposes_leave_close_and_live_policy_selects_close_without_hurting_buy(tmp_path):
+    from pathlib import Path
+    import cv2
+    import numpy as np
+    import pytest
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_policy import ScorePolicy
+    from play_runtime.vision_score_scene import ACTION_DIM, Reader, STATE_DIM, Scene, TARGET_SLICE, Target, action_groups, features, options
+
+    r2_path = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v477-rec\v477_r2.jpg")
+    policy_root = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2_backup_v11477")
+    if not r2_path.is_file() or not (policy_root / "score_policy_v1.npz").is_file():
+        pytest.skip("live verification fixture missing")
+
+    raw = cv2.imread(str(r2_path))
+    frame = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+    reader = Reader()
+    reader.bind(frame, raw, 100.0)
+    base_scene = reader.read(frame, "hideout", "", (480, 288), False, False, private_hub=True)
+
+    supply = WaystoneSupply(tmp_path)
+    supply.zone = ZONE
+    supply.stash_at = 90.0
+    supply.device_at = 90.0
+    supply.shop_empty_at = 95.0
+    supply.shop_empty_tier = 1
+
+    scene = mod.observe_supply_scene(supply, reader, frame, base_scene, (480, 288), "", True, ZONE, 100.0)
+    assert scene is not None and scene.screen == "vendor_dialog"
+    close_targets = [t for t in scene.targets if t.name == "close"]
+    assert len(close_targets) == 1
+    assert abs(close_targets[0].point[0] - 702) <= 5 and abs(close_targets[0].point[1] - 474) <= 5
+
+    pol = ScorePolicy(policy_root, STATE_DIM, ACTION_DIM, group_by=action_groups, targets=TARGET_SLICE)
+    buy_scene = Scene("vendor_dialog", (Target("supply_shop", (667, 366)),))
+    buy_opts = options(buy_scene, ())
+    buy_st, buy_mat = features(frame, buy_scene, buy_opts, [0.05] * 96, None)
+    buy_probs = pol.probabilities(buy_st, buy_mat)
+    assert float(sum(p for o, p in zip(buy_opts, buy_probs) if o.label == "supply_shop")) > 0.90
+
+    close_opts = options(scene, ())
+    close_st, close_mat = features(frame, scene, close_opts, [0.05] * 96, None)
+    close_probs = pol.probabilities(close_st, close_mat)
+    assert float(sum(p for o, p in zip(close_opts, close_probs) if o.label == "close")) > 0.30
+
+    fresh_r2 = WaystoneSupply(tmp_path / "fresh_r2")
+    for ts in (100.0, 101.0):
+        reader.bind(frame, raw, ts)
+        b = reader.read(frame, "hideout", "", (480, 288), False, False, private_hub=True)
+        out = mod.observe_supply_scene(fresh_r2, reader, frame, b, (480, 288), "", True, ZONE, ts)
+        assert out is not None and out.screen == "vendor_dialog"
+        assert len([t for t in out.targets if t.name == "close"]) == 1
+
+    r1_path = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v477-rec\v477_r1.jpg")
+    r0_path = Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\poe2-v477-rec\v477_r0.jpg")
+    if r1_path.is_file() and r0_path.is_file():
+        raw_r1 = cv2.imread(str(r1_path))
+        fr_r1 = cv2.resize(raw_r1, (960, 576), interpolation=cv2.INTER_AREA)
+        fresh_r1 = WaystoneSupply(tmp_path / "fresh_r1")
+        fresh_r1.portal_available = True
+        reader.bind(fr_r1, raw_r1, 102.0)
+        b1 = reader.read(fr_r1, "hideout", "", (480, 288), False, False, private_hub=True)
+        out1 = mod.observe_supply_scene(fresh_r1, reader, fr_r1, b1, (480, 288), "", True, ZONE, 102.0)
+        assert out1 is not None and out1.screen == "vendor_dialog"
+        r1_close = [t for t in out1.targets if t.name == "close"]
+        assert len(r1_close) == 1
+        assert abs(r1_close[0].point[0] - 700) <= 6 and abs(r1_close[0].point[1] - 409) <= 6
+
+        raw_r0 = cv2.imread(str(r0_path))
+        fr_r0 = cv2.resize(raw_r0, (960, 576), interpolation=cv2.INTER_AREA)
+        reader.bind(fr_r0, raw_r0, 103.0)
+        assert mod._dialog_rows(reader, fr_r0) == ()
+
+

@@ -5161,15 +5161,14 @@ def _play(
                                     and score_run.activation is None and atlas_binding(config_text)):
                                 progress.panel(score_run.reader,pixels,observed,cursor,detail)
                                 observed = _attach_hideout_atlas_check(observed, progress)
-                        if private and pre_kind=="hideout" and (score_run.needs_supply or score_run.supply.pending
-                                                               or score_run.supply.closing_shop):
+                        if private and pre_kind=="hideout":
                             from .vision_waystone_supply import observe_supply_scene
-                            score_run.supply.portal_available = (score_run.activation is not None or
-                                                                  "activated" in score_run.book.stages)
+                            score_run.supply.portal_available = score_run.has_portal_available(observed, zone_tracker.instance_key, after)
                             observed = observe_supply_scene(score_run.supply, score_run.reader, pixels, observed,
                                                             cursor, detail, private, zone_tracker.instance_key,
                                                             score_run.reader.captured,
-                                                            device_confirmed=score_run.supply_device_confirmed())
+                                                            device_confirmed=score_run.supply_device_confirmed(),
+                                                            need_supply=score_run.needs_supply)
                         return _score_map_scene(observed,pixels,score_run.raw_frame,tab_map_guard,bot,
                                                 score_run.reader.captured,detail,fresh=pixels is not frame)
 
