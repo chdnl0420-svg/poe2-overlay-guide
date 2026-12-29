@@ -365,3 +365,51 @@ def test_survey_retires_chained_close_goal_when_goal_is_none_and_handles_open_co
     assert m_wall.observe("MapCaldera:12", walled, (60, 0), ((60, 0), (260, 140))) == (60, 0)
     assert m_wall.observe("MapCaldera:12", walled, (60, 0), ((60, 0), (260, 140))) == (60, 0)
     assert not m_wall.retired_goals
+
+
+def test_travel_cost_waypoint_preserves_steering_magnitude_around_narrow_wall_corner():
+    import math
+    from play_runtime.vision_survey import TravelCost, cost_surface
+
+    dist = np.full((80, 120), 1.e4, np.float32)
+    for x in range(10, 63):
+        dist[40, x] = (62 - x) * 4. + 180.
+    for x in range(62, 108):
+        dist[39, x] = (107 - x) * 4.
+    dist[39, 61] = 1.e4
+
+    far_cost = TravelCost(dist, 60, 40)
+    wp_far = far_cost.waypoint()
+    assert wp_far is not None
+    assert wp_far[0] > 0 and wp_far[1] < 0
+    assert math.hypot(*wp_far) >= 150.
+    assert math.hypot(*wp_far) <= 161.
+
+    dist_near = np.full((80, 120), 1.e4, np.float32)
+    for x in range(58, 63):
+        dist_near[40, x] = (62 - x) * 4. + 76.
+    for x in range(62, 82):
+        dist_near[39, x] = (81 - x) * 4.
+    dist_near[39, 61] = 1.e4
+
+    near_cost = TravelCost(dist_near, 60, 40)
+    wp_near = near_cost.waypoint()
+    assert wp_near is not None
+    assert 72. <= math.hypot(*wp_near) <= 88.
+
+    dist_close = np.full((40, 40), 1.e4, np.float32)
+    for x in range(10, 30):
+        dist_close[20, x] = (29 - x) * 4.
+    for px_rem in (28, 20, 12, 4):
+        wp_c = TravelCost(dist_close, 29 - px_rem // 4, 20).waypoint()
+        assert wp_c == (px_rem, 0)
+
+    mask_u = np.zeros((338, 640), np.uint8)
+    cv2.rectangle(mask_u, (280, 90), (365, 220), 1, 2)
+    mask_u[110:163, 320] = 1
+    cs_u = cost_surface(mask_u, (318, 160), (326, 150))
+    assert cs_u is not None
+    wp_u = cs_u.waypoint()
+    assert wp_u is not None
+    assert wp_u[1] > 0
+    assert math.hypot(*wp_u) >= 60.

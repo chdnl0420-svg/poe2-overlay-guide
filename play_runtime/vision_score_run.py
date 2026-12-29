@@ -1692,20 +1692,12 @@ class ScoreRun:
                 used = previous.mana - scene.mana
                 if .04 <= used <= .5:
                     self.rewards["mana"] = -.24 * used
-            first_prep = not overtime_or_cleared and (
-                (previous.skill_name == "Ice-Tipped_Arrows" and "ice_primed" not in previous.signals)
-                or (previous.skill_name == "Barrage" and "barrage_primed" not in previous.signals))
-            escape_progress = not overtime_or_cleared and (
-                previous.skill_name == "Escape_Shot"
-                and any(self.rewards.get(k, 0.) > 0. for k in
-                        ("explore", "approach", "route_recovered", "regained", "recovered_distance")))
             if (not terminal and scene.screen == previous.screen == "field" and atlas and previous.offered > 1
                     and not previous.bars and not scene.bars and self.enemy == 0
                     and captured - self.last_danger >= 2.
                     and "boss_visible" not in previous.signals and "boss_visible" not in scene.signals
                     and not {"damage", "kill", "xp_progress"}.intersection(self.rewards)
                     and not self.observed_hit and not self.killed
-                    and not first_prep and not escape_progress
                     and any(k in ("mouse_left", "mouse_right") or k.startswith("skill_") for k in previous.action.keys)):
                 self.rewards["whiff"] = -.55
             if (not terminal and scene.screen == previous.screen == "field" and atlas

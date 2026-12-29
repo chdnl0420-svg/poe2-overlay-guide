@@ -4301,3 +4301,44 @@ def test_boss_fallback_shots_skip_whiff_and_ladder_entry_rewards_boss_visible(tm
     run._observe_enemy(boss_hurt, 7.4)
     assert run.rewards.get("damage", 0.) > 0.
     run.close()
+
+
+def test_non_combat_prep_and_escape_shot_penalized_when_zero_enemies_and_exempt_in_combat(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    controls = {
+        "move_down": "move_down",
+        "mouse_right": "Ice_Shot",
+        "skill_2": "Ice-Tipped_Arrows",
+        "skill_5": "Barrage",
+        "skill_8": "Escape_Shot",
+    }
+
+    for key_name in ("skill_2", "skill_5", "skill_8"):
+        run = ScoreRun(tmp_path / f"empty_{key_name}", FakeEncoder(), f"empty_{key_name}")
+        sc1 = Scene("field", life=1.0, mana=1.0, bars=())
+        opts = options(sc1, controls)
+        pick = next(i for i, o in enumerate(opts) if o.keys == (key_name,))
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=pick: idx)
+        if key_name == "skill_8":
+            monkeypatch.setattr(run.exploration, "observe", lambda *a, **kw: 0.25)
+        offer = run.offer(frame, scene=sc1, captured=10.0, zone="MapEmpty:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        run.ack(offer, True, 10.03)
+        sc2 = Scene("field", life=1.0, mana=0.92, bars=())
+        run.offer(frame, scene=sc2, captured=11.0, zone="MapEmpty:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        assert run.last_rewards.get("whiff", 0.0) <= -0.15
+        run.close()
+
+    for key_name in ("skill_2", "skill_5", "skill_8"):
+        run = ScoreRun(tmp_path / f"combat_{key_name}", FakeEncoder(), f"combat_{key_name}")
+        sc_combat = Scene("field", life=1.0, mana=1.0, bars=((440, 210, 40),))
+        opts = options(sc_combat, controls)
+        pick = next(i for i, o in enumerate(opts) if o.keys == (key_name,))
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=pick: idx)
+        offer = run.offer(frame, scene=sc_combat, captured=10.0, zone="MapFight:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        run.ack(offer, True, 10.03)
+        sc_after = Scene("field", life=1.0, mana=0.92, bars=())
+        run.offer(frame, scene=sc_after, captured=11.0, zone="MapFight:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        assert run.last_rewards.get("whiff", 0.0) == 0.0
+        run.close()

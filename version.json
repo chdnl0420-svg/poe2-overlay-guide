@@ -1,5 +1,5 @@
 {
-  "version": "1.1.476",
-  "release_notes": "분해·재련 등 은신처 작업대 모달이 열렸을 때 demo._pause_menu가 reader=None으로 호출하는 INTER_LINEAR 960x576 프레임에서도 작업대 제목을 안정적으로 인식하도록 좁은 제목 영역(cx-190..cx-16) 4배율 및 5배율/3배율 OCR 보강과 '문하작업대' 오인 표기 허용을 추가해 일시정지 메뉴 오차단을 해소했습니다.",
-  "notes": "v1.1.476 작업대 모달 _pause_menu INTER_LINEAR 오차단 해소"
+  "version": "1.1.477",
+  "release_notes": "좁은 통로·벽 모서리 접촉 시 TravelCost.waypoint() 조향 벡터가 4px 격자 계단으로 소멸하던 문제를 가시선(_clear_line)이 보장되는 범위에서 남은 BFS 거리 기준 크기 보정(min(160, max(dist, total_dist)))으로 해소해 돌출 벽 비관통과 조향 강도 유지를 함께 확보했습니다. 또한 적 0마리 비전투 상태에서 Barrage·Ice-Tipped_Arrows·Escape_Shot 허공 시전 시 기존 공격 공타(whiff)와 동일하게 순수 점수 감점을 적용하도록 보완했습니다(전투·보스 교전 시 면제 유지).",
+  "notes": "v1.1.477 벽 모서리 조향 벡터 크기 유지(비관통)·적 0마리 비전투 허공 스킬 whiff 감점 보완"
 }

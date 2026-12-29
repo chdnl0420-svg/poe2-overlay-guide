@@ -180,8 +180,10 @@ class TravelCost:
         dist = math.hypot(ox, oy)
         if dist < 1e-3:
             return target
-        if dist >= 160.:
-            scale = 160. / dist
+        total_dist = float(self.dist[self.y, self.x])
+        desired = min(160., max(dist, total_dist))
+        if dist != desired:
+            scale = desired / dist
             ox, oy = ox * scale, oy * scale
         return int(round(ox)), int(round(oy))
 

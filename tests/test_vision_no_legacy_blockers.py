@@ -556,7 +556,7 @@ def test_death_banner_without_revive_button_returns_none_not_field(monkeypatch):
     assert reader.read(frame, "combat", "", None, True, True) is None
 
 
-def test_whiff_exempts_first_prep_and_progressive_escape_shot(tmp_path, monkeypatch):
+def test_whiff_penalizes_zero_enemy_non_combat_skills_and_exempts_combat(tmp_path, monkeypatch):
     enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
     frame = np.zeros((576, 960, 3), np.uint8)
     controls = {
@@ -582,6 +582,16 @@ def test_whiff_exempts_first_prep_and_progressive_escape_shot(tmp_path, monkeypa
             sc2 = vision_score_scene.Scene("field", life=1.0, mana=0.92, bars=())
             run.offer(
                 frame, scene=sc2, captured=11.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls
+            )
+            assert run.last_rewards.get("whiff", 0.0) <= -0.15
+
+            sc_fight = vision_score_scene.Scene("field", life=1.0, mana=0.92, bars=((440, 210, 40),))
+            fight_offer = run.offer(
+                frame, scene=sc_fight, captured=12.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls
+            )
+            run.ack(fight_offer, True, 12.05)
+            run.offer(
+                frame, scene=sc2, captured=13.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls
             )
             assert run.last_rewards.get("whiff", 0.0) == 0.0
         finally:
