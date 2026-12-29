@@ -1919,3 +1919,156 @@ def test_review_v11481_confirm_only_isolation_chat_supply_td_npc_leave_and_synth
     lit_5portal[222:238, 342:380] = 18
     lit_5portal[226:234, 346:376] = 220
     assert _safe_device_point(361, 230, ell, blue, lit_5portal) == (361, 230)
+
+
+def test_v11482_wide_clipped_portal_band_ignored_and_transition_atlas_not_occupied(monkeypatch):
+    from play_runtime.vision_atlas_mapping import AtlasObservation
+    from play_runtime.vision_score_scene import Reader, _clipped_portal_ellipses, _portal_avoid_ellipses, _safe_device_point
+
+    top_band = np.full((576, 960, 3), 80, np.uint8)
+    top_band[0:105, :] = (255, 220, 40)
+    top_band[30:95, 200:760] = 18
+    blue = (top_band[:, :, 0].astype(np.int16) - top_band[:, :, 2] > 28) & (top_band[:, :, 0] > 183)
+    mask = blue.astype(np.uint8)
+    assert _clipped_portal_ellipses(top_band, (), blue, mask) == ()
+    assert _portal_avoid_ellipses(top_band, (), blue, mask) == ()
+    assert _safe_device_point(451, 70, (), np.zeros((576, 960), bool), top_band) == (451, 70)
+
+    rd = Reader()
+    fade = np.full((576, 960, 3), 5, np.uint8)
+    fade[9:22, 594:607] = (18, 33, 199)
+    fade[100:130, 140:170] = (200, 180, 90)
+    rd.bind(fade, fade, 1.0)
+    obs_trans = AtlasObservation(zone_kind="hideout", atlas_ui_open=True, atlas_node_selected=True, waystone_inserted=True, inventory_open=False)
+    sc_trans = rd.atlas(fade, obs_trans, None)
+    assert sc_trans is not None and sc_trans.screen == "atlas"
+    assert "occupied" not in sc_trans.signals and "selected" not in sc_trans.signals
+
+    travel_frame = np.full((576, 960, 3), 42, np.uint8)
+    travel_frame[9:22, 594:607] = (18, 33, 199)
+    rd.bind(travel_frame, travel_frame, 2.0)
+    monkeypatch.setattr(rd, "region", lambda *a: [{"text": "이동"}])
+    obs_travel = AtlasObservation(
+        zone_kind="hideout",
+        atlas_ui_open=True,
+        atlas_node_selected=True,
+        waystone_inserted=True,
+        activate_button_point=(0.45, 0.65),
+        inventory_open=False,
+    )
+    sc_travel = rd.atlas(travel_frame, obs_travel, None)
+    assert sc_travel is not None and "travel_only" in sc_travel.signals and "occupied" not in sc_travel.signals
+    rd.close()
+
+
+def test_v11482_tracked_point_follows_shifted_device_and_blocks_portal_drift():
+    from types import SimpleNamespace
+    import cv2
+    from play_runtime.vision_score_scene import Option, tracked_point
+    from play_runtime.vision_session import _score_ui
+
+    rng = np.random.default_rng(482)
+    before = rng.integers(15, 50, (576, 960, 3), np.uint8)
+    plaque = np.full((15, 41, 3), (12, 14, 18), np.uint8)
+    cv2.putText(plaque, "DEVICE", (3, 11), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (215, 200, 165), 1)
+    before[293:308, 249:290] = plaque
+
+    after = rng.integers(15, 50, (576, 960, 3), np.uint8)
+    after[369:384, 225:266] = plaque
+    after[288:316, 255:285] = (240, 190, 20)
+
+    action = Option("click", point=(269, 300), label="device")
+    assert tracked_point(action, before, after) == (245, 376)
+
+    sent = []
+    offer = SimpleNamespace(screen="hideout", action=action)
+    assert _score_ui(
+        offer,
+        {"client": (0, 0, 960, 576)},
+        lambda: None,
+        lambda cmd, params: sent.append((cmd, params)) or {"ok": True},
+        frames=lambda: (before, after),
+    )
+    assert sent == [
+        ("mouse_curve", {"x": 245, "y": 376, "duration": 55}),
+        ("click", {"x": 245, "y": 376, "button": "left", "holdMs": 40, "aimed": True}),
+    ]
+
+    sent.clear()
+    gone = rng.integers(15, 50, (576, 960, 3), np.uint8)
+    gone[288:316, 255:285] = (240, 190, 20)
+    assert tracked_point(action, before, gone) is None
+    assert not _score_ui(
+        offer,
+        {"client": (0, 0, 960, 576)},
+        lambda: None,
+        lambda cmd, params: sent.append((cmd, params)) or {"ok": True},
+        frames=lambda: (before, gone),
+    )
+    assert sent == []
+
+    portal_over = rng.integers(15, 50, (576, 960, 3), np.uint8)
+    portal_over[369:384, 225:266] = plaque
+    portal_over[371:382, 240:251] = (245, 195, 25)
+    assert tracked_point(action, before, portal_over) is None
+
+    top_before = rng.integers(15, 50, (576, 960, 3), np.uint8)
+    top_before[43:58, 300:341] = plaque
+    top_after = rng.integers(15, 50, (576, 960, 3), np.uint8)
+    top_after[32:47, 305:346] = plaque
+    assert tracked_point(Option("click", point=(320, 50), label="device"), top_before, top_after) == (325, 39)
+
+
+def test_v11482_pause_menu_reuses_passed_reader_and_skips_same_frame_recheck(monkeypatch):
+    import inspect
+    import play_runtime.demo_recording as demo
+    import play_runtime.vision_score_scene as scene_mod
+    import play_runtime.vision_session as session_mod
+
+    dlg = np.full((576, 960, 3), 24, np.uint8)
+    dlg[118:248, 390:570] = 28
+    dlg[118, 390:570] = 180
+    dlg[248, 390:570] = 180
+    dlg[258:282, 430:530] = 52
+    dlg[258, 430:530] = 170
+    dlg[282, 430:530] = 170
+
+    RealReader = scene_mod.Reader
+    created = []
+    monkeypatch.setattr(demo, "_ATLAS_OCR_READER", None)
+    monkeypatch.setattr(scene_mod, "Reader", lambda *a, **k: created.append("new") or (_ for _ in ()).throw(AssertionError("second Reader init")))
+
+    class SingleReader:
+        def __init__(self):
+            self.frame = dlg
+            self.original = dlg
+            self.calls = []
+
+        def region(self, frame, box, scale=4.):
+            self.calls.append(box)
+            if box[1] < 245:
+                return [{"text": "정말 파괴하시겠습니까?"}]
+            return [{"text": "취소"}]
+
+    rd = SingleReader()
+    is_pause, dismiss = demo._pause_menu_info(dlg, rd)
+    assert is_pause is True and dismiss == (480, 270)
+    assert created == []
+    assert demo._ATLAS_OCR_READER is None
+    assert len(rd.calls) >= 2
+
+    scene_obj = RealReader.__new__(RealReader)
+    scene_obj.frame = dlg
+    scene_obj.original = dlg
+    scene_calls = []
+    scene_obj.region = lambda frame, box, scale=4.: (
+        scene_calls.append(box) or ([{"text": "정말 파괴하시겠습니까?"}] if box[1] < 245 else [{"text": "취소"}])
+    )
+    out = RealReader._read_scene(scene_obj, dlg, "field", None, None, None)
+    assert out is not None and "pause_dismiss" in out.signals
+    assert created == [] and demo._ATLAS_OCR_READER is None and len(scene_calls) >= 2
+
+    play_src = inspect.getsource(session_mod._play).split("def _play_score_frame():", 1)[1]
+    assert "last_frame is not frame and demo._pause_menu(last_frame, score_run.reader)" in play_src
+    assert play_src.count("demo._pause_menu(") == 3
+    assert "demo._pause_menu(last_frame)" not in play_src

@@ -552,25 +552,27 @@ def _atlas_box_x_bounds(frame, top_y, bottom_y):
     return lx, rx
 
 
-def _atlas_box_ocr_text(frame, top_y, bottom_y, cache=None, bounds=None):
+def _ocr_box_rows(frame, box, reader=None):
     global _ATLAS_OCR_READER
+    if reader is not None:
+        return reader.region(frame, box, 4.)
+    from .vision_score_scene import Reader
+    with _ATLAS_OCR_LOCK:
+        if _ATLAS_OCR_READER is None:
+            _ATLAS_OCR_READER = Reader()
+        return _ATLAS_OCR_READER.region(frame, box, 4.)
+
+
+def _atlas_box_ocr_text(frame, top_y, bottom_y, cache=None, bounds=None, reader=None):
     key = (top_y, bottom_y)
     if cache is not None and key in cache:
         return cache[key]
     bx0, bx1 = bounds if bounds is not None else _atlas_box_x_bounds(frame, top_y, bottom_y)
-    from .vision_score_scene import Reader
-    with _ATLAS_OCR_LOCK:
-        try:
-            if _ATLAS_OCR_READER is None:
-                _ATLAS_OCR_READER = Reader()
-            rows = _ATLAS_OCR_READER.region(
-                frame,
-                (bx0, max(0, top_y - 4), bx1, min(frame.shape[0], bottom_y + 6)),
-                4.,
-            )
-            result = [r.get("text", "") for r in rows]
-        except Exception:
-            result = None
+    try:
+        rows = _ocr_box_rows(frame, (bx0, max(0, top_y - 4), bx1, min(frame.shape[0], bottom_y + 6)), reader)
+        result = [r.get("text", "") for r in rows]
+    except Exception:
+        result = None
     if cache is not None:
         cache[key] = result
     return result
@@ -605,13 +607,13 @@ def _has_tooltip_words(texts):
     return any(w in compact for w in _ATLAS_TOOLTIP_WORDS)
 
 
-def _is_atlas_tooltip_box(frame, down, flat, lines, top, bottom, ocr_cache=None):
+def _is_atlas_tooltip_box(frame, down, flat, lines, top, bottom, ocr_cache=None, reader=None):
     top_y = 118 + top
     bottom_y = 118 + bottom
     if _has_atlas_button_rect(frame, top_y + 1, bottom_y):
         return False
     bounds = _atlas_box_x_bounds(frame, top_y, bottom_y)
-    texts = _atlas_box_ocr_text(frame, top_y, bottom_y, ocr_cache, bounds=bounds)
+    texts = _atlas_box_ocr_text(frame, top_y, bottom_y, ocr_cache, bounds=bounds, reader=reader)
     if texts is None or _has_confirm_words(texts):
         return False
     if _has_tooltip_words(texts):
@@ -619,7 +621,7 @@ def _is_atlas_tooltip_box(frame, down, flat, lines, top, bottom, ocr_cache=None)
     if not _has_top_rim(frame, top_y):
         ext_bot = min(frame.shape[0], bottom_y + 95)
         if not _has_atlas_button_rect(frame, top_y + 1, ext_bot):
-            ext_texts = _atlas_box_ocr_text(frame, top_y, ext_bot, ocr_cache, bounds=bounds)
+            ext_texts = _atlas_box_ocr_text(frame, top_y, ext_bot, ocr_cache, bounds=bounds, reader=reader)
             if ext_texts is not None and not _has_confirm_words(ext_texts) and _has_tooltip_words(ext_texts):
                 return True
         return False
@@ -649,28 +651,23 @@ def _has_pause_forbidden_words(texts):
     return any(w in compact for w in _PAUSE_FORBIDDEN_WORDS)
 
 
-def _button_ocr_text(frame, rect):
-    global _ATLAS_OCR_READER
-    from .vision_score_scene import Reader
+def _button_ocr_text(frame, rect, reader=None):
     x0, y0, x1, y1 = rect
-    with _ATLAS_OCR_LOCK:
-        try:
-            if _ATLAS_OCR_READER is None:
-                _ATLAS_OCR_READER = Reader()
-            rows = _ATLAS_OCR_READER.region(
-                frame,
-                (max(0, x0 - 2), max(0, y0 - 2), min(frame.shape[1], x1 + 2), min(frame.shape[0], y1 + 2)),
-                4.,
-            )
-            return "".join("".join(r.get("text", "").lower().split()) for r in rows)
-        except Exception:
-            return ""
+    try:
+        rows = _ocr_box_rows(
+            frame,
+            (max(0, x0 - 2), max(0, y0 - 2), min(frame.shape[1], x1 + 2), min(frame.shape[0], y1 + 2)),
+            reader,
+        )
+        return "".join("".join(r.get("text", "").lower().split()) for r in rows)
+    except Exception:
+        return ""
 
 
-def _safe_dialog_dismiss_point(frame, top_y, ext_bot):
+def _safe_dialog_dismiss_point(frame, top_y, ext_bot, reader=None):
     rects = _atlas_button_rects(frame, top_y, ext_bot)
     for rect in rects:
-        compact = _button_ocr_text(frame, rect)
+        compact = _button_ocr_text(frame, rect, reader)
         if not compact:
             continue
         if any(w in compact for w in _PAUSE_FORBIDDEN_WORDS) or any(w in compact for w in _PAUSE_CONFIRM_WORDS):
@@ -684,7 +681,7 @@ def _safe_dialog_dismiss_point(frame, top_y, ext_bot):
     return None
 
 
-def _pause_menu_info(frame):
+def _pause_menu_info(frame, reader=None):
     menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
     edges = np.diff(menu, axis=0)
     # Opposite transitions on textured ground must never add up to a line.
@@ -720,18 +717,18 @@ def _pause_menu_info(frame):
                 if not _has_atlas_button_rect(frame, top_y, ext_bot):
                     continue
                 bounds = _atlas_box_x_bounds(frame, top_y, bottom_y)
-                texts = _atlas_box_ocr_text(frame, top_y, bottom_y, ocr_cache, bounds=bounds)
+                texts = _atlas_box_ocr_text(frame, top_y, bottom_y, ocr_cache, bounds=bounds, reader=reader)
                 if texts and _has_pause_forbidden_words(texts):
-                    return True, _safe_dialog_dismiss_point(frame, top_y, ext_bot)
+                    return True, _safe_dialog_dismiss_point(frame, top_y, ext_bot, reader)
     return False, None
 
 
-def _pause_menu(frame):
-    return _pause_menu_info(frame)[0]
+def _pause_menu(frame, reader=None):
+    return _pause_menu_info(frame, reader)[0]
 
 
-def _pause_dismiss_point(frame):
-    return _pause_menu_info(frame)[1]
+def _pause_dismiss_point(frame, reader=None):
+    return _pause_menu_info(frame, reader)[1]
 
 
 def _rearm_count(stable, actions):

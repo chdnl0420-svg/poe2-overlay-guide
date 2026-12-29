@@ -560,9 +560,43 @@ def _action_vector(frame, option, *, completed_map=False):
             *(patch.mean(axis=(0, 1)) / 510. if option.point else (0., 0., 0.))]
 
 
-def tracked_point(action, before, after, scene):
+def tracked_point(action, before, after, scene=None):
     if action.kind != "click" or action.label not in ("device","waypoint","ring","stash","supply_vendor"):
         return None
+    if scene is None:
+        if action.label == "ring" or not action.point:
+            return None
+        if (before is None or after is None or getattr(before, "shape", None) != (576, 960, 3)
+                or getattr(after, "shape", None) != (576, 960, 3)):
+            return None
+        x, y = int(action.point[0]), int(action.point[1])
+        if not (24 <= x < 936 and 20 <= y < 465):
+            return None
+        if before is after:
+            return (x, y)
+        glyph = cv2.cvtColor(before[y - 5:y + 6, x - 12:x + 13], cv2.COLOR_BGR2GRAY)
+        if float(glyph.std()) <= 14.:
+            if float(np.abs(before[y - 5:y + 6, x - 12:x + 13].astype(np.int16)
+                            - after[y - 5:y + 6, x - 12:x + 13].astype(np.int16)).mean()) < 4.:
+                return (x, y)
+            return None
+        sx0, sx1 = max(20, x - 162), min(940, x + 163)
+        sy0, sy1 = max(24, y - 135), min(465, y + 136)
+        if sx1 - sx0 < 25 or sy1 - sy0 < 11:
+            return None
+        search = cv2.cvtColor(after[sy0:sy1, sx0:sx1], cv2.COLOR_BGR2GRAY)
+        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(search, glyph, cv2.TM_CCOEFF_NORMED))
+        if score < .73:
+            return None
+        u, v = int(sx0 + loc[0] + 12), int(sy0 + loc[1] + 5)
+        if not (35 <= u < 925 and 35 <= v < 455) or float(np.hypot(u - x, v - y)) > 200.:
+            return None
+        if action.label == "device":
+            patch = after[max(0, v - 6):v + 7, max(0, u - 6):u + 7]
+            blue = (patch[:, :, 0].astype(np.int16) - patch[:, :, 2] > 28) & (patch[:, :, 0] > 183)
+            if float(blue.mean()) >= .25:
+                return None
+        return (u, v)
     if action.label=="supply_vendor" and "supply_seek_vendor" not in scene.signals:
         return None
     same = [target.point for target in scene.targets if target.name == action.label]
@@ -996,7 +1030,7 @@ def _clipped_portal_ellipses(frame, ellipses, blue, mask):
     clipped = []
     for bx, by, bw, bh, area in cv2.connectedComponentsWithStats(mask)[2][1:]:
         bx, by, bw, bh, area = int(bx), int(by), int(bw), int(bh), int(area)
-        if not (bw >= 24 and bh >= 20 and area >= 140):
+        if not (24 <= bw <= 160 and 20 <= bh <= 180 and 140 <= area <= 20000):
             continue
         if not (by + bh >= 395 or by <= 42 or bx <= 42 or bx + bw >= 918):
             continue
@@ -1523,7 +1557,7 @@ class Reader:
                 probe = AtlasProgress()
                 probe.requested = True
                 observed = probe.panel(self, frame, observed, None, "메뉴 또는 패널")
-                if observed is not None and observed.screen in allowed:
+                if observed is not None and observed.screen in allowed and "unknown_panel" not in observed.signals:
                     return observed.screen
             if kind == "hideout" and private_hub and supply_active:
                 from . import inventory
@@ -1545,11 +1579,7 @@ class Reader:
                         return "vendor"
                 if (observed is None or observed.screen == "hideout") and _dialog_rows(self, frame):
                     return "vendor_dialog"
-            if kind == "hideout" and private_hub and (observed is None or observed.screen == "hideout"):
-                from .vision_waystone_supply import _dialog_rows
-                if _dialog_rows(self, frame):
-                    return "vendor_dialog"
-            if observed is not None and observed.screen in allowed:
+            if observed is not None and observed.screen in allowed and "unknown_panel" not in observed.signals:
                 return observed.screen
             return None
         finally:
@@ -1593,7 +1623,7 @@ class Reader:
                         return Scene("death", (Target("revive", p),))
                 return None
         from . import demo_recording as demo
-        is_pause, dismiss = demo._pause_menu_info(frame)
+        is_pause, dismiss = demo._pause_menu_info(frame, self)
         if is_pause:
             scr = "hideout" if kind == "hideout" else "town" if kind == "town" else "field"
             targets = (Target("close", dismiss),) if dismiss is not None else ()
@@ -1933,21 +1963,33 @@ class Reader:
         return targets
 
     def atlas(self, frame, obs, cursor):
-        if frame is self.frame and not obs.atlas_node_selected and not obs.atlas_nodes:
+        close = _close_button(frame,(592,8,616,26))
+        if frame is self.frame and not getattr(obs, "atlas_nodes", ()) and not obs.atlas_node_selected:
             terrain=cv2.cvtColor(frame[90:440,135:612],cv2.COLOR_BGR2GRAY)
             if np.mean(terrain<9)>.995:
                 return None
+            if not _has_inventory_grid_frame(frame) and np.mean(terrain < 16) > .88:
+                return Scene("atlas", (Target("close", close),) if close else (), signals=("atlas",))
         targets = []
         signals = ["atlas"]
-        if self.frame is frame and not obs.inventory_open and not obs.atlas_node_selected:
-            point=activation_point(frame,(frame.shape[1]*43//100,frame.shape[0]//3))
+        if self.frame is frame and not obs.inventory_open:
+            point = (
+                (_pixel(obs.activate_button_point) if getattr(obs, "activate_button_point", None) else None)
+                or activation_point(frame, (frame.shape[1] * 43 // 100, frame.shape[0] // 3))
+            )
             if point:
-                x,y=point
-                lines=self.region(frame,(x-40,y-13,x+40,y+14),4.)
-                if any("".join(line["text"].split()).lower() in ("이동","travel") for line in lines):
-                    close=_close_button(frame,(592,8,616,26))
-                    return Scene("atlas",(Target("close",close),) if close else (),signals=("atlas","travel_only"))
+                x, y = point
+                lines = self.region(frame, (max(0, x - 40), max(0, y - 13), min(frame.shape[1], x + 40), min(frame.shape[0], y + 14)), 4.)
+                if any("".join(line["text"].split()).lower() in ("이동", "travel") for line in lines):
+                    return Scene("atlas", (Target("close", close),) if close else (), signals=("atlas", "travel_only"))
         if obs.atlas_node_selected:
+            loading_transition = (
+                frame is self.frame and obs.waystone_inserted and not getattr(obs, "atlas_nodes", ())
+                and not _has_inventory_grid_frame(frame)
+                and float((cv2.cvtColor(frame[90:440, 135:612], cv2.COLOR_BGR2GRAY) < 20).mean()) > .75
+            )
+            if loading_transition:
+                return Scene("atlas", (Target("close", close),) if close else (), signals=("atlas",))
             signals.append("selected")
             if getattr(obs,"waystone_slot_point",None) and self.frame is frame:
                 x,y=_pixel(obs.waystone_slot_point)

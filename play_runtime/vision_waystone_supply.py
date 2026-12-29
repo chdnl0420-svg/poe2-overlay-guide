@@ -154,9 +154,11 @@ class WaystoneSupply:
         self._tier = 1
         self.portal_available = False
         self.zone = ""
+        self.hub_zone = ""
         self.last_frame = -math.inf
         self.shop_empty_at = -math.inf
         self.shop_empty_tier = None
+        self._hub_memory = None
         self._reset()
 
     @property
@@ -168,11 +170,14 @@ class WaystoneSupply:
         tier = value if type(value) is int and 1 <= value <= 16 else None
         if tier != self._tier:
             self._tier = tier
+            self._hub_memory = None
             self._reset()
 
-    def _reset(self, *, keep_bag=False):
+    def _reset(self, *, keep_bag=False, keep_hub=False):
         self.closing_shop = False
-        self.stash_at = self.device_at = -math.inf
+        if not keep_hub:
+            self.stash_at = self.device_at = -math.inf
+            self.hub_zone = ""
         self.stash_seen = self.device_seen = self.received = 0
         self.quote = None
         self.armed_at = -math.inf
@@ -184,11 +189,34 @@ class WaystoneSupply:
         self.stash_tab_offer = self.stash_tab_ack = None
         self.seen_shop_tiers = {}
         self.slot_occupied = False
-        if not keep_bag:
+        if not keep_bag and not keep_hub:
             self.bag_readings = {}
             self.shop_empty_at = -math.inf
             self.shop_empty_tier = None
+        elif not keep_bag:
+            self.bag_readings = {}
         self._unsent_receipt = None
+
+    def _save_hub_memory(self):
+        hub = self.zone or self.hub_zone
+        if hub and hub.startswith("Hideout") and self.tier is not None and (
+                self.stash_at >= 0 or self.device_at >= 0 or self.shop_empty_at >= 0):
+            self._hub_memory = (hub, self.tier, self.stash_at, self.device_at, self.shop_empty_at, self.shop_empty_tier, self.last_frame)
+
+    def _restore_hub_memory(self, zone, captured):
+        mem = self._hub_memory
+        if not mem or mem[0] != zone or mem[1] != self.tier:
+            return
+        _, _, stash_at, device_at, shop_empty_at, shop_empty_tier, saved_at = mem
+        if not math.isfinite(captured) or captured - max(stash_at, shop_empty_at, saved_at) > 180.:
+            self._hub_memory = None
+            return
+        self.hub_zone = zone
+        self.stash_at = stash_at
+        self.device_at = device_at
+        self.shop_empty_at = shop_empty_at
+        self.shop_empty_tier = shop_empty_tier
+        self._hub_memory = None
 
     def shop_empty(self, captured):
         return self.shop_empty_tier == self.tier and 0 <= captured - self.shop_empty_at <= 180.
@@ -212,12 +240,19 @@ class WaystoneSupply:
         if not math.isfinite(captured) or captured <= self.last_frame:
             return ()
         if zone != self.zone:
-            self._reset()
+            same_hub = bool(zone and zone.startswith("Hideout") and self.hub_zone == zone)
+            if not same_hub:
+                self._save_hub_memory()
+            self._reset(keep_bag=same_hub, keep_hub=same_hub)
             self.zone = zone
+            if zone and zone.startswith("Hideout"):
+                self.hub_zone = zone
         elif captured-self.last_frame > 3.:
             self.stash_seen = self.device_seen = self.received = self.shop_empty_seen = 0
             self.quote = None
         self.last_frame = captured
+        if zone and zone.startswith("Hideout") and not self.hub_zone:
+            self.hub_zone = zone
         if self.shop_empty_at >= 0 and (captured - self.shop_empty_at > 180. or self.shop_empty_tier != self.tier):
             self.shop_empty_at = -math.inf
             self.shop_empty_tier = None
@@ -748,10 +783,21 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             detail not in ("","메뉴 또는 패널","NPC 대화","채팅 입력창") or frame is not reader.frame or reader.original is None):
         supply.quote = None
         supply.armed_at = -math.inf
-        if private_hub is not True or zone != supply.zone:
-            supply._reset()
-            supply.zone = ""
+        if (supply.tier is not None and need_supply
+                and not (private_hub is True and zone and zone.startswith("Hideout") and supply.hub_zone and zone != supply.hub_zone)):
+            supply._save_hub_memory()
+        else:
+            supply._hub_memory = None
+        supply._reset()
+        supply.zone = ""
         return None if chat else scene
+    if not need_supply and not supply.closing_shop and not supply.pending:
+        supply._hub_memory = None
+    elif supply._hub_memory is not None:
+        if supply._hub_memory[0] != zone:
+            supply._hub_memory = None
+        else:
+            supply._restore_hub_memory(zone, captured)
     screen = scene.screen if scene is not None else ""
     if (screen == "stash" and "non_personal_stash" in scene.signals) or (scene is not None and ("workbench_modal" in scene.signals or "pause_dismiss" in scene.signals)):
         supply.quote = None
@@ -812,6 +858,9 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
     if (supply.portal_available or not need_supply) and not supply.pending:
         supply.quote = None
         supply.armed_at = -math.inf
+        if not need_supply:
+            supply._reset()
+            supply.zone = ""
         dialog = leave_dialog()
         return dialog if dialog is not None else scene
     if screen == "atlas":

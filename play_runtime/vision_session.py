@@ -3967,11 +3967,21 @@ def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto=None
 
 
 def _score_ui(offer, shot, view, send, *, frames=None):
-    from .vision_score_scene import options
+    from .vision_score_scene import options, tracked_point
     action = offer.action
     point = action.point
     if action.kind not in ("click", "hover", "transfer") or not point:
         return False
+    if frames is not None and action.kind == "click" and action.label in ("device", "waypoint", "stash", "supply_vendor"):
+        pair = frames()
+        if pair is None:
+            return False
+        before, after = pair
+        if before is not None and after is not None:
+            tracked = tracked_point(action, before, after)
+            if tracked is None:
+                return False
+            point = tracked
     verify_spend = action.label in ("buy_t1", "atlas_allocate")
 
     def visible():
@@ -5287,7 +5297,7 @@ def _play(
                         score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect), current["captureStart"])
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
-                        if demo._pause_menu(last_frame) and not dismissing_pause:
+                        if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
                             rejection = "unsafe_screen"
                             return None
                         safety_detail = _score_frame_safety(last_frame)
@@ -5315,7 +5325,7 @@ def _play(
                         if rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
                             rejection = "stale"
                             return False
-                        if demo._pause_menu(last_frame) and not dismissing_pause:
+                        if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
                             rejection = "unsafe_screen"
                             return False
                         detail = _score_frame_safety(last_frame)
@@ -5343,7 +5353,7 @@ def _play(
                             rejection = "stale"
                             return {"ok": False, "vetoed": "stale"}
                         verify_worker_and_read_seq(require_unchanged=True)
-                        if demo._pause_menu(last_frame) and not dismissing_pause:
+                        if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
                             rejection = "unsafe_screen"
                             return {"ok": False, "vetoed": "unsafe_screen"}
                         safety_detail = _score_frame_safety(last_frame)
@@ -5406,7 +5416,7 @@ def _play(
                             if choice.kind == "wait":
                                 acked = not _actions_holding(actions)
                             else:
-                                acked = _score_ui(selected, shot, view, send, frames=lambda: (frame,last_frame))
+                                acked = _score_ui(selected, shot, view, send, frames=lambda: (frame, last_frame) if fresh() is not None else None)
                                 if acked and choice.label == "ring" and scene.screen == "hideout":
                                     perf_hideout_portal_acked = True
                         elif choice.keys == ("flask",):

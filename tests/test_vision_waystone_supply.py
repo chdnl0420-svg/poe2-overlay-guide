@@ -1265,3 +1265,52 @@ def test_real_v477_r2_dialog_exposes_leave_close_and_live_policy_selects_close_w
         assert mod._dialog_rows(reader, fr_r0) == ()
 
 
+def test_v11482_preserves_empty_stash_memory_across_stale_portal_return_and_resets_when_supplied_or_hub_changed(tmp_path):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_waystone_supply as mod
+    from play_runtime.vision_score_scene import Scene
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    reader = SimpleNamespace(frame=frame, original=frame, region=lambda *a: [])
+    supply = WaystoneSupply(tmp_path)
+    supply.tier = 1
+    floor = Scene("hideout", (), inventory_closed=True)
+
+    supply.observe("stash", ZONE, 10.0, bag_t1=0, stash_t1=0, map_tab_active=True)
+    supply.observe("atlas", ZONE, 12.0, slot_empty=True)
+    assert supply.stash_at == 10.0 and supply.device_at == 12.0
+
+    mod.observe_supply_scene(supply, reader, frame, Scene("field", ()), None, "", False, "MapWaywardIsle:999", 20.0, need_supply=True)
+    assert supply.stash_at < 0 and supply.device_at < 0 and supply.zone == ""
+
+    mod.observe_supply_scene(supply, reader, frame, floor, None, "", True, ZONE, 40.0, need_supply=True)
+    back = mod.observe_supply_scene(supply, reader, frame, floor, None, "", True, ZONE, 41.0, need_supply=True)
+    assert supply.stash_at == 10.0 and supply.device_at == 12.0 and "supply_seek_vendor" in back.signals
+
+    mod.observe_supply_scene(supply, reader, frame, Scene("field", ()), None, "", False, "MapCliffside:111", 50.0, need_supply=False)
+    assert supply.stash_at < 0 and supply.device_at < 0 and supply.hub_zone == ""
+    mod.observe_supply_scene(supply, reader, frame, floor, None, "", True, ZONE, 55.0, need_supply=True)
+    back_after_supplied = mod.observe_supply_scene(supply, reader, frame, floor, None, "", True, ZONE, 56.0, need_supply=True)
+    assert supply.stash_at < 0 and "supply_seek_vendor" not in back_after_supplied.signals
+
+    supply.observe("stash", ZONE, 60.0, bag_t1=0, stash_t1=0, map_tab_active=True)
+    mod.observe_supply_scene(supply, reader, frame, floor, None, "", True, "HideoutAlpine:2", 70.0, need_supply=True)
+    assert supply.stash_at < 0 and supply.hub_zone != ZONE
+
+    e2e = WaystoneSupply(tmp_path / "e2e_score_observe")
+    e2e.tier = 1
+    e2e.observe("stash", ZONE, 100.0, bag_t1=0, stash_t1=0, map_tab_active=True)
+    e2e.observe("atlas", ZONE, 102.0, slot_empty=True)
+    e2e.observe("", "MapWaywardIsle:888", 110.0)
+    assert e2e.stash_at < 0 and e2e.device_at < 0
+    e2e.observe("", ZONE, 120.0)
+    resumed = mod.observe_supply_scene(e2e, reader, frame, floor, None, "", True, ZONE, 121.0, need_supply=True)
+    assert e2e.stash_at == 100.0 and e2e.device_at == 102.0 and "supply_seek_vendor" in resumed.signals
+
+    mod.observe_supply_scene(e2e, reader, frame, floor, None, "로딩 중", True, ZONE, 125.0, need_supply=True)
+    assert e2e._hub_memory is not None and e2e._hub_memory[0] == ZONE and e2e._hub_memory[1] == 1
+    e2e.tier = 2
+    assert e2e._hub_memory is None
+
+
