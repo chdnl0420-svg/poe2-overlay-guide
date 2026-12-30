@@ -3836,6 +3836,31 @@ def _vision_hold_labels(params, bindings):
     return labels
 
 
+_CLICK_BUTTON_BINDINGS = {
+    "left": (1, "mouse_left"),
+    "right": (2, "mouse_right"),
+    "middle": (4, "mouse_middle"),
+    "x1": (5, "skill_2"),
+    "x2": (6, "mouse_x2"),
+}
+
+
+def _sent_command_labels(command, params, choice, bindings):
+    if command == "vision_hold":
+        return _vision_hold_labels(params, bindings)
+    if command == "click":
+        button = params.get("button") if isinstance(params, dict) else None
+        vk, default_label = _CLICK_BUTTON_BINDINGS.get(button or "left", (1, "mouse_left"))
+        bound_label = bindings.get(vk) if isinstance(bindings, dict) else None
+        return [bound_label if isinstance(bound_label, str) and bound_label else default_label]
+    if command == "press_key":
+        return list(getattr(choice, "keys", ()) or ())
+    if command in ("game_panel", "market_text"):
+        label = getattr(choice, "label", "") or command
+        return [label]
+    return []
+
+
 def _sustained_step_fn(actions):
     if actions is None:
         return None
@@ -5704,10 +5729,7 @@ def _play(
                                 "error", "skipped", "redirected", "vetoed", "dropped", "stale", "interrupted")):
                             rejection = "worker_rejected"
                             return {"ok": False, "vetoed": "worker_rejected"}
-                        labels = (_vision_hold_labels(params, bindings) if command == "vision_hold" else
-                                  ["skill_2"] if m4 else ["mouse_left"] if command == "click" else
-                                  list(choice.keys) if command == "press_key" else
-                                  [choice.label or command] if command in ("game_panel", "market_text") else [])
+                        labels = _sent_command_labels(command, params, choice, bindings)
                         if command != "mouse_curve":
                             sent.extend(labels)
                         diag.record_input(command, labels=labels, duration_ms=(at - begin) * 1000.)
