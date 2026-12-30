@@ -754,7 +754,7 @@ def map_complete(lines):
 
 
 def _tooltip_level(text):
-    match = re.fullmatch(r"[^\w\d]{0,2}(?:[가-힣]?스터레벨|monsterlevel)[:：](\d{2})", "".join(text.lower().split()))
+    match = re.fullmatch(r"(?:[^\w\d]|_){0,3}(?:[가-힣]?스터레[벨별]|monsterlevel)[:：](\d{2})", "".join(text.lower().split()))
     return int(match[1]) if match else None
 
 
@@ -2014,9 +2014,22 @@ class Reader:
             native = self.region(frame, header_box, 2.)
             native_titles = [r for r in native if title_pattern.search(r["text"])
                              or _tooltip_tier_hint(r["text"]) is not None]
-            if len(native_titles) != 1 or strict_waystone_level(native,tier) != level:
+            if len(native_titles) != 1:
                 return 0
-            return tier
+            if strict_waystone_level(native,tier) == level:
+                return tier
+            if (waystone_tier([r["text"] for r in native_titles]) != tier
+                    or any(_tooltip_level(r["text"]) not in (None, level) for r in native)
+                    or not any(re.search(r"(?:[가-힣]?\s*스터\s*레[벨별]|monster\s*level)", r["text"], re.I) for r in native)):
+                return 0
+            level_rows = [r for r in rows if _tooltip_level(r["text"]) == level]
+            if len(level_rows) != 1:
+                return 0
+            row_y = header_box[1] + level_rows[0]["y"]
+            row_box = (header_box[0], max(header_box[1], row_y - 3), header_box[2],
+                       min(header_box[3], row_y + level_rows[0]["h"] + 3))
+            row = [r["text"] for r in self.region(frame, row_box, 2.)]
+            return tier if strict_waystone_level([native_titles[0]["text"], *row], tier) == level else 0
         if tier or frame is not self.frame:
             return tier
         header=titles[0]
@@ -2038,9 +2051,10 @@ class Reader:
         cy=header_box[1]+header["y"]+round(header["h"]/2)
         raw=self.original
         sx,sy=raw.shape[1]/960.,raw.shape[0]/576.
-        if cy+30>=y or cx<77 or cx+77>=960:
+        x0,x1 = max(0, cx - 77), min(960, cx + 77)
+        if cy+30>=y or x1 - x0 < 80:
             return 0
-        level=raw[round((cy+8)*sy):round((cy+30)*sy),round((cx-77)*sx):round((cx+77)*sx)]
+        level=raw[round((cy+8)*sy):round((cy+30)*sy),round(x0*sx):round(x1*sx)]
         mask=cv2.inRange(level,(83,83,83),(255,255,255))
         text=self.read_text(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),1.)
         return 1 if waystone_tier(lines+[row["text"] for row in text]) == 1 else 0

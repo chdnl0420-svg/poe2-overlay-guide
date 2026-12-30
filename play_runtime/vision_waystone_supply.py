@@ -92,12 +92,16 @@ def stash_tier_counts(raw, reader=None):
     return counts
 
 
+def _tier_slot_point(tier):
+    row, col = divmod(tier - 1, 8)
+    x, y = 48 + round(87.8 * col), 172 + 81 * row
+    return (round((x + 61) * 960 / 2560), round((y + 55) * 576 / 1351))
+
+
 def stash_tier_slot(raw,tier,reader=None,cursor=None):
     if type(tier) is not int or not 1 <= tier <= 16 or not _stash_anchors(raw):
         return None
-    row,col = divmod(tier-1,8)
-    x,y = 48+round(87.8*col),172+81*row
-    point = (round((x+61)*960/2560),round((y+55)*576/1351))
+    point = _tier_slot_point(tier)
     count = _stash_slot_count(raw, tier, reader)
     selected = None
     if reader is not None and cursor and count:
@@ -182,6 +186,7 @@ class WaystoneSupply:
         self.shop_empty_at = -math.inf
         self.shop_empty_tier = None
         self.stash_counts = None
+        self._stash_slot_cache = None
         self.bag_count = None
         self._hub_memory = None
         self._reset()
@@ -196,6 +201,7 @@ class WaystoneSupply:
         if tier != self._tier:
             self._tier = tier
             self.stash_counts = None
+            self._stash_slot_cache = None
             self.bag_count = None
             self._hub_memory = None
             self._reset()
@@ -205,6 +211,7 @@ class WaystoneSupply:
         if not keep_hub:
             self.stash_at = self.device_at = -math.inf
             self.hub_zone = ""
+            self._stash_slot_cache = None
         self.stash_seen = self.device_seen = self.received = 0
         self.quote = None
         self.armed_at = -math.inf
@@ -944,16 +951,23 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
                          else None)
         slot = stash_tier_slot(reader.original,supply.tier,reader,cursor)
         counts = cached_counts
-        if slot is None and counts is None:
+        if slot is not None and slot[1] is not None:
+            supply._stash_slot_cache = (zone, supply.tier, captured, slot[1])
+        elif slot is None and counts is None:
             counts = stash_tier_counts(reader.original, reader)
             if counts is not None:
                 supply.stash_counts = (zone, captured, counts)
+        cached_slot = (supply._stash_slot_cache[3]
+                       if (supply._stash_slot_cache
+                           and supply._stash_slot_cache[:2] == (zone, supply.tier)
+                           and 0 <= captured - supply._stash_slot_cache[2] <= 30.)
+                       else None)
         if slot is not None or counts is not None or _stash_anchors(reader.original):
             base_targets = tuple(
                 t for t in base_targets
                 if not (t.name == "tab" and isinstance(getattr(t, "point", None), (tuple, list)) and len(t.point) >= 2 and t.point[0] >= 310)
             )
-        count = slot[1] if slot else (counts.get(supply.tier) if counts else stash_t1_count(reader.original) if supply.tier == 1 else None)
+        count = slot[1] if slot else (counts.get(supply.tier) if counts else cached_slot if cached_slot is not None else stash_t1_count(reader.original) if supply.tier == 1 else None)
         if (count is None and "bag_unmarked" in scene.signals and "stock" not in scene.signals
                 and not any(t.name in ("tab","unread","stone") for t in base_targets)
                 and not _stash_contents(reader)):
@@ -964,15 +978,18 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
             if bag:
                 return _with_bag_marked(replace(scene,targets=base_targets))
             clean_scene = _without_bag_marked(scene, bag)
-            point = slot[0]
+            point = slot[0] if slot else _tier_slot_point(supply.tier)
+            if slot and slot[2]:
+                supply.stash_tab_ack = (zone, supply.tier, captured)
             acknowledged = supply.stash_tab_ack
-            if slot[2] or (acknowledged and acknowledged[:2] == (zone,supply.tier) and 0 <= captured-acknowledged[2] <= 20.):
+            if (slot and slot[2]) or (acknowledged and acknowledged[:2] == (zone,supply.tier) and 0 <= captured-acknowledged[2] <= 20.):
                 if bag is None and bag_points:
                     return replace(clean_scene,targets=with_options(Target("unread",p) for p in bag_points),
                                    signals=clean_scene.signals+("supply_stock_available",))
                 cells = _stash_contents(reader)
                 for cell in cells:
-                    if cursor and max(abs(a-b) for a,b in zip(cursor,cell)) <= 5 and reader.item_tier(frame,cell)==supply.tier:
+                    if cursor and max(abs(a-b) for a,b in zip(cursor,cell)) <= 7 and (
+                            reader.item_tier(frame,cell)==supply.tier or reader.item_tier(frame,cursor)==supply.tier):
                         return replace(clean_scene,targets=with_options((Target("stone",cell),) if bag == 0 else ()),
                                        signals=clean_scene.signals+(f"supply_selected_tier_{supply.tier}","stock"))
                 if cells:
@@ -1115,12 +1132,18 @@ def observe_supply_scene(supply,reader,frame,scene,cursor,detail,private_hub,zon
                 targets = (*targets, Target("close", close_pt))
         signals = (f"supply_lower_tier_{lower}",) if lower else ()
         if not lower and supply.shop_empty(captured):
+            signals += (("supply_empty_t1",) if supply.tier == 1 else ()) + ("supply_empty_tier",)
             sc = supply.stash_counts[2] if (supply.stash_counts and supply.stash_counts[0] == zone and 0 <= captured - supply.stash_counts[1] <= 180.) else None
             if sc is not None:
                 bag_tiers = {v for _, v in supply.bag_readings.values() if type(v) is int and v >= 1}
                 alt = _best_fallback_tier(supply.tier, stash_counts=sc, bag_tiers=bag_tiers)
                 if alt is not None:
                     signals += (f"supply_available_tier_{alt}",)
+        elif not lower:
+            if stalled and not any(t.name == "buy_t1" for t in targets):
+                signals += ("supply_shop_stalled",)
+            elif not supply.pending and not items and not stalled:
+                signals += ("supply_shop_pending",)
         return Scene("vendor",targets,signals=signals)
     if screen == "hideout" or screen == "vendor_dialog" or scene is None:
         rows = _dialog_rows(reader,frame)

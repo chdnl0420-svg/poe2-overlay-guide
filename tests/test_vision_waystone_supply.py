@@ -1574,3 +1574,80 @@ def test_v11484_review_fixes_strip_false_bag_marked_guard_fallback_cache_and_res
     assert book.desired_tier == 1 and book.shortage_from is None
 
 
+def test_v11497_t2_tooltip_level_ocr_stash_occlusion_and_vendor_signals(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import vision_score_scene as sc
+    from play_runtime import vision_waystone_supply as mod
+    from tests.test_vision_score_stash import stash_frame
+
+    assert sc._tooltip_level(": -몬스터 레별:66") == 66
+    assert sc._tooltip_level("_몬스터 레별:66") == 66
+    assert sc._tooltip_level("아이템 레벨: 66") is None
+
+    f = stash_frame()
+    f[66, 12:265] = 108
+    f[72:82, 98:155:2] = 157
+    r = sc.Reader()
+    r.desired_tier = 2
+    r.bind(f, np.zeros((1351, 2560, 3), np.uint8))
+
+    def fake_region(_frame, box, scale):
+        if scale == 4.0:
+            return [
+                {"text": "경로석 (2등급) - 회피", "x": 80, "y": 6, "w": 102, "h": 14},
+                {"text": ": -몬스터 레별:66", "x": 78, "y": 33, "w": 86, "h": 11},
+            ]
+        if box[3] - box[1] < 25:
+            return [{"text": ": -몬스터 레별:66", "x": 78, "y": 3, "w": 86, "h": 11}]
+        return [
+            {"text": "경로석 (2등급) - 회피", "x": 80, "y": 7, "w": 101, "h": 14},
+            {"text": "_몬스터 레별구6", "x": 86, "y": 33, "w": 78, "h": 11},
+        ]
+
+    monkeypatch.setattr(r, "region", fake_region)
+    assert r.item_tier(f, (31, 247)) == 2
+
+    supply = WaystoneSupply(tmp_path)
+    supply.zone = ZONE
+    supply.tier = 2
+    occluded = [False]
+    monkeypatch.setattr(mod, "stash_tier_slot", lambda *a: None if occluded[0] else ((74, 97), 1, True))
+    monkeypatch.setattr(mod, "stash_tier_counts", lambda *a: None if occluded[0] else {1: 0, 2: 1})
+    monkeypatch.setattr(mod, "_stash_anchors", lambda *a: not occluded[0])
+    monkeypatch.setattr(mod, "_stash_contents", lambda *a: ((31, 195),))
+    monkeypatch.setattr(mod, "_bag_stock", lambda *a: (0, 50, ()))
+    stash_reader = SimpleNamespace(
+        frame=f,
+        original=f,
+        item_tier=lambda _f, pt: 2 if max(abs(pt[0] - 31), abs(pt[1] - 195)) <= 7 else 0,
+        region=lambda *a: [],
+    )
+    base_stash = sc.Scene("stash", (sc.Target("close", (294, 35)), sc.Target("unread", (31, 195))), signals=("personal", "bag_unmarked", "stock"))
+    first = mod.observe_supply_scene(supply, stash_reader, f, base_stash, None, "", True, ZONE, 10.0)
+    assert "supply_stock_available" in first.signals
+    occluded[0] = True
+    second = mod.observe_supply_scene(supply, stash_reader, f, base_stash, (36, 196), "", True, ZONE, 11.2)
+    assert sc.Target("stone", (31, 195)) in second.targets
+    assert "supply_selected_tier_2" in second.signals
+
+    vf = np.zeros((576, 960, 3), np.uint8)
+    vf[99:112, 469:482] = (35, 35, 180)
+    v_reader = SimpleNamespace(frame=vf, original=vf, item_tier=lambda *a: 1, region=lambda *a: [])
+    v_supply = WaystoneSupply(tmp_path / "vendor")
+    v_supply.zone = ZONE
+    v_supply.device_at = 0.5
+    v_supply.stash_at = 1.0
+    v_supply.dialog_at = 1.8
+    v_supply.last_frame = 1.8
+    v_supply.shop_opened(ZONE, 2.0)
+    monkeypatch.setattr(mod, "_combined_shop", lambda *a, **kw: True)
+    monkeypatch.setattr(mod, "_vendor_stock", lambda *a, **kw: ())
+    monkeypatch.setattr(mod, "_bag_gold", lambda *a: 10000)
+    fade = mod.observe_supply_scene(v_supply, v_reader, vf, sc.Scene("vendor"), None, "", True, ZONE, 2.2)
+    assert "supply_shop_pending" in fade.signals and sc.Target("close", (475, 105)) in fade.targets
+    sold = mod.observe_supply_scene(v_supply, v_reader, vf, sc.Scene("vendor"), None, "", True, ZONE, 2.9)
+    assert "supply_empty_tier" in sold.signals and "supply_empty_t1" in sold.signals
+
+
+

@@ -1,5 +1,5 @@
 {
-  "version": "1.1.496",
-  "release_notes": "아틀라스 미확인(unread) 및 로딩 직후(selected) 조기 닫기 감점·활성화 버튼 폴백, 은신처 원거리 지도 장치 복귀 벡터 보강, stale_portal 오진입 차단·감점을 적용했습니다. 아틀라스에서 경로석 삽입 후 activate 버튼 인식 실패 시 obs.activate_button_point를 폴백으로 연결하고, unread/로딩 상태에서 click/close 이탈 시 setup_lost(-2.25)와 interface_waste(-1.85)를 부여합니다. 또한 은신처 북쪽 구석 이탈 시 넓은 미니맵 크롭과 포탈 링 중심(portal_group_offset)으로 지도 장치 복귀 벡터를 유지하고, _safe_device_point가 포탈 링 주변 38px을 회피하며 stale_portal 상태에서 device 오클릭으로 기존 필드에 재진입할 경우 repeat_map(-2.75)을 부과합니다.",
-  "notes": "v1.1.496 아틀라스 조기 닫기 감점·activate 폴백 + 은신처 지도 장치 원거리 복귀 + stale_portal 오진입 차단"
+  "version": "1.1.497",
+  "release_notes": "개인 보관함 2등급 이상 경로석 툴팁 인식·가림 캐시 보존 및 보관함·도리아니 상점 조기 닫기 감점을 적용했습니다. _tooltip_level과 item_tier가 EasyOCR '몬스터 레별' 오인식 및 2x 숫자 뭉개짐을 안정적으로 보정하고, 툴팁이 상단 등급 칸을 가려도 단일 등급 수량·선택 탭 캐시와 <=7px 커서 판정을 유지합니다. 또한 도리아니 상점 로딩 대기(supply_shop_pending)와 품절(supply_empty_tier) 신호를 구분하고, 재고·구매 가능 아이템이 남아 있는데 창을 닫아 이탈하면 결과 기반으로 setup_lost(-2.25)와 interface_waste(-1.85) 감점 및 reward_net 양수 억제를 적용합니다.",
+  "notes": "v1.1.497 보관함 2등급 경로석 툴팁·가림 캐시 보완 + 도리아니 상점 로딩 구분 + 조기 닫기 감점"
 }

@@ -5230,3 +5230,85 @@ def test_v11496_stale_portal_device_field_entry_charges_repeat_map(tmp_path, mon
     run.close()
 
 
+def test_v11497_premature_stash_and_vendor_close_penalized_and_suppressed(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    class FakeRewardNet:
+        def predict(self, *args):
+            return 0.85, 0.1, np.zeros(4, np.float32)
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    next_frame = frame.copy()
+    next_frame[0, 0] = 7
+
+    def run_close(scene, next_scene, monkeypatch_tag):
+        run = ScoreRun(tmp_path / monkeypatch_tag, FakeEncoder(), monkeypatch_tag)
+        run.reward_net = FakeRewardNet()
+        hub = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+        run.book.kind = "hideout"
+        opts = options(scene, ())
+        close_idx = next(i for i, o in enumerate(opts) if o.label == "close")
+        monkeypatch.setattr(run.policy, "choose", lambda *a: close_idx)
+        off = run.offer(frame, scene=scene, captured=10.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(off, True, 10.02)
+        monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+        run.offer(next_frame, scene=next_scene, captured=10.8, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        rewards = dict(run.last_rewards)
+        resolved = run.resolved
+        run.close()
+        return rewards, resolved
+
+    hideout = Scene("hideout", (Target("stash", (308, 278)),), inventory_closed=True)
+    vdialog = Scene("vendor_dialog", (Target("supply_shop", (527, 504)),))
+
+    r1, res1 = run_close(
+        Scene("stash", (Target("close", (294, 35)), Target("unread", (31, 195))), signals=("personal", "bag_unmarked", "stock", "supply_stock_available")),
+        hideout,
+        "stash_unread",
+    )
+    assert r1.get("interface_waste", 0.) <= -1.85 and r1.get("reward_net") == 0.0 and res1 is None
+
+    r2, res2 = run_close(
+        Scene("stash", (Target("close", (294, 35)), Target("stone", (31, 195))), signals=("personal", "bag_unmarked", "stock", "supply_selected_tier_2")),
+        hideout,
+        "stash_stone",
+    )
+    assert r2.get("setup_lost", 0.) <= -2.25 and r2.get("interface_waste", 0.) <= -1.85 and r2.get("reward_net") == 0.0 and res2 is None
+
+    r3, _ = run_close(
+        Scene("stash", (Target("close", (294, 35)),), signals=("personal", "bag_unmarked", "supply_empty_t1", "supply_empty_tier")),
+        hideout,
+        "stash_empty",
+    )
+    assert "interface_waste" not in r3 and "setup_lost" not in r3 and r3.get("reward_net", 0.) > 0.
+
+    r4, res4 = run_close(
+        Scene("vendor", (Target("close", (475, 105)),), signals=("supply_shop_pending",)),
+        vdialog,
+        "vendor_pending",
+    )
+    assert r4.get("interface_waste", 0.) <= -1.85 and r4.get("reward_net") == 0.0 and res4 is None
+
+    r5, res5 = run_close(
+        Scene("vendor", (Target("close", (475, 105)), Target("buy_t1", (188, 189))), signals=()),
+        vdialog,
+        "vendor_buy",
+    )
+    assert r5.get("setup_lost", 0.) <= -2.25 and r5.get("interface_waste", 0.) <= -1.85 and r5.get("reward_net") == 0.0 and res5 is None
+
+    r6, _ = run_close(
+        Scene("vendor", (Target("close", (475, 105)),), signals=("supply_empty_t1", "supply_empty_tier")),
+        vdialog,
+        "vendor_empty",
+    )
+    assert "interface_waste" not in r6 and "setup_lost" not in r6 and r6.get("reward_net", 0.) > 0.
+
+    r7, _ = run_close(
+        Scene("stash", (Target("close", (294, 35)), Target("stone", (31, 195))), signals=("personal", "bag_unmarked", "stock")),
+        Scene("stash", (Target("close", (294, 35)), Target("stone", (31, 195))), signals=("personal", "bag_unmarked", "stock")),
+        "stash_still_open",
+    )
+    assert "setup_lost" not in r7 and "interface_waste" not in r7
+
+
+

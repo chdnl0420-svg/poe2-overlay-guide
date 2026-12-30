@@ -597,6 +597,7 @@ class ScoreRun:
             self.ui_actions["supplied"] = (offer,now,None)
             self.refill_seen = 0
             self.supply.stash_counts = None
+            self.supply._stash_slot_cache = None
         if (offer.screen=="field" and offer.action.kind=="click" and offer.action.label=="button"
                 and "button" in offer.targets and "ring" not in offer.targets and offer.zone not in self.book.portals):
             previous,self._last_opener=self._last_opener,(offer.zone,now)
@@ -607,6 +608,7 @@ class ScoreRun:
                 self._portal_cancel_penalized = None
         if offer.screen=="vendor" and offer.action.kind=="transfer" and offer.action.label=="buy_t1":
             self.ui_actions["purchase"]=(offer,now,None)
+            self.supply._stash_slot_cache = None
         if offer.action.label == "ring" and offer.screen == "field":
             self.ui_actions["early_exit"] = (offer,now,None)
         if offer.action.label == "ring" and offer.screen == "hideout":
@@ -636,6 +638,7 @@ class ScoreRun:
             self._receipt_empty_frames = 0
             self.supply.stash_counts = None
             self.activation = (offer.zone, now, 0)
+            self.supply._stash_slot_cache = None
             if self._activation_inserted == offer.zone:
                 extra = tuple(k for k in ("inserted", f"slot_tier_{self.book.desired_tier}")
                               if k not in offer.signals)
@@ -1895,6 +1898,7 @@ class ScoreRun:
         if self.activation_confirmed(scene, zone, captured):
             self._dead_portal_zone = ""
             self.supply.stash_counts = None
+            self.supply._stash_slot_cache = None
             signals.add("activated")
             if self._activation_inserted == zone and zone == self.book.private_hub:
                 signals.update(("inserted", "occupied", f"slot_tier_{self.book.desired_tier}"))
@@ -2315,9 +2319,28 @@ class ScoreRun:
                         elif first_tab and scene.screen == "stash":
                             self.rewards["stash_tab"] = 0.12
                     elif (previous.action.kind == "click" and previous.action.label == "close"
-                            and "stock" not in previous.signals and "tab" in previous.targets
-                            and not self._stash_checked_tabs
+                            and scene.screen != "stash"
+                            and {"supply_empty_t1", "supply_empty_tier"}.isdisjoint(previous.signals)
                             and not any(s.startswith("supply_available_tier_") for s in previous.signals)):
+                        if "stone" in previous.targets:
+                            self.rewards["setup_lost"] = min(self.rewards.get("setup_lost", 0.), -2.25)
+                            self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
+                        elif ({"supply_stock_available", "supply_select_tier"}.intersection(previous.signals)
+                              or "unread" in previous.targets
+                              or ("stock" not in previous.signals and "tab" in previous.targets
+                                  and not self._stash_checked_tabs)):
+                            self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
+                if (previous.screen == "vendor" and scene.screen != "vendor" and not self.book.supplied
+                        and not self.supply.closing_shop and "purchase_verified" not in previous.signals
+                        and previous.action.kind == "click" and previous.action.label == "close"
+                        and {"supply_empty_t1", "supply_empty_tier", "supply_shop_stalled"}.isdisjoint(previous.signals)
+                        and not any(s.startswith(("supply_lower_tier_", "supply_available_tier_")) for s in previous.signals)):
+                    if "buy_t1" in previous.targets:
+                        self.rewards["setup_lost"] = min(self.rewards.get("setup_lost", 0.), -2.25)
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
+                    elif ("supply_shop_pending" in previous.signals
+                          or "unread" in previous.targets
+                          or (not previous.signals and not self.supply.shop_empty(previous.captured))):
                         self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
             if (not deaths and scene.screen != "death" and previous.screen == "hideout"
                     and previous.zone == self.book.private_hub and "stale_portal" in previous.signals
