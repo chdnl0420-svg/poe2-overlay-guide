@@ -1,5 +1,5 @@
 {
-  "version": "1.1.512",
-  "release_notes": "비지속형 mouse_right가 click(button=\"right\")로 실행될 때 mouse_left로 오라벨링되어 100% ack_mismatch로 드롭되던 결함을 수정해 모든 버튼·키의 sent 라벨이 실제 실행 입력과 정확히 일치하도록 고쳤습니다.",
-  "notes": "v1.1.512 mouse_right 100% ack_mismatch 원인 수정"
+  "version": "1.1.513",
+  "release_notes": "아틀라스 4슬롯 경로석 창에서 우측 소지품창 1행(y=330) 경로석 칸과 1줄 설명 맵의 [이동] 버튼(x=360..470, y=377)을 정밀 클릭·삽입(transfer)할 수 있도록 규칙·하드코딩 없이 범용 고정 균일 격자 행을 확장했습니다.",
+  "notes": "v1.1.513 아틀라스 경로석 1행(y=330)·이동 버튼(y=377) 범용 격자 보강"
 }

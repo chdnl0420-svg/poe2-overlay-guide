@@ -718,15 +718,31 @@ _CENTER_MODAL_CLOSE_BAR_POINTS = tuple(
     for x in range(x0, x1 + 1, 10)
     if is_safe_grid_point(x, y)
 )
+_PANEL_ACTION_BAR_POINTS = tuple(
+    (x, 377)
+    for x in range(360, 480, 10)
+    if is_safe_grid_point(x, 377)
+)
+_INVENTORY_ROW_1_POINTS = tuple(
+    (x, 330)
+    for x in range(660, 935, 15)
+    if is_safe_grid_point(x, 330)
+)
 _MODAL_CLOSE_BAR_POINTS = tuple(dict.fromkeys((*_TOP_MODAL_BAR_POINTS, *_CENTER_MODAL_CLOSE_BAR_POINTS)))
-_CLICK_GRID_POINTS = tuple(dict.fromkeys((*_GRID_24X14_POINTS, *_MODAL_CLOSE_BAR_POINTS)))
+_CLICK_GRID_POINTS = tuple(dict.fromkeys((
+    *_GRID_24X14_POINTS,
+    *_MODAL_CLOSE_BAR_POINTS,
+    *_PANEL_ACTION_BAR_POINTS,
+    *_INVENTORY_ROW_1_POINTS,
+)))
+_TRANSFER_GRID_POINTS = tuple(dict.fromkeys((*_GRID_24X14_POINTS, *_INVENTORY_ROW_1_POINTS)))
 
 
 def pure_options(bound, *, atlas_bound=False, zone_kind="other"):
     choices = [Option("wait", duration=0.5)]
     for pt in _CLICK_GRID_POINTS:
         choices.append(Option("click", point=pt, duration=0.45))
-    for pt in _GRID_24X14_POINTS:
+    for pt in _TRANSFER_GRID_POINTS:
         choices.append(Option("transfer", point=pt, duration=0.45))
     moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
     choices.extend(Option("play", m, duration=0.58) for m in moves if m)
