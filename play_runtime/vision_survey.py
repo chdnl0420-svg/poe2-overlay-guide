@@ -386,6 +386,7 @@ class Survey:
     RETIRE_CLOSE_DIST = 96.
     RETIRE_CLOSE_STREAK = 2
     RETIRE_WORLD_RADIUS = 68.
+    RETIRE_STALL_RADIUS = 128.
 
     def __init__(self, folder):
         self.path=Path(folder)/"survey_v1.npz"
@@ -396,6 +397,7 @@ class Survey:
         self.pair=()
         self.goals=[]
         self.retired_goals=[]
+        self._stalled_world=[]
         self.pair_id=self.goal=None
         self.boss_world = None
         self.boss_death_stamp = 0.
@@ -411,6 +413,7 @@ class Survey:
         self.pair=()
         self.goals=[]
         self.retired_goals=[]
+        self._stalled_world=[]
         self.pair_id=self.goal=None
         self.boss_world = None
         self.boss_death_stamp = 0.
@@ -473,7 +476,10 @@ class Survey:
         temp.replace(self.path)
 
     def _is_retired_world(self, world_pt):
-        return any(math.dist(world_pt, rg) <= self.RETIRE_WORLD_RADIUS for rg in self.retired_goals)
+        return (
+            any(math.dist(world_pt, rg) <= self.RETIRE_WORLD_RADIUS for rg in self.retired_goals)
+            or any(math.dist(world_pt, sg) <= self.RETIRE_STALL_RADIUS for sg in self._stalled_world)
+        )
 
     def _retire_current(self):
         if self.pair_id is None or not 0 <= self.pair_id < len(self.goals):
@@ -484,6 +490,28 @@ class Survey:
             self._save()
         self._goal_progress = None
         self._switch_cand = None
+
+    def retire_stalled_frontier(self, mask, offset=None, candidates=()):
+        _ = candidates
+        if self.pair and self.pair_id is not None and 0 <= self.pair_id < len(self.goals):
+            g = self.goals[self.pair_id]
+            if not any(math.dist(g, sg) <= 48. for sg in self._stalled_world):
+                self._stalled_world.append([float(g[0]), float(g[1])])
+            self._retire_current()
+            if mask is not None and offset is not None:
+                located_now = self._locate(mask)
+                if located_now is not None:
+                    wp = np.add(g, np.subtract(offset, located_now))
+                    if not any(math.dist(wp, sg) <= 48. for sg in self._stalled_world):
+                        self._stalled_world.append([float(wp[0]), float(wp[1])])
+                    if not any(math.dist(wp, rg) <= 48. for rg in self.retired_goals):
+                        self.retired_goals.append([float(wp[0]), float(wp[1])])
+                        self._save()
+                self._retired_local = [(mask, offset, self.RETIRE_STALL_RADIUS), *self._retired_local[:7]]
+        elif mask is not None and offset is not None:
+            self._retired_local = [(mask, offset, self.RETIRE_STALL_RADIUS), *self._retired_local[:7]]
+        self.goal = self.cost = self.pending = None
+        self._switch_cand = self._goal_progress = self._pending_close = None
 
     def remember_boss_death(self, zone, frame, stamp):
         if (zone != self.zone or self.pair_id is None or frame.shape != (576, 960, 3)
@@ -591,28 +619,32 @@ class Survey:
                 if (self.pair and self.pair_id is not None and 0 <= self.pair_id < len(self.goals))
                 else None
             )
-            for rm, rp in self._retired_local:
-                lsh = registration(rm, mask)
+            for item in self._retired_local:
+                rm, rp = item[0], item[1]
+                rad = float(item[2]) if len(item) >= 3 else self.RETIRE_WORLD_RADIUS
+                lsh = (0, 0) if (rm is mask or np.array_equal(rm, mask)) else registration(rm, mask)
                 if lsh is not None:
                     pt = tuple(map(int, np.rint(np.add(rp, lsh))))
-                    local_blocked.append(pt)
+                    local_blocked.append((pt, rad))
                     if located_promote is not None:
                         wp = np.add(self.goals[self.pair_id], np.subtract(pt, located_promote))
+                        if rad > self.RETIRE_WORLD_RADIUS and not any(math.dist(wp, sg) <= 48. for sg in self._stalled_world):
+                            self._stalled_world.append([float(wp[0]), float(wp[1])])
                         if not any(math.dist(wp, rg) <= 48. for rg in self.retired_goals):
                             self.retired_goals.append([float(wp[0]), float(wp[1])])
                             self._save()
                     else:
-                        kept.append((mask, pt))
+                        kept.append((mask, pt, rad))
             self._retired_local = kept
             if local_blocked:
                 if candidates:
                     candidates = tuple(
                         c for c in candidates
-                        if all(math.dist(c, b) > self.RETIRE_WORLD_RADIUS for b in local_blocked)
+                        if all(math.dist(c, b) > r for b, r in local_blocked)
                     )
-                if visible is not None and any(math.dist(visible, b) <= self.RETIRE_WORLD_RADIUS for b in local_blocked):
+                if visible is not None and any(math.dist(visible, b) <= r for b, r in local_blocked):
                     visible = min(candidates, key=lambda pt: math.hypot(*pt)) if candidates else None
-        if self.retired_goals and self.pair and self.pair_id is not None and 0 <= self.pair_id < len(self.goals):
+        if (self.retired_goals or self._stalled_world) and self.pair and self.pair_id is not None and 0 <= self.pair_id < len(self.goals):
             retired_active = self._is_retired_world(self.goals[self.pair_id])
             located_ref = self._locate(mask)
             if located_ref is None and self.pending is self.pair[-1]:
@@ -630,6 +662,9 @@ class Survey:
                     visible = min(candidates, key=lambda pt: math.hypot(*pt)) if candidates else None
                     if retired_active:
                         self._switch_cand = None
+            if visible is None and retired_active and candidates:
+                visible = min(candidates, key=lambda pt: math.hypot(*pt))
+                self._switch_cand = None
         shift=None
         matched_pending=False
         if self.pending is not None and (visible is None and candidates or

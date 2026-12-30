@@ -186,6 +186,10 @@ class ScoreRun:
         self._start_landmark = self._ready_since = self._hub_delay = self._hub_distance = None
         self._frontier_clusters = []
         self._active_cluster = None
+        self._frontier_progress = None
+        self._stagnant_field = None
+        self._mechanism_uses = {}
+        self._mechanism_pending = None
         self._atlas_since = None
         self._atlas_checked_view = None
         self._penalized_repeat_view = None
@@ -610,7 +614,10 @@ class ScoreRun:
         if (offer.screen == "field" and offer.action.kind == "click" and offer.action.label == "ladder"
                 and offer.zone and offer.zone not in self._boss_entry_zones
                 and "boss_visible" not in getattr(offer, "signals", ())):
-            self.ui_actions["boss_entry"] = (offer, now, None)
+            if "mechanism_visible" in getattr(offer, "signals", ()):
+                self._mechanism_pending = (offer, now, 0)
+            else:
+                self.ui_actions["boss_entry"] = (offer, now, None)
         signals = getattr(offer, "signals", ()) or ()
         activating = (
             self._activating_now(offer.zone, now)
@@ -1588,6 +1595,8 @@ class ScoreRun:
                 if self.survey.zone == zone:
                     self.survey.finish_boss_return()
                 self._survey_hold = None
+                self._frontier_progress = None
+                self._stagnant_field = None
                 scene = replace(scene,offset=None,remaining=None)
             elif atlas and frame is self.reader.frame and captured-self.last_danger>=2.:
                 raw=self.reader.original
@@ -1646,9 +1655,58 @@ class ScoreRun:
             if deaths:
                 self.xp_high = 0.
                 self.edge_peak = None
+                self._frontier_progress = None
+                self._stagnant_field = None
+                self._mechanism_pending = None
             self.vitality.observe(None)
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
+        mech_entry = self._mechanism_pending
+        if mech_entry is not None:
+            m_offer, m_stamp, m_miss = mech_entry
+            if (deaths or not atlas or scene.screen != "field" or not zone or zone != m_offer.zone
+                    or "boss_visible" in scene.signals or captured - m_stamp > 3.5):
+                self._mechanism_pending = None
+            elif not scene.bars and m_offer.action.point is not None:
+                near_ladder = any(
+                    math.dist(t.point, m_offer.action.point) <= 64.
+                    for t in scene.targets if t.name == "ladder"
+                )
+                if near_ladder:
+                    if m_miss > 0:
+                        self._mechanism_pending = None
+                elif abs(scene.shift) < 35. and math.dist(m_offer.action.point, (480., 245.)) <= 200.:
+                    if m_miss + 1 >= 2:
+                        self._mechanism_pending = None
+                        m_cnt, m_last = self._mechanism_uses.get(zone, (0, -10.))
+                        if m_cnt < 4 and captured - m_last >= 4.:
+                            self.rewards["mechanism"] = 0.65
+                            self._mechanism_uses[zone] = (m_cnt + 1, captured)
+                    else:
+                        self._mechanism_pending = (m_offer, m_stamp, m_miss + 1)
+                else:
+                    self._mechanism_pending = None
+        if atlas and scene.screen == "field" and zone and zone not in self.book.cleared and not deaths:
+            anchors_n = len(self.exploration.anchors)
+            progress_now = bool(
+                self.killed
+                or self.observed_hit
+                or self.rewards.get("damage", 0.) > 0.
+                or self.rewards.get("kill", 0.) > 0.
+                or self.rewards.get("xp_progress", 0.) > 0.
+                or self.rewards.get("mechanism", 0.) > 0.
+            )
+            if self._stagnant_field is None or self._stagnant_field[0] != zone:
+                self._stagnant_field = (zone, 0., anchors_n)
+            else:
+                _, stag_elapsed, prev_anchors = self._stagnant_field
+                if anchors_n > prev_anchors or progress_now:
+                    self._stagnant_field = (zone, 0., anchors_n)
+                else:
+                    next_elapsed = stag_elapsed + (dt if 0. < dt <= 2.8 else 0.)
+                    self._stagnant_field = (zone, next_elapsed, min(prev_anchors, anchors_n))
+                    if next_elapsed >= 210.:
+                        self.book.mark_overtime(zone)
         if (scene.screen == "hideout" and self.atlas_progress.checked
                 and ("atlas_check_available" in scene.signals or "atlas_checked" in scene.signals)):
             sigs = tuple(s for s in scene.signals if s != "atlas_check_available")
@@ -1728,6 +1786,64 @@ class ScoreRun:
             self.book.closest[self.landmark_key] = self.landmark.best
             self.book.save()
             self.rewards["approach"] += progress
+        if field and self.landmark_key.startswith(zone + "/frontier/") and scene.offset is not None:
+            frontier_ok = bool(
+                progress > 0.
+                or self.rewards.get("explore", 0.) > 0.
+                or self.rewards.get("damage", 0.) > 0.
+                or self.rewards.get("kill", 0.) > 0.
+                or self.rewards.get("xp_progress", 0.) > 0.
+                or self.rewards.get("mechanism", 0.) > 0.
+            )
+            if frontier_ok or self._frontier_progress is None or self._frontier_progress[0] != self.landmark_key:
+                self._frontier_progress = (self.landmark_key, captured, 0)
+            elif not evading:
+                _, fp_since, fp_ticks = self._frontier_progress
+                if (
+                    (self.pending and self.pending.action.kind == "play")
+                    or self.exploration.stalled > 0.
+                    or abs(self.exploration.shift) < 2.
+                ):
+                    fp_ticks += 1
+                self._frontier_progress = (self.landmark_key, fp_since, fp_ticks)
+                if captured - fp_since >= 18. and fp_ticks >= 6:
+                    self.survey.retire_stalled_frontier(self._map_walls, scene.offset, scene.frontiers)
+                    self._survey_hold = None
+                    self.reader.frontier = None
+                    self.reader.frontier_misses = 0
+                    self._frontier_clusters = [c for c in self._frontier_clusters if c is not cluster]
+                    self._active_cluster = None
+                    self.book.closest.pop(self.landmark_key, None)
+                    self._frontier_progress = None
+                    next_obs = (
+                        self.survey.observe(zone, self._map_walls, None, scene.frontiers)
+                        if self._map_walls is not None and scene.frontiers
+                        else None
+                    )
+                    if next_obs is not None and next_obs in scene.frontiers:
+                        next_cost = self.survey.cost
+                        next_wp = next_cost.waypoint(next_obs) if next_cost is not None and hasattr(next_cost, "waypoint") else None
+                        next_rem = next_cost.distance if next_cost is not None else None
+                        self.reader.frontier = next_obs
+                        scene = replace(
+                            scene,
+                            offset=next_obs,
+                            waypoint=next_wp,
+                            remaining=next_rem,
+                            goal_id=self.survey.goal,
+                            signals=tuple(s for s in scene.signals if s != "registered_frontier"),
+                        )
+                    else:
+                        scene = replace(
+                            scene,
+                            offset=None,
+                            waypoint=None,
+                            remaining=None,
+                            goal_id=None,
+                            signals=tuple(s for s in scene.signals if s != "registered_frontier"),
+                        )
+        elif not field or not self.landmark_key.startswith(zone + "/frontier/"):
+            self._frontier_progress = None
         goal_targets = (("stash",) if self.landmark_key.endswith("/supply")
                         else ("supply_vendor",) if self.landmark_key.endswith("/vendor")
                         else ("device",) if self.landmark_key.endswith("/device")

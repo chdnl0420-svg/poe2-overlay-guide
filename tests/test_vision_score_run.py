@@ -4923,3 +4923,189 @@ def test_v11494_uncleared_field_penalizes_portal_button_and_ring_and_uses_interf
     run.close()
 
 
+def test_v11495_stalled_frontier_retires_and_switches_sector(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+    from play_runtime.vision_survey import Survey
+
+    survey = Survey(tmp_path)
+    mask = np.zeros((338, 640), np.uint8)
+    mask[100:240, 240:243] = 1
+    mask[140:143, 180:360] = 1
+    assert survey.observe("MapAugury:1", mask, (-77, 41), ((-77, 41), (180, -120))) == (-77, 41)
+    survey.retire_stalled_frontier(mask, (-77, 41), ((-77, 41), (180, -120)))
+    nxt = survey.observe("MapAugury:1", mask, (-77, 41), ((-77, 41), (180, -120)))
+    assert nxt == (180, -120)
+    assert survey.observe("MapAugury:1", mask, (-75, 40), ((-75, 40),)) is None
+
+    paired = Survey(tmp_path / "paired")
+    paired._open("MapAugury:1", mask.shape)
+    paired.pair = ((mask, (-77, 41)), (mask, (-77, 41)))
+    paired.goals = [[-77.0, 41.0]]
+    paired.pair_id = paired.goal = 0
+    paired.retire_stalled_frontier(mask, (-77, 41), ((-77, 41), (180, -120)))
+    assert paired.pair and paired.pair_id == 0
+    assert paired.observe("MapAugury:1", mask, None, ((-77, 41), (180, -120))) == (180, -120)
+    assert paired.observe("MapAugury:1", mask, None, ((-75, 40),)) is None
+
+    run = ScoreRun(tmp_path / "run", FakeEncoder(), "stalled-frontier")
+    zone = run.book.zone = run.book.unfinished = "MapAugury:1"
+    run.book.kind = "combat"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_left", "move_right")
+    sc_stuck = Scene(
+        "field",
+        (),
+        life=1.0,
+        offset=(-77, 41),
+        frontiers=((-77, 41), (180, -120)),
+        inventory_closed=True,
+    )
+    opts = options(sc_stuck, bounds)
+    left_idx = next(i for i, o in enumerate(opts) if o.keys == ("move_left",))
+    monkeypatch.setattr(run.policy, "choose", lambda *a: left_idx)
+    retired_calls = []
+    orig_retire = run.survey.retire_stalled_frontier
+    monkeypatch.setattr(
+        run.survey,
+        "retire_stalled_frontier",
+        lambda m, o=None, c=(): (retired_calls.append((m, o, c)), orig_retire(m, o, c))[-1],
+    )
+    run._map_walls = mask
+    for i in range(8):
+        t = 10.0 + i * 3.0
+        off = run.offer(frame, scene=sc_stuck, captured=t, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+        if off is not None:
+            run.ack(off, True, t + 0.03)
+    assert len(retired_calls) == 1
+    assert retired_calls[0][1] == (-77, 41)
+    assert run.book.closest.get(f"{zone}/frontier/open/3") is None
+    run.close()
+
+
+def test_v11495_lever_plaque_mechanism_reward_and_tracker_map_complete(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import Reader, options
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[195:213, 455:505] = 20
+    frame[199:208, 466:494] = 195
+    rd = Reader()
+    monkeypatch.setattr(rd, "region", lambda _f, box, _s=2.0: (
+        [{"text": "레버", "x": 10, "y": 4, "w": 20, "h": 10}] if box[0] >= 400 and box[2] <= 560 else []
+    ))
+    sc_idle = rd.field(frame, True, False, combat=False)
+    assert any(t.name == "ladder" and 455 <= t.point[0] <= 505 for t in sc_idle.targets)
+    assert "mechanism_visible" in sc_idle.signals
+    sc_combat = rd.field(frame, True, False, combat=True)
+    assert not any(t.name == "ladder" for t in sc_combat.targets)
+
+    monkeypatch.setattr(rd, "region", lambda _f, box, _s=2.0: (
+        [{"text": "투기장", "x": 10, "y": 4, "w": 20, "h": 10}] if box[0] >= 400 and box[2] <= 560 else []
+    ))
+    sc_arena = rd.field(frame, True, False, combat=False)
+    assert any(t.name == "ladder" for t in sc_arena.targets)
+    assert "mechanism_visible" not in sc_arena.signals
+
+    monkeypatch.setattr(rd, "region", lambda _f, box, _s=2.0: (
+        [{"text": "지도 완료", "x": 20, "y": 20, "w": 60, "h": 14}] if box[0] >= 700 else []
+    ))
+    sc_done = rd.field(frame, True, True, combat=False)
+    assert "complete" in sc_done.signals
+    rd.close()
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "lever-mechanism")
+    zone = run.book.zone = run.book.unfinished = "MapAugury:2"
+    run.book.kind = "combat"
+    sc_lever = Scene("field", (Target("ladder", (480, 204)),), life=1.0, signals=("mechanism_visible",), inventory_closed=True)
+    opts = options(sc_lever, ("move_up",))
+    lad_idx = next(i for i, o in enumerate(opts) if o.label == "ladder")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: lad_idx)
+    off = run.offer(frame, scene=sc_lever, captured=10.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+    run.ack(off, True, 10.03)
+    sc_after = Scene("field", (), life=1.0, inventory_closed=True)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    run.offer(frame, scene=sc_after, captured=11.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+    assert "mechanism" not in run.last_rewards
+    run.offer(frame, scene=sc_lever, captured=12.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+    assert "mechanism" not in run.last_rewards
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a: lad_idx)
+    off2 = run.offer(frame, scene=sc_lever, captured=14.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+    run.ack(off2, True, 14.03)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    off3 = run.offer(frame, scene=sc_after, captured=15.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+    run.ack(off3, True, 15.03)
+    run.offer(frame, scene=sc_after, captured=16.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=("move_up",))
+    assert run.last_rewards.get("mechanism") == pytest.approx(0.65)
+    run.close()
+
+
+def test_v11495_play_seconds_clamped_and_stagnant_field_triggers_overtime_return(tmp_path, monkeypatch):
+    from play_runtime.vision_expedition import Expedition
+    from play_runtime.vision_score_scene import options
+
+    exp = Expedition(tmp_path / "exp")
+    exp.private_hub = "HideoutShrine:1"
+    exp.seen.update(("MapA:1", "MapB:1", "MapC:1"))
+    exp.cleared.update(("MapA:1", "MapB:1"))
+    exp.play_seconds = {"MapA:1": 6883.0, "MapB:1": 400.0, "MapC:1": 0.0}
+    exp.unfinished = exp.zone = "MapC:1"
+    exp.save()
+
+    reloaded = Expedition(tmp_path / "exp")
+    assert reloaded.play_seconds["MapA:1"] == pytest.approx(900.0)
+    assert reloaded.mean_duration() == pytest.approx(650.0)
+
+    exp_max = Expedition(tmp_path / "exp_max")
+    exp_max.seen.update(("M1:1", "M2:1"))
+    exp_max.cleared.add("M1:1")
+    exp_max.play_seconds = {"M1:1": 2400.0, "M2:1": 900.0}
+    exp_max.unfinished = exp_max.zone = "M2:1"
+    exp_max.save()
+    exp_max2 = Expedition(tmp_path / "exp_max")
+    assert exp_max2.mean_duration() == pytest.approx(900.0)
+    assert exp_max2.record_time("M2:1", 1.0) == pytest.approx(-0.02)
+
+    run = ScoreRun(tmp_path / "run", FakeEncoder(), "stagnant-overtime")
+    zone = run.book.zone = run.book.unfinished = "MapAugury:3"
+    run.book.private_hub = "HideoutShrine:1"
+    run.book.seen.add(zone)
+    run.book.kind = "combat"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up",)
+    sc = Scene("field", (Target("button", (753, 523)), Target("ring", (500, 220))), life=1.0, inventory_closed=True)
+    opts = options(sc, bounds)
+    wait_idx = next(i for i, o in enumerate(opts) if o.kind == "wait")
+    ring_idx = next(i for i, o in enumerate(opts) if o.label == "ring")
+
+    monkeypatch.setattr(run.policy, "choose", lambda *a: wait_idx)
+    off1 = run.offer(frame, scene=sc, captured=10.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert "map_overtime" not in off1.signals
+    run.ack(off1, True, 10.03)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    off_hub = run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=250.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    run.ack(off_hub, True, 250.03)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: wait_idx)
+    off_back = run.offer(frame, scene=sc, captured=252.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert "map_overtime" not in off_back.signals
+    run.ack(off_back, True, 252.03)
+
+    t_cur = 252.0
+    last_off = off_back
+    for _ in range(90):
+        t_cur += 2.5
+        last_off = run.offer(frame, scene=sc, captured=t_cur, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+        if last_off is not None:
+            run.ack(last_off, True, t_cur + 0.03)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: ring_idx)
+    t_cur += 2.5
+    off2 = run.offer(frame, scene=sc, captured=t_cur, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert "map_overtime" in off2.signals
+    run.ack(off2, True, t_cur + 0.03)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=t_cur + 1.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert run.last_rewards.get("overtime_return") == pytest.approx(0.3)
+    assert "early_exit" not in run.last_rewards
+    assert zone in Expedition(tmp_path / "run" / "score_rl").overtime_zones
+    run.close()
+
+

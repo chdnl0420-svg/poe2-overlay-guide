@@ -166,7 +166,13 @@ class Expedition:
             self.paid_stages.add("supplied")
         self.portals = set(data.get("portals", ()))
         self.mapped = set(data.get("mapped", ()))
-        self.play_seconds = data.get("play_seconds", {})
+        raw_seconds = data.get("play_seconds", {})
+        self.play_seconds = {
+            k: min(900., float(v))
+            for k, v in (raw_seconds.items() if isinstance(raw_seconds, dict) else ())
+            if isinstance(v, (int, float)) and v >= 0.
+        }
+        self.overtime_zones = set(data.get("overtime_zones", ()))
         self.baseline_runs = set(data.get("baseline_runs", ()))
         self.explored_maps = set(data.get("explored_maps", ()))
         self.combat_maps = set(data.get("combat_maps", ()))
@@ -209,7 +215,9 @@ class Expedition:
                     private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished,
                     desired_tier=self.desired_tier,slot_tier=self.slot_tier,paid_stages=sorted(self.paid_stages),
                     play_seconds=self.play_seconds,baseline_runs=sorted(self.baseline_runs),
-                    overtime_return=self.overtime_return,early_exited=self.early_exited,explored_maps=sorted(self.explored_maps),
+                    overtime_return=self.overtime_return,early_exited=self.early_exited,
+                    overtime_zones=sorted(self.overtime_zones),
+                    explored_maps=sorted(self.explored_maps),
                     combat_maps=sorted(self.combat_maps),
                     active_tier=self.active_tier,run_deaths=self.run_deaths,
                     shortage_from=self.shortage_from,
@@ -225,29 +233,46 @@ class Expedition:
                 self.combat_maps.add(zone)
 
     def mean_duration(self):
-        samples = {k:v for k,v in self.play_seconds.items() if k in self.seen and k!=self.unfinished and v>0}
+        samples = {k: min(900., float(v)) for k, v in self.play_seconds.items()
+                   if k in self.seen and k != self.unfinished and v > 0}
         complete = [v for k,v in samples.items() if k in self.cleared]
         baseline = [v for k,v in samples.items() if k in self.baseline_runs and v>=60.]
         values = complete or (baseline if len(baseline)>=2 else [])
         return sum(values)/len(values) if values else None
 
+    def mark_overtime(self, zone):
+        if zone and zone == self.unfinished and zone not in self.cleared and zone not in self.overtime_zones:
+            self.overtime_zones.add(zone)
+            try:
+                self.save()
+            except OSError:
+                pass
+
     def is_overtime(self, zone=None):
         zone = self.zone if zone is None else zone
         if not zone or zone != self.unfinished or zone in self.cleared:
             return False
+        if zone in self.overtime_zones:
+            return True
+        dur = self.play_seconds.get(zone, 0.)
+        if dur >= 900.:
+            return True
         mean = self.mean_duration()
-        return mean is not None and self.play_seconds.get(zone, 0.) > mean
+        return mean is not None and dur > mean
 
     def record_time(self, zone, elapsed):
         if (not zone or zone!=self.unfinished or zone in self.cleared or zone not in self.play_seconds
                 or not 0<elapsed<=2.8):
             return 0.
         previous = self.play_seconds[zone]
-        self.play_seconds[zone] = previous+elapsed
+        new_dur = min(1200., previous + elapsed)
+        self.play_seconds[zone] = new_dur
         mean = self.mean_duration()
+        if zone in self.overtime_zones and (mean is None or new_dur <= mean):
+            return -.02 * elapsed
         if mean is None:
             return 0.
-        return -.02 * min(elapsed,max(0.,previous+elapsed-mean))
+        return -.02 * min(elapsed, max(0., new_dur - mean))
 
     def _replacement(self):
         zone = self.unfinished
@@ -385,8 +410,7 @@ class Expedition:
                     reward["hideout"] = 1.5
                     self.stages.add("hideout")
                 elif self.zone and self.zone == self.unfinished and "voluntary_return" in signals:
-                    mean = self.mean_duration()
-                    if hub and mean is not None and self.play_seconds.get(self.zone,0.) > mean:
+                    if hub and self.is_overtime(self.zone):
                         if self.overtime_return != self.zone:
                             self.overtime_return = self.zone
                             reward["overtime_return"] = .3
@@ -463,8 +487,7 @@ class Expedition:
             self.stages.add("waypoint")
         if ("new_portal" in signals and kind in ("field", "combat") and not deaths
                 and zone not in self.portals):
-            mean = self.mean_duration()
-            if not atlas or zone in self.cleared or (mean is not None and self.play_seconds.get(zone,0.)>mean):
+            if not atlas or zone in self.cleared or self.is_overtime(zone):
                 reward["portal_visible"] = .35
                 self.portals.add(zone)
         self.zone, self.kind = zone, kind

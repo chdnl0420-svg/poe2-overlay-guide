@@ -1787,12 +1787,12 @@ class Reader:
         previous_life = self.last_life
         if frame is self.frame:
             hp = self.life_ratio(frame,hp)
-        field = self.field(frame, atlas, poll_banner)
+        bars=overhead_bars(self.original) if frame is self.frame else ()
+        field = self.field(frame, atlas, poll_banner, combat=bool(bars))
         flask = self.life_flask_hud.read(self.original, self.captured) if frame is self.frame else None
         signals = field.signals + (flask,) if flask else field.signals
         if self.last_life is not previous_life:
             signals += ("life_confirmed",)
-        bars=overhead_bars(self.original) if frame is self.frame else ()
         if bars and scan is None:
             return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
                          inventory_closed=not inv_open, bars=bars, cursor=cursor)
@@ -2306,7 +2306,7 @@ class Reader:
                        if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65)
         return Scene(kind, tuple(targets))
 
-    def field(self, frame, atlas, poll_banner):
+    def field(self, frame, atlas, poll_banner, *, combat=False):
         targets = []
         for left,top,w,h in vision_io_core.flat_drop_plates(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)):
             x,y=left+w//2,top+h//2
@@ -2330,13 +2330,13 @@ class Reader:
                  and 6 <= w <= 19 and 7 <= h <= 13 and n > .45 * w * h]
         boxes = [(int(l), int(t), int(w), int(h)) for l, t, w, h, n in stats
                  if 4 <= l and l + w + 4 < area.shape[1] and 4 <= t and t + h + 4 < area.shape[0]
-                 and 16 <= w <= 40 and 7 <= h <= 13 and n > .45 * w * h]
+                 and 16 <= w <= 56 and 7 <= h <= 13 and n > .45 * w * h]
         for i, (l1, t1, w1, h1) in enumerate(small):
             for l2, t2, w2, h2 in small[i + 1:]:
                 left, right = ((l1, t1, w1, h1), (l2, t2, w2, h2)) if l1 <= l2 else ((l2, t2, w2, h2), (l1, t1, w1, h1))
                 gap = right[0] - (left[0] + left[2])
                 span_w = right[0] + right[2] - left[0]
-                if 1 <= gap <= 8 and 16 <= span_w <= 42 and abs((left[1] + left[3] / 2.) - (right[1] + right[3] / 2.)) <= 3.:
+                if 1 <= gap <= 8 and 16 <= span_w <= 56 and abs((left[1] + left[3] / 2.) - (right[1] + right[3] / 2.)) <= 3.:
                     top = min(left[1], right[1])
                     bottom = max(left[1] + left[3], right[1] + right[3])
                     boxes.append((left[0], top, span_w, bottom - top))
@@ -2353,12 +2353,17 @@ class Reader:
                 continue
             cands.append(((x - 480) ** 2 + (y - 245) ** 2, -(w * h), x, y, w))
         cands.sort()
+        extra_sigs = ()
         for _, _, x, y, w in cands[:3]:
             pad = max(28, w // 2 + 12)
             rows = self.region(frame, (max(0, x - pad), y - 10, min(960, x + pad), y + 10), 4.)
             text = "".join("".join(r["text"].split()) for r in rows)
             if re.fullmatch(r"\W*(?:투기장|아레나)\W*", text):
                 targets.append(Target("ladder", (x, y)))
+            elif not combat and re.fullmatch(r"\W*(?:레버|스위치|봉인장치|lever|switch)\W*", text, re.I):
+                targets.append(Target("ladder", (x, y)))
+                if "mechanism_visible" not in extra_sigs:
+                    extra_sigs += ("mechanism_visible",)
         button = portal_button(frame)
         if button:
             targets.append(Target("button", button))
@@ -2385,4 +2390,8 @@ class Reader:
             lines = self.region(frame, (250,40,710,226), 2.)
             if map_complete(row["text"] for row in lines):
                 signals = ("complete",)
-        return Scene("field", tuple(targets), signals=signals)
+            else:
+                tracker_lines = self.region(frame, (730, 8, 956, 185), 2.)
+                if map_complete(row["text"] for row in tracker_lines):
+                    signals = ("complete",)
+        return Scene("field", tuple(targets), signals=signals + extra_sigs)
