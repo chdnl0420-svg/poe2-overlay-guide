@@ -678,3 +678,62 @@ def test_score_hub_static_frozen_screen_recovers_only_for_verified_score_hub_pan
             supply_mod._dialog_rows = orig_dialog
     finally:
         run.close()
+
+
+def test_v11499_disabled_gray_card_over_green_forest_and_red_lock_never_false_occupied_or_activate(monkeypatch):
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import _to_client_y, build_atlas_observation_from_frame, load_atlas_ui_anchors
+    from play_runtime.vision_score_scene import Reader, _TRAVEL, activation_point
+
+    anc = load_atlas_ui_anchors()
+    h, w = 576, 960
+    bgra = np.full((h, w, 4), (45, 58, 58, 255), dtype=np.uint8)
+    y0, y1 = int(0.012 * h), int(0.044 * h)
+    bgra[y0:y1, int(0.43 * w) : int(0.57 * w), :3] = (75, 115, 145)
+    bgra[y0 + 2 : y1 - 2, int(0.44 * w) : int(0.56 * w) : 3, :3] = (180, 215, 240)
+    bgra[int(0.015 * h) : int(0.038 * h), int(0.618 * w) : int(0.635 * w), :3] = (15, 20, 40)
+    bgra[int(0.019 * h) : int(0.034 * h), int(0.622 * w) : int(0.631 * w), :3] = (30, 50, 210)
+
+    dy = -0.048
+    wy0, wy1 = _to_client_y(0.520) + dy, _to_client_y(0.638) + dy
+    ay0, ay1 = _to_client_y(0.678) + dy, _to_client_y(0.712) + dy
+    bgra[int((wy0 - 0.02) * h) : int((ay1 + 0.01) * h), int(0.325 * w) : int(0.538 * w), :3] = (14, 14, 14)
+    bgra[int(wy0 * h) : int((wy0 + 0.058) * h), int(0.399 * w) : int(0.465 * w), :3] = (8, 8, 8)
+    lock_y0 = int((wy0 + 0.068) * h)
+    lock_y1 = int((wy0 + 0.115) * h)
+    bgra[lock_y0:lock_y1, int(0.399 * w) : int(0.465 * w), :3] = (28, 29, 49)
+    bgra[lock_y0 + 4 : lock_y1 - 4 : 2, int(0.405 * w) : int(0.455 * w) : 2, :3] = (22, 24, 155)
+    bgra[int(ay0 * h) : int(ay1 * h), int(0.402 * w) : int(0.462 * w), :3] = (38, 39, 39)
+    bgra[int((ay0 + 0.006) * h) : int((ay1 - 0.006) * h) : 2, int(0.415 * w) : int(0.450 * w) : 2, :3] = (178, 178, 178)
+
+    bgra[int((ay1 + 0.012) * h) : int((ay1 + 0.085) * h), int(0.395 * w) : int(0.470 * w), :3] = (55, 82, 81)
+    bgra[int((ay1 + 0.018) * h) : int((ay1 + 0.075) * h) : 2, int(0.402 * w) : int(0.462 * w) : 2, :3] = (82, 118, 116)
+
+    obs = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs.atlas_node_selected is True
+    assert obs.waystone_inserted is False
+    assert obs.activate_button_enabled is False
+    assert obs.activate_button_point is None
+
+    ap_frame = np.zeros((576, 960, 3), np.uint8)
+    bx, by = 415, 402
+    ap_frame[by - 10 : by + 10, bx - 24 : bx + 24] = (45, 58, 58)
+    ap_frame[by - 6 : by + 6, bx - 9 : bx + 9][_TRAVEL > 0] = (140, 175, 175)
+    assert activation_point(ap_frame, (398, by - 97)) is None
+
+    rd = Reader()
+    try:
+        monkeypatch.setattr(rd, "region", lambda *_a, **_k: [])
+        obs_fallback = type(obs)(
+            zone_kind="hideout",
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            waystone_inserted=True,
+            waystone_slot_point=(398 / 960.0, (by - 97) / 576.0),
+            activate_button_point=(bx / 960.0, by / 576.0),
+            activate_button_enabled=True,
+        )
+        sc = rd.atlas(ap_frame, obs_fallback, None)
+        assert all(t.name != "activate" for t in sc.targets)
+    finally:
+        rd.close()

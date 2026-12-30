@@ -5311,4 +5311,56 @@ def test_v11497_premature_stash_and_vendor_close_penalized_and_suppressed(tmp_pa
     assert "setup_lost" not in r7 and "interface_waste" not in r7
 
 
+def test_v11499_non_responsive_atlas_activate_penalized_and_suppresses_reward_net(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import features, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "non-responsive-activate")
+    try:
+        hub = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+        run.book.kind = "hideout"
+        run.book.supplied = False
+        frame = np.zeros((576, 960, 3), np.uint8)
+
+        class PosRewardNet:
+            def predict(self, before, after, point, vec, zk):
+                return 1.2, 0.1, np.zeros(4, np.float32)
+
+        run.reward_net = PosRewardNet()
+        stuck_scene = Scene(
+            "atlas",
+            (Target("unread", (398, 315)), Target("activate", (415, 402)), Target("close", (600, 16))),
+            signals=("atlas", "selected", "occupied"),
+        )
+        opts = options(stuck_scene, ())
+        act_idx = next(i for i, o in enumerate(opts) if o.label == "activate")
+        x_s, a_s = features(frame, stuck_scene, opts, [0.] * 96, None)
+        p_before = float(run.policy.probabilities(x_s, a_s)[act_idx])
+
+        monkeypatch.setattr(run.policy, "choose", lambda *a: act_idx)
+        off = run.offer(frame, scene=stuck_scene, captured=10.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(off, True, 10.02)
+        run.offer(frame, scene=stuck_scene, captured=12.4, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        assert run.last_rewards.get("interface_waste", 0.0) <= -1.35
+        assert run.last_rewards.get("reward_net") == 0.0
+        assert run.resolved is None
+        assert float(run.policy.probabilities(x_s, a_s)[act_idx]) < p_before * 0.7
+
+        run.book.supplied = True
+        inserted_scene = Scene(
+            "atlas",
+            (Target("unread", (398, 315)), Target("activate", (415, 402)), Target("close", (600, 16))),
+            signals=("atlas", "selected", "occupied", "inserted", "slot_tier_1"),
+        )
+        hideout_scene = Scene("hideout", (Target("ring", (490, 220)),), inventory_closed=True)
+        off2 = run.offer(frame, scene=inserted_scene, captured=20.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(off2, True, 20.02)
+        run.offer(frame, scene=inserted_scene, captured=20.9, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        assert "interface_waste" not in run.last_rewards
+        monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+        run.offer(frame, scene=hideout_scene, captured=21.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        assert "interface_waste" not in run.last_rewards
+    finally:
+        run.close()
+
+
 

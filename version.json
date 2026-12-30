@@ -1,5 +1,5 @@
 {
-  "version": "1.1.498",
-  "release_notes": "보관함 창 목록 툴팁이 닫기 버튼을 가릴 때 채팅창 오탐으로 AI 판단이 멈추던 결함과 2등급 경로석 툴팁 배경 숫자 비침 미인식을 수정했습니다. _score_frame_safety와 Reader.stash가 개인 보관함 제목·테두리·소지품창 그리드로 가려진 닫기 버튼을 안전하게 구분해 predictions 정지를 막고, _tooltip_level과 item_tier가 '1 -몬스터 레벨: 66' 배경 비침 및 2x 숫자 뭉개짐을 정상 판독해 Target('stone')으로 즉시 추출할 수 있도록 보완했습니다.",
-  "notes": "v1.1.498 보관함 닫기 가림 채팅 오탐(predictions 멈춤) 해소 + 2등급 툴팁 배경 비침 판독 보완"
+  "version": "1.1.499",
+  "release_notes": "아틀라스 지도 장치에서 빈 경로석 슬롯과 비활성 회색 [이동] 버튼이 'occupied' 및 활성 'activate'로 오인식돼 헛클릭을 반복하던 문제를 수정하고, 무반응 [이동] 클릭에 감점과 학습 차단을 적용했습니다. _evaluate_node_panel_at_offset과 activation_point가 초록 지형·회색 버튼·붉은 잠금 석판 행을 활성 버튼 및 삽입 완료로 오판하지 않도록 색상·점수 기준을 바로잡고, 무반응 click/activate 시 interface_waste 감점과 reward_net·부트스트랩 차단이 동작하도록 보완했습니다.",
+  "notes": "v1.1.499 아틀라스 빈 슬롯/비활성 회색 [이동] 오인식 차단 + 무반응 activate 반복 감점 보완"
 }

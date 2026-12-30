@@ -412,7 +412,7 @@ def activation_point(frame, slot):
     cx,cy = x-25+dx+9,y+66+dy+6
     button = frame[cy-8:cy+8,cx-22:cx+22]
     b,g,r = button.mean(axis=(0,1))
-    if r > b+9 and g > b+6 and np.max(button[:,:,2]) > 150:
+    if r > b+9 and g > b+6 and r > g+3 and np.max(button[:,:,2]) > 150:
         return cx,cy
     return None
 
@@ -2207,8 +2207,12 @@ class Reader:
                         bx, by = _pixel(obs.activate_button_point)
                         if 40 <= bx <= frame.shape[1] - 40 and 16 <= by <= frame.shape[0] - 16:
                             b_patch = frame[by - 8:by + 8, bx - 22:bx + 22]
-                            if b_patch.size and float(b_patch[:, :, 2].mean()) > float(b_patch[:, :, 0].mean()) + 6.:
-                                button = (bx, by)
+                            if b_patch.size:
+                                r_m = float(b_patch[:, :, 2].mean())
+                                g_m = float(b_patch[:, :, 1].mean())
+                                b_m = float(b_patch[:, :, 0].mean())
+                                if r_m > b_m + 10. and r_m > g_m + 3.:
+                                    button = (bx, by)
                     if button:
                         targets.append(Target("activate", button))
             elif obs.inventory_open:

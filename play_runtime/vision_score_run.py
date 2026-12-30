@@ -2245,6 +2245,16 @@ class ScoreRun:
                     if previous.action.kind == "click" and previous.action.label == "close" and lost_atlas_setup:
                         self.rewards["setup_lost"] = min(self.rewards.get("setup_lost", 0.), -2.25)
                         self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
+                    elif (previous.action.kind == "click" and previous.action.label == "activate"
+                          and scene.screen == "atlas"
+                          and {"selected", "occupied"}.issubset(scene.signals)
+                          and any(t.name == "activate" for t in scene.targets)
+                          and captured - self.ack_time >= (
+                              2.5 if (self.activation is not None
+                                      and ("inserted" in previous.signals or self._activation_inserted == zone))
+                              else 0.5
+                          )):
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.35)
                     elif (previous.action.kind == "wait"
                           and scene.screen == "atlas"
                           and {"selected", "occupied"}.issubset(scene.signals)

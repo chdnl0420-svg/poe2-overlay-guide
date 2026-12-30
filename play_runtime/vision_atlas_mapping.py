@@ -489,24 +489,25 @@ def _evaluate_node_panel_at_offset(
 
     act_enabled = False
     act_visible = False
-    warm_gold_bright = (r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0)
+    warm_gold_bright = (r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0 and r_m > g_m + 3.5)
     ap_b = apatch[:, :, 0].astype("float32")
     ap_g = apatch[:, :, 1].astype("float32")
     ap_r = apatch[:, :, 2].astype("float32")
-    gold_ratio = float(((ap_r >= 70.0) & (ap_g >= 55.0) & ((ap_r - ap_b) >= 18.0)).mean())
-    bright_mask = ap_r >= 90.0
+    gold_ratio = float(((ap_r >= 70.0) & (ap_g >= 50.0) & ((ap_r - ap_b) >= 18.0) & ((ap_r - ap_g) >= 5.0)).mean())
+    bright_mask = (ap_r >= 90.0) & ((ap_r - ap_g) >= 4.0)
     bright_rb = float((ap_r[bright_mask] - ap_b[bright_mask]).mean()) if bool(bright_mask.any()) else 0.0
     dark_gold_enabled = (
         a_std >= 18.0
         and a_max >= 140.0
-        and (r_m - b_m) >= 8.0
+        and (r_m - b_m) >= 10.0
+        and (r_m - g_m) >= 3.2
         and gold_ratio >= 0.05
         and bright_rb >= 14.0
     )
     if warm_gold_bright or dark_gold_enabled:
         act_enabled = True
         act_visible = True
-    elif a_std >= 18.0 and a_max >= 120.0 and (r_m >= b_m - 12.0):
+    elif a_std >= 18.0 and a_max >= 120.0 and (r_m >= b_m - 12.0) and (g_m - r_m <= 3.5):
         act_visible = True
         act_enabled = False
     if not act_visible:
@@ -528,8 +529,12 @@ def _evaluate_node_panel_at_offset(
     w_mean = float(ws_inner.mean())
     w_std = float(ws_inner.std())
     w_max = float(ws_inner.max())
+    ws_b = ws_inner[:, :, 0].astype("float32")
+    ws_g = ws_inner[:, :, 1].astype("float32")
+    ws_r = ws_inner[:, :, 2].astype("float32")
+    red_lock_ratio = float((((ws_r - ws_g) >= 16.0) & ((ws_g - ws_b) <= 10.0) & (ws_r >= 70.0)).mean())
     slot_is_empty_dark = wb < 22.0 and wr < 22.0 and abs(wb - wr) < 10.0 and w_std < 15.0
-    slot_has_item = w_mean >= 35.0 and w_std >= 25.0 and w_max >= 140.0
+    slot_has_item = w_mean >= 35.0 and w_std >= 25.0 and w_max >= 140.0 and (red_lock_ratio < 0.18 or act_enabled)
     if not (slot_is_empty_dark or slot_has_item):
         return None
 
@@ -557,7 +562,7 @@ def _evaluate_node_panel_at_offset(
     elif require_card_backdrop:
         return None
 
-    score = card_bonus + (35.0 if act_enabled else 20.0) + min(a_std, 40.0) * 0.5
+    score = card_bonus + (28.0 if act_enabled else 25.0) + min(a_std, 40.0) * 0.5
     if slot_is_empty_dark:
         score += max(0.0, 22.0 - w_mean)
     elif slot_has_item:
@@ -692,7 +697,7 @@ def build_atlas_observation_from_frame(
             r_m = float(apatch[:, :, 2].mean())
             g_m = float(apatch[:, :, 1].mean())
             b_m = float(apatch[:, :, 0].mean())
-            if r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0:
+            if r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0 and r_m > g_m + 3.5:
                 activate_pt = (round(acx, 4), round(acy, 4))
                 activate_enabled = True
 
