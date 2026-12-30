@@ -1,5 +1,5 @@
 {
-  "version": "1.1.509",
-  "release_notes": "ScorePolicy 주기/종료 체크포인트 저장을 백그라운드 스레드 비동기 저장(save_async)으로 전환하고 _play_score_frame 직전 워커 하트비트(reflex_bot_status/continuous_stream_status) 갱신을 보강해 2초대 저장 정지로 인한 worker_dispatch 및 연쇄 frame_timeout을 제거했으며, 공용 마을(town) 구역에서 은신처 헌 포탈 오신호(dead_hideout_portal)를 비활성화했습니다.",
-  "notes": "v1.1.509 ScorePolicy 비동기 저장 및 워커 하트비트 갱신(worker_dispatch 제거) · town 센서 보완"
+  "version": "1.1.510",
+  "release_notes": "G_Endgame_Town(지구라트 피난처) 등 허브(hideout·town)에서 완료·시간초과 맵 포탈이 열려 있을 때 dead_hideout_portal(state[370], vec[53]) 기억 비트가 꺼지지 않고 그대로 유지되도록 복원해 헌 포탈 재입장↔귀환 반복을 차단했습니다.",
+  "notes": "v1.1.510 G_Endgame_Town 엔드게임 거점 헌 포탈 기억(dead_hideout_portal) 유지"
 }

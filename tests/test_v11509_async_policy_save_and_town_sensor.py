@@ -56,7 +56,7 @@ def test_v11509_score_run_offer_saves_policy_nonblocking_and_close_flushes(tmp_p
         assert "disk full" in str(exc)
 
 
-def test_v11509_town_treats_zone_as_hideout_without_dead_portal_or_map_overtime(tmp_path):
+def test_v11509_town_treats_zone_as_hideout_without_map_overtime(tmp_path):
     from play_runtime.vision_score_run import ScoreRun
 
     run = ScoreRun(tmp_path, None, "v11509-town")
@@ -76,7 +76,7 @@ def test_v11509_town_treats_zone_as_hideout_without_dead_portal_or_map_overtime(
 
     p_town = run.offer(frame, captured=12.0, zone="G_Endgame_Town:1", kind="town", atlas=False, bound=bound)
     assert p_town.screen == "hideout"
-    assert p_town.state[370] == 0.0
+    assert p_town.state[370] == 1.0
     assert p_town.state[382] == 0.0
     assert p_town.state[383] == 0.0
     assert run.book.private_hub == "HideoutShrine:1"

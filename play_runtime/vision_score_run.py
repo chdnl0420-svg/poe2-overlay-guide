@@ -366,27 +366,23 @@ class ScoreRun:
         self._need_waystone_supply = bool(needed)
 
     def _progress_sensors(self, zone, kind, atlas):
-        raw_kind = str(kind or "").strip().lower()
         zk = normalize_zone_kind(kind)
         if zk == "hideout":
-            if raw_kind in ("town", "town_move"):
-                dead_portal = False
+            unfin = self.book.unfinished
+            if unfin:
+                dead_portal = bool(
+                    unfin in self.book.cleared
+                    or unfin in self.book.overtime_zones
+                    or unfin in self.book.portals
+                    or unfin == self.book.overtime_return
+                    or self.book.is_overtime(unfin)
+                )
             else:
-                unfin = self.book.unfinished
-                if unfin:
-                    dead_portal = bool(
-                        unfin in self.book.cleared
-                        or unfin in self.book.overtime_zones
-                        or unfin in self.book.portals
-                        or unfin == self.book.overtime_return
-                        or self.book.is_overtime(unfin)
-                    )
-                else:
-                    dead_portal = bool(
-                        self.book.last_clear
-                        and self.book.last_clear in self.book.cleared
-                        and self.book.last_clear in self.book.returned
-                    )
+                dead_portal = bool(
+                    self.book.last_clear
+                    and self.book.last_clear in self.book.cleared
+                    and self.book.last_clear in self.book.returned
+                )
             need_supply = bool(self._need_waystone_supply or getattr(self.book, "shortage_from", None))
             return dead_portal, False, False, need_supply
         if atlas and zone:
