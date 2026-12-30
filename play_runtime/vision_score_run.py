@@ -366,23 +366,27 @@ class ScoreRun:
         self._need_waystone_supply = bool(needed)
 
     def _progress_sensors(self, zone, kind, atlas):
+        raw_kind = str(kind or "").strip().lower()
         zk = normalize_zone_kind(kind)
         if zk == "hideout":
-            unfin = self.book.unfinished
-            if unfin:
-                dead_portal = bool(
-                    unfin in self.book.cleared
-                    or unfin in self.book.overtime_zones
-                    or unfin in self.book.portals
-                    or unfin == self.book.overtime_return
-                    or self.book.is_overtime(unfin)
-                )
+            if raw_kind in ("town", "town_move"):
+                dead_portal = False
             else:
-                dead_portal = bool(
-                    self.book.last_clear
-                    and self.book.last_clear in self.book.cleared
-                    and self.book.last_clear in self.book.returned
-                )
+                unfin = self.book.unfinished
+                if unfin:
+                    dead_portal = bool(
+                        unfin in self.book.cleared
+                        or unfin in self.book.overtime_zones
+                        or unfin in self.book.portals
+                        or unfin == self.book.overtime_return
+                        or self.book.is_overtime(unfin)
+                    )
+                else:
+                    dead_portal = bool(
+                        self.book.last_clear
+                        and self.book.last_clear in self.book.cleared
+                        and self.book.last_clear in self.book.returned
+                    )
             need_supply = bool(self._need_waystone_supply or getattr(self.book, "shortage_from", None))
             return dead_portal, False, False, need_supply
         if atlas and zone:
@@ -597,7 +601,16 @@ class ScoreRun:
                 decision_interval_ms=round((captured - previous.captured) * 1000),
             )
             if self.policy.updates % 96 == 0 or terminal:
-                self.policy.save()
+                if (
+                    "save" not in self.policy.__dict__
+                    and type(self.policy).save is ScorePolicy.save
+                    and callable(getattr(self.policy, "save_async", None))
+                ):
+                    started = self.policy.save_async()
+                    if terminal and not started:
+                        self.policy.save()
+                else:
+                    self.policy.save()
                 if self.book.play_seconds:
                     self.book.save()
             self.pending = None

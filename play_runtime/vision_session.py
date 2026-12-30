@@ -113,6 +113,35 @@ def _write_atlas_worker_heartbeats(
     return now_hb
 
 
+def _refresh_worker_heartbeats_if_due(
+    bot,
+    sample,
+    cancel,
+    *,
+    last_hb_mono,
+    now_mono=None,
+    min_interval_sec=0.45,
+    stop_label="",
+    mode_label="",
+    writer=None,
+):
+    if sample is None:
+        return last_hb_mono
+    now_m = float(time.monotonic() if now_mono is None else now_mono)
+    if (now_m - float(last_hb_mono)) < float(min_interval_sec):
+        return last_hb_mono
+    fn = _write_atlas_worker_heartbeats if writer is None else writer
+    fn(
+        bot,
+        sample,
+        cancel,
+        stop_label=stop_label,
+        mode_label=mode_label,
+        now=time.time(),
+    )
+    return now_m
+
+
 _lock = threading.Lock()
 _current_diag = threading.local()
 _MOUSE_KEYS = (1, 2, 4, 5, 6)
@@ -5482,6 +5511,8 @@ def _play(
         last_exc_log_key = None
         last_exc_log_at = -999.0
         liveness_was_recovering = False
+        last_worker_hb_mono = 0.0
+        last_worker_hb_sample = None
 
         initial_wait = target is not None
         focus_confirmed = False
@@ -5636,7 +5667,7 @@ def _play(
                         return ok
 
                     def send(command, params):
-                        nonlocal rejection, completed_command
+                        nonlocal rejection, completed_command, last_worker_hb_mono
                         guard()
                         work_snap = liveness.preflight()
                         diag.record_liveness(work_snap)
@@ -5649,6 +5680,14 @@ def _play(
                         if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
                             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
+                        last_worker_hb_mono = _refresh_worker_heartbeats_if_due(
+                            bot,
+                            last_worker_hb_sample,
+                            cancel,
+                            last_hb_mono=last_worker_hb_mono,
+                            stop_label=stop_label,
+                            mode_label=mode_label,
+                        )
                         m4 = command == "click" and params.get("button") == "x1"
                         begin = time.monotonic()
                         if command != "mouse_curve":
@@ -5938,6 +5977,8 @@ def _play(
                         stop_label=stop_label,
                         mode_label=mode_label,
                     )
+                    last_worker_hb_sample = sample
+                    last_worker_hb_mono = time.monotonic()
                     pre_kind = "unknown"
                     pre_changed = False
                     if score_run is not None:

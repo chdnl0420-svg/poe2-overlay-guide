@@ -1,5 +1,5 @@
 {
-  "version": "1.1.508",
-  "release_notes": "일시적 NO_FRAME(frame_timeout/capture_no_frame) 이후 정적 은신처 화면에서 allow_play=False와 움직임 요구가 서로 맞물려 recovering_frames에 영구 고착되던 교착을 해소해, OS 행/데드락/프레임 정지(FROZEN_SCREEN) 방어는 그대로 유지한 채 정상 새 프레임 연속 수신(>=req_frames/req_span/req_os) 시 HEALTHY_IDLE로 즉시 복귀하도록 수정했습니다.",
-  "notes": "v1.1.508 NO_FRAME 이후 recovering_frames 영구 고착 해소"
+  "version": "1.1.509",
+  "release_notes": "ScorePolicy 주기/종료 체크포인트 저장을 백그라운드 스레드 비동기 저장(save_async)으로 전환하고 _play_score_frame 직전 워커 하트비트(reflex_bot_status/continuous_stream_status) 갱신을 보강해 2초대 저장 정지로 인한 worker_dispatch 및 연쇄 frame_timeout을 제거했으며, 공용 마을(town) 구역에서 은신처 헌 포탈 오신호(dead_hideout_portal)를 비활성화했습니다.",
+  "notes": "v1.1.509 ScorePolicy 비동기 저장 및 워커 하트비트 갱신(worker_dispatch 제거) · town 센서 보완"
 }

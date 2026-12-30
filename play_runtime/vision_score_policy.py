@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 
 import numpy as np
 
@@ -367,6 +368,12 @@ class ScorePolicy:
         self.updates = 0
         self.last_saved_sha256 = None
         self.replay = deque(maxlen=2048)
+        self._save_lock = threading.Lock()
+        self._save_state_lock = threading.Lock()
+        self._save_thread = None
+        self._save_in_flight = False
+        self._save_error = None
+        self._saved_updates = -1
         if self.path.exists():
             allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
             self._restore(allowed_dims, previous_action_dim)
@@ -526,25 +533,85 @@ class ScorePolicy:
                 return True
         return False
 
-    def save(self):
+    def _snapshot_payload(self):
         if not self.replay:
+            return None
+        params = tuple(p.copy() for p in self._parameters())
+        updates = int(self.updates)
+        rows = list(self.replay)
+        return self.path, params, updates, rows
+
+    def _write_snapshot(self, payload):
+        if payload is None:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        x, a, rewards, nx, options = zip(*self.replay)
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
-            tmp = Path(f.name)
-            try:
-                np.savez_compressed(f, *self._parameters(), updates=self.updates,
-                                    states=x, actions=a, rewards=rewards, following=nx,
-                                    sizes=[len(o) for o in options], choices=np.concatenate(options))
-                f.flush()
-                f.close()
-                saved_sha = hashlib.sha256(tmp.read_bytes()).hexdigest()
-                os.replace(tmp, self.path)
-                self.last_saved_sha256 = saved_sha
-            finally:
-                f.close()
-                tmp.unlink(missing_ok=True)
+        path, params, updates, rows = payload
+        path.parent.mkdir(parents=True, exist_ok=True)
+        x, a, rewards, nx, options = zip(*rows)
+        with self._save_lock:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                tmp = Path(f.name)
+                try:
+                    np.savez_compressed(f, *params, updates=updates,
+                                        states=x, actions=a, rewards=rewards, following=nx,
+                                        sizes=[len(o) for o in options], choices=np.concatenate(options))
+                    f.flush()
+                    f.close()
+                    saved_sha = hashlib.sha256(tmp.read_bytes()).hexdigest()
+                    os.replace(tmp, path)
+                    self.last_saved_sha256 = saved_sha
+                    self._saved_updates = int(updates)
+                finally:
+                    f.close()
+                    tmp.unlink(missing_ok=True)
+
+    def _run_async_snapshot(self, payload):
+        try:
+            self._write_snapshot(payload)
+        except Exception as exc:
+            with self._save_state_lock:
+                self._save_error = exc
+        finally:
+            with self._save_state_lock:
+                self._save_in_flight = False
+
+    def wait_save(self, timeout=None):
+        with self._save_state_lock:
+            thread = self._save_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._save_state_lock:
+            err = self._save_error
+            self._save_error = None
+        if err is not None:
+            raise err
+
+    def save_async(self):
+        if not self.replay:
+            return False
+        with self._save_state_lock:
+            if self._save_in_flight:
+                return False
+            payload = self._snapshot_payload()
+            if payload is None:
+                return False
+            self._save_in_flight = True
+            self._save_error = None
+            t = threading.Thread(
+                target=self._run_async_snapshot,
+                args=(payload,),
+                daemon=True,
+                name="score-policy-save",
+            )
+            self._save_thread = t
+            t.start()
+            return True
+
+    def save(self):
+        self.wait_save()
+        payload = self._snapshot_payload()
+        if payload is None or (payload[2] == self._saved_updates and self.path.is_file()):
+            return
+        self._write_snapshot(payload)
 
     def _restore(self, previous_dim, previous_action_dim):
         with np.load(self.path, allow_pickle=False) as data:
