@@ -199,8 +199,14 @@ def test_v11503_pretrain_bootstraps_positive_and_negative_demos(tmp_path):
     assert (out_dir / "score_policy_v1.npz").is_file()
 
     opts = pure_options(())
-    pos_idx = next(i for i, o in enumerate(opts) if o.kind == "transfer" and o.point == (450, 224))
-    neg_idx = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (750, 160))
+    pos_idx = min(
+        (i for i, o in enumerate(opts) if o.kind == "transfer" and o.point),
+        key=lambda i: (opts[i].point[0] - 450) ** 2 + (opts[i].point[1] - 224) ** 2,
+    )
+    neg_idx = min(
+        (i for i, o in enumerate(opts) if o.kind == "click" and o.point),
+        key=lambda i: (opts[i].point[0] - 750) ** 2 + (opts[i].point[1] - 160) ** 2,
+    )
     st_pos = encode_visual_state(f_pos_b, None, zone_kind="stash")
     st_neg = encode_visual_state(f_neg_b, None, zone_kind="hideout")
     q_pos = pol.values(st_pos, pure_features(f_pos_b, [opts[pos_idx]]))[0]

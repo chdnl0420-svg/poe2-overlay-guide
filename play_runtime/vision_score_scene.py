@@ -698,19 +698,28 @@ _DODGE_POINTS = tuple(
 )
 
 
-_GRID_16X9_POINTS = tuple(
-    (round((c + 0.5) * 960 / 16), round((r + 0.5) * 576 / 9))
-    for r in range(9)
-    for c in range(16)
-    if is_safe_grid_point(round((c + 0.5) * 960 / 16), round((r + 0.5) * 576 / 9))
+_GRID_24X14_POINTS = tuple(
+    dict.fromkeys(
+        (round((c + 0.5) * 960 / 24), round((r + 0.5) * 576 / 14))
+        for r in range(14)
+        for c in range(24)
+        if is_safe_grid_point(round((c + 0.5) * 960 / 24), round((r + 0.5) * 576 / 14))
+    )
 )
+_TOP_MODAL_BAR_POINTS = tuple(
+    (x, y)
+    for y in (16, 42, 92)
+    for x in range(90, 931, 15)
+    if is_safe_grid_point(x, y)
+)
+_CLICK_GRID_POINTS = tuple(dict.fromkeys((*_GRID_24X14_POINTS, *_TOP_MODAL_BAR_POINTS)))
 
 
 def pure_options(bound, *, atlas_bound=False, zone_kind="other"):
     choices = [Option("wait", duration=0.5)]
-    for pt in _GRID_16X9_POINTS:
+    for pt in _CLICK_GRID_POINTS:
         choices.append(Option("click", point=pt, duration=0.45))
-    for pt in _GRID_16X9_POINTS:
+    for pt in _GRID_24X14_POINTS:
         choices.append(Option("transfer", point=pt, duration=0.45))
     moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
     choices.extend(Option("play", m, duration=0.58) for m in moves if m)
@@ -791,9 +800,37 @@ def encode_visual_state(
     ]).astype(np.float32)
 
 
+def _fine_feature_maps(frame, prev_frame=None):
+    if (not isinstance(frame, np.ndarray) or frame.ndim != 3
+            or frame.shape[2] != 3 or frame.shape[0] <= 0 or frame.shape[1] <= 0):
+        return (
+            np.zeros((72, 120, 3), dtype=np.float32),
+            np.zeros((72, 120), dtype=np.float32),
+            np.zeros((72, 120), dtype=np.float32),
+        )
+    small = cv2.resize(frame, (120, 72), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
+    small_box = cv2.boxFilter(small, -1, (3, 3))
+    gray = cv2.cvtColor(cv2.resize(frame, (240, 144), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    edge_mag = np.minimum(1.0, (np.abs(gx) + np.abs(gy)) * (1.0 / 510.0))
+    edge = cv2.boxFilter(cv2.resize(edge_mag, (120, 72), interpolation=cv2.INTER_AREA), -1, (3, 3))
+    if (prev_frame is not None and isinstance(prev_frame, np.ndarray)
+            and prev_frame.ndim == 3 and prev_frame.shape[2] == 3 and prev_frame.shape[:2] == frame.shape[:2]):
+        prev_small = cv2.resize(prev_frame, (120, 72), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
+        diff = cv2.boxFilter(np.abs(small - prev_small).mean(axis=2), -1, (3, 3))
+    else:
+        diff = np.zeros((72, 120), dtype=np.float32)
+    return small_box, edge, diff
+
+
 def pure_features(frame, choices, prev_frame=None):
-    small, edge_12x6, diff_12x6 = _frame_edge_diff_maps(frame, prev_frame)
     out = np.zeros((len(choices), ACTION_DIM), dtype=np.float32)
+    if not choices:
+        return out
+    small, edge_fine, diff_fine = _fine_feature_maps(frame, prev_frame)
+    pts_idx = []
+    pts_xy = []
     for idx, opt in enumerate(choices):
         if opt.kind in PURE_TYPES:
             out[idx, PURE_TYPES.index(opt.kind)] = 1.0
@@ -801,22 +838,26 @@ def pure_features(frame, choices, prev_frame=None):
             if key in _KEYS:
                 out[idx, 6 + _KEYS.index(key)] = 1.0
         if opt.point:
-            px, py = float(opt.point[0]), float(opt.point[1])
-            u = float(np.clip(px / 960.0, 0.0, 1.0))
-            v = float(np.clip(py / 576.0, 0.0, 1.0))
-            out[idx, 21] = (px - 480.0) / 480.0
-            out[idx, 22] = (py - 288.0) / 288.0
-            d2 = ((_SPATIAL_4X4_CENTERS[:, 0] - u) ** 2 + (_SPATIAL_4X4_CENTERS[:, 1] - v) ** 2) / (2.0 * 0.22 * 0.22)
-            out[idx, 23:39] = np.exp(-d2)
-            gx = min(11, max(0, int(u * 12.0)))
-            gy = min(5, max(0, int(v * 6.0)))
-            out[idx, 39:42] = small[gy, gx] - 0.5
-            out[idx, 42] = edge_12x6[gy, gx]
-            out[idx, 43] = diff_12x6[gy, gx]
+            pts_idx.append(idx)
+            pts_xy.append((float(opt.point[0]), float(opt.point[1])))
         out[idx, 44] = float(opt.label == "open_tab_map")
         out[idx, 45] = float(opt.label == "open_market")
         out[idx, 46] = float(opt.label == "open_atlas_tree")
         out[idx, 47] = float(opt.duration) / 2.0
+    if pts_idx:
+        pts = np.asarray(pts_xy, dtype=np.float32)
+        u = np.clip(pts[:, 0] / 960.0, 0.0, 1.0)
+        v = np.clip(pts[:, 1] / 576.0, 0.0, 1.0)
+        out[pts_idx, 21] = (pts[:, 0] - 480.0) / 480.0
+        out[pts_idx, 22] = (pts[:, 1] - 288.0) / 288.0
+        dx = _SPATIAL_4X4_CENTERS[None, :, 0] - u[:, None]
+        dy = _SPATIAL_4X4_CENTERS[None, :, 1] - v[:, None]
+        out[pts_idx, 23:39] = np.exp(-(dx * dx + dy * dy) / (2.0 * 0.22 * 0.22))
+        gx = np.clip(np.rint(u * 120.0 - 0.5).astype(np.int32), 0, 119)
+        gy = np.clip(np.rint(v * 72.0 - 0.5).astype(np.int32), 0, 71)
+        out[pts_idx, 39:42] = small[gy, gx] - 0.5
+        out[pts_idx, 42] = edge_fine[gy, gx]
+        out[pts_idx, 43] = diff_fine[gy, gx]
     return out
 
 
