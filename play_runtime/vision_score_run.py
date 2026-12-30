@@ -181,7 +181,8 @@ class ScoreRun:
         self._prev_frame = None
         self._prev_cursor = None
         self._prev_action_vec = None
-        self._prev_progress = (False, False, False)
+        self._prev_progress = (False, False, False, False)
+        self._need_waystone_supply = False
         self._repeat_action_key = None
         self._repeat_streak = 0
         self._stagnant_since = None
@@ -333,6 +334,7 @@ class ScoreRun:
         signals = ["pure_telemetry"]
         boss_grace = False
         if atlas and zone:
+            self._need_waystone_supply = False
             if (self.book.kind == "hideout" and self.book.zone
                     and self.book.zone == self.book.private_hub and not deaths):
                 signals.extend(("portal_entry", "activation_entry"))
@@ -360,6 +362,9 @@ class ScoreRun:
                 self.book.mark_overtime(zone)
         self.zone = zone
 
+    def mark_waystone_supply_needed(self, needed=True):
+        self._need_waystone_supply = bool(needed)
+
     def _progress_sensors(self, zone, kind, atlas):
         zk = normalize_zone_kind(kind)
         if zk == "hideout":
@@ -378,10 +383,11 @@ class ScoreRun:
                     and self.book.last_clear in self.book.cleared
                     and self.book.last_clear in self.book.returned
                 )
-            return dead_portal, False, False
+            need_supply = bool(self._need_waystone_supply or getattr(self.book, "shortage_from", None))
+            return dead_portal, False, False, need_supply
         if atlas and zone:
-            return False, bool(zone in self.book.cleared), bool(self.book.is_overtime(zone))
-        return False, False, False
+            return False, bool(zone in self.book.cleared), bool(self.book.is_overtime(zone)), False
+        return False, False, False, bool(self._need_waystone_supply)
 
     def _update_stagnation_clock(self, frame, captured):
         if not isinstance(frame, np.ndarray) or frame.ndim != 3:
@@ -418,7 +424,7 @@ class ScoreRun:
         self._prev_frame = None
         self._prev_cursor = None
         self._prev_action_vec = None
-        self._prev_progress = (False, False, False)
+        self._prev_progress = (False, False, False, False)
         self._repeat_action_key = None
         self._repeat_streak = 0
         self._stagnant_since = None
@@ -462,7 +468,9 @@ class ScoreRun:
             self.dead = False
         previous = self.pending
         self._observe_zone_telemetry(frame, zone, kind or "other", bool(atlas), deaths_n, captured)
-        cur_dead_portal, cur_map_cleared, cur_map_overtime = self._progress_sensors(zone, kind or "other", bool(atlas))
+        cur_dead_portal, cur_map_cleared, cur_map_overtime, cur_need_supply = self._progress_sensors(
+            zone, kind or "other", bool(atlas)
+        )
         holding = (previous is not None and zone == previous.zone and not deaths_n
                    and captured - self.ack_time < previous.action.duration)
         if holding:
@@ -479,6 +487,7 @@ class ScoreRun:
             dead_hideout_portal=cur_dead_portal,
             map_cleared=cur_map_cleared,
             map_overtime=cur_map_overtime,
+            need_waystone_supply=cur_need_supply,
         )
         vectors = pure_features(frame, choices, prev_frame=self._prev_frame)
         stalled_sec = self._update_stagnation_clock(frame, captured)
@@ -491,13 +500,14 @@ class ScoreRun:
                     if isinstance(self._prev_frame, np.ndarray) and self._prev_frame.shape == frame.shape
                     else frame
                 )
-            prev_dead_portal, prev_map_cleared, prev_map_overtime = self._prev_progress
+            prev_dead_portal, prev_map_cleared, prev_map_overtime, prev_need_supply = self._prev_progress
             rn_act_vec = reward_net_action_vec(
                 before_frame,
                 previous.action,
                 dead_hideout_portal=prev_dead_portal,
                 map_cleared=prev_map_cleared,
                 map_overtime=prev_map_overtime,
+                need_waystone_supply=prev_need_supply,
             )
             prev_zk = normalize_zone_kind(previous.screen)
             has_net = self.reward_net is not None
@@ -546,6 +556,7 @@ class ScoreRun:
                         "map_overtime": map_overtime,
                         "map_cleared": map_cleared,
                         "dead_hideout_portal": prev_dead_portal,
+                        "need_waystone_supply": prev_need_supply,
                         "repeat_streak": int(self._repeat_streak),
                     },
                 )
@@ -599,7 +610,7 @@ class ScoreRun:
             frame_copy,
             action.point if action.point else cursor,
             vectors[index].copy(),
-            (cur_dead_portal, cur_map_cleared, cur_map_overtime),
+            (cur_dead_portal, cur_map_cleared, cur_map_overtime, cur_need_supply),
         )
         self.last_frame = captured
         self.proposal = Offer(

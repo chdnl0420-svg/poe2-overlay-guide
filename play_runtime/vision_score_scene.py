@@ -708,8 +708,8 @@ _GRID_24X14_POINTS = tuple(
 )
 _TOP_MODAL_BAR_POINTS = tuple(
     (x, y)
-    for y in (16, 42, 92)
-    for x in range(90, 931, 15)
+    for y in (16, 36, 42, 48, 92)
+    for x in range(90, 945, 10)
     if is_safe_grid_point(x, y)
 )
 _CLICK_GRID_POINTS = tuple(dict.fromkeys((*_GRID_24X14_POINTS, *_TOP_MODAL_BAR_POINTS)))
@@ -767,6 +767,7 @@ def encode_visual_state(
     dead_hideout_portal=False,
     map_cleared=False,
     map_overtime=False,
+    need_waystone_supply=False,
 ):
     small, edge_12x6, diff_12x6 = _frame_edge_diff_maps(frame, prev_frame)
     zk = normalize_zone_kind(zone_kind)
@@ -786,8 +787,8 @@ def encode_visual_state(
         act_sum[8] = float(pv[2] > 0.5 or pv[3] > 0.5 or abs(pv[21]) > 1e-4 or abs(pv[22]) > 1e-4)
         act_sum[9] = float(pv[10] > 0.5 or pv[13:21].any())
         act_sum[10] = pv[11]
-        act_sum[11] = pv[12]
     act_sum[0] = 1.0 if dead_hideout_portal else 0.0
+    act_sum[11] = 1.0 if need_waystone_supply else 0.0
     act_sum[12] = 1.0 if map_cleared else 0.0
     act_sum[13] = 1.0 if map_overtime else 0.0
     return np.concatenate([
@@ -874,7 +875,15 @@ def pure_action_groups(vectors):
     return out
 
 
-def reward_net_action_vec(frame, opt, *, dead_hideout_portal=False, map_cleared=False, map_overtime=False):
+def reward_net_action_vec(
+    frame,
+    opt,
+    *,
+    dead_hideout_portal=False,
+    map_cleared=False,
+    map_overtime=False,
+    need_waystone_supply=False,
+):
     vec = np.zeros(56, dtype=np.float32)
     if opt.kind == "wait":
         vec[0] = 1.0
@@ -914,6 +923,7 @@ def reward_net_action_vec(frame, opt, *, dead_hideout_portal=False, map_cleared=
             if patch.size:
                 vec[base + 3:base + 6] = patch.mean(axis=(0, 1)) / 510.0
     vec[base + 2] = float(opt.duration) / 2.0
+    vec[52] = 1.0 if need_waystone_supply else 0.0
     vec[53] = 1.0 if dead_hideout_portal else 0.0
     vec[54] = 1.0 if map_cleared else 0.0
     vec[55] = 1.0 if map_overtime else 0.0
