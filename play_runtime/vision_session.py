@@ -294,6 +294,8 @@ _PER_ACTION_VETO_CODES = frozenset({
     "aim_changed",
     "cursor_mismatch",
     "right_exec_veto",
+    "equipped_danger_zone_blocked",
+    "destroy_confirm_blocked",
 })
 _RESTART_SESSION_CODES = frozenset({
     "game_unavailable",
@@ -4021,7 +4023,8 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False, allow_m4=Fal
 
 
 def _clear_aim(bot, frame, point, *, allow_ground_label=False):
-    from .vision_atlas_mapping import _detect_inventory_panel_header, is_point_in_equipped_danger_zone
+    from .vision_atlas_mapping import is_point_in_equipped_danger_zone
+    from .vision_score_scene import _is_destroy_confirm_danger_point, _is_inventory_panel_open
     x, y = point
     _require(
         12 <= x <= 947 and 12 <= y <= 563,
@@ -4029,13 +4032,19 @@ def _clear_aim(bot, frame, point, *, allow_ground_label=False):
         code="aim_out_of_bounds",
         category="guard",
     )
-    if any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True)):
+    if _is_inventory_panel_open(frame):
         _require(
             not is_point_in_equipped_danger_zone(x / 960.0, y / 576.0),
             "장착 장비 보호 구역 조준이 차단되었습니다.",
             code="equipped_danger_zone_blocked",
             category="guard",
         )
+    _require(
+        not _is_destroy_confirm_danger_point(frame, x, y),
+        "아이템 파괴 확인창의 파괴 버튼 클릭이 차단되었습니다.",
+        code="destroy_confirm_blocked",
+        category="guard",
+    )
 
 
 def _confirmed(previous, point):
@@ -4329,6 +4338,15 @@ def _score_ui(offer, shot, view, send, *, frames=None):
     result = send("click", params)
     return (result.get("ok") is True and not _is_cooldown_result(result)
             and not any(result.get(k) for k in ("skipped", "redirected", "vetoed", "error")))
+
+
+def _run_score_ui_choice(choice, selected, shot, view, send, allow, actions, release_held_inputs):
+    release_held_inputs()
+    if choice.kind == "wait":
+        return not _actions_holding(actions)
+    if allow():
+        return _score_ui(selected, shot, view, send)
+    return False
 
 
 def _play(
@@ -5755,11 +5773,9 @@ def _play(
                             if atlas_binding(config_text):
                                 acked = send("press_key",dict(keys="Ctrl+U",holdMs=45)).get("ok") is True
                         elif choice.kind != "play":
-                            release_held_inputs()
-                            if choice.kind == "wait":
-                                acked = not _actions_holding(actions)
-                            else:
-                                acked = _score_ui(selected, shot, view, send)
+                            acked = _run_score_ui_choice(
+                                choice, selected, shot, view, send, allow, actions, release_held_inputs
+                            )
                         elif choice.keys == ("flask",):
                             release_held_inputs()
                             if allow():

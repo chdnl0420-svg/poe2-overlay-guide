@@ -80,10 +80,13 @@ def _resolve_point(prediction, shot, frame, *, sampled=None):
     if not walk_only:
         if not (0.02 <= u <= 0.98 and 0.02 <= v <= 0.98):
             return None, "cursor_bounds", False
-        from .vision_atlas_mapping import _detect_inventory_panel_header, is_point_in_equipped_danger_zone
-        if any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True)):
+        from .vision_atlas_mapping import is_point_in_equipped_danger_zone
+        from .vision_score_scene import _is_destroy_confirm_danger_point, _is_inventory_panel_open
+        if _is_inventory_panel_open(frame):
             if is_point_in_equipped_danger_zone(float(u), float(v)):
                 return None, "equipped_danger_zone_blocked", False
+        if _is_destroy_confirm_danger_point(frame, float(u) * 960.0, float(v) * 576.0):
+            return None, "destroy_confirm_blocked", False
         dx, dy = round(u * w), round(v * h)
         return {"x": x + dx, "y": y + dy}, "", False
     return _safe_walk_point(x, y, w, h), "", False

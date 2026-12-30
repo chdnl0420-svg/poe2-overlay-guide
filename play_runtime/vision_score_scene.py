@@ -1536,8 +1536,15 @@ def _has_inventory_grid_frame(frame):
         return False
     area = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     pitch = 576 * .0486
-    if (_grid_axis(area[328:449].mean(axis=0), 960 * .683, pitch, 12) is not None
-            and _grid_axis(area[:, 668:941].mean(axis=1), 576 * .55, pitch, 5) is not None):
+    x_ok = (
+        _grid_axis(area[328:449].mean(axis=0), 960 * .683, pitch, 12) is not None
+        or _grid_axis(area[395:452].mean(axis=0), 960 * .683, pitch, 12) is not None
+    )
+    y_ok = (
+        _grid_axis(area[:, 668:941].mean(axis=1), 576 * .55, pitch, 5) is not None
+        or _grid_axis(area[:, 810:941].mean(axis=1), 576 * .55, pitch, 5) is not None
+    )
+    if x_ok and y_ok:
         return True
     if float((area[320:460, 660:945] < 45).mean()) < .60:
         return False
@@ -1545,6 +1552,57 @@ def _has_inventory_grid_frame(frame):
     rows = np.flatnonzero((np.diff(roi, axis=0) > 8).mean(axis=1) >= .35)
     cols = np.flatnonzero((np.diff(roi, axis=1) > 7).mean(axis=0) >= .30)
     return _has_periodic_grid_lines(rows, 22, 30) and _has_periodic_grid_lines(cols, 21, 29)
+
+
+def _is_inventory_panel_open(frame):
+    if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
+        return False
+    from .vision_atlas_mapping import _detect_inventory_panel_header
+    return (
+        any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True))
+        or _has_inventory_grid_frame(frame)
+    )
+
+
+def _destroy_confirm_danger_bounds(frame):
+    if frame is None or getattr(frame, "shape", None) != (576, 960, 3):
+        return None
+    from . import demo_recording as demo
+    rects = demo._atlas_button_rects(frame, 235, 355, x0=340, x1=620)
+    for i, a in enumerate(rects):
+        for b in rects[i + 1:]:
+            if (
+                265 <= a[1]
+                and b[3] <= 340
+                and 365 <= a[0] < a[2] < 480
+                and 480 < b[0] < b[2] <= 595
+                and abs(a[1] - b[1]) <= 4
+                and abs(a[3] - b[3]) <= 4
+                and 30 <= (b[0] - a[2]) <= 110
+                and abs((a[2] - a[0]) - (b[2] - b[0])) <= 12
+            ):
+                rim_y0 = max(1, a[1] - 46)
+                rim_y1 = max(rim_y0 + 2, a[1] - 18)
+                rim_band = frame[rim_y0 - 1:rim_y1, 395:565].max(axis=2).astype(np.int16)
+                has_top_rim = bool(rim_band.shape[0] >= 2 and np.any((np.diff(rim_band, axis=0) < -10).mean(axis=1) >= .55))
+                y0 = max(0, a[1] - 28)
+                y1 = max(y0 + 1, a[1] - 2)
+                if has_top_rim and float((frame[y0:y1, 395:565].max(axis=2) < 55).mean()) >= .65:
+                    return (
+                        b[0] - 10,
+                        b[1] - 9,
+                        b[2] + 29,
+                        b[3] + 9,
+                    )
+    return None
+
+
+def _is_destroy_confirm_danger_point(frame, x, y):
+    bounds = _destroy_confirm_danger_bounds(frame)
+    if bounds is None:
+        return False
+    x0, y0, x1, y1 = bounds
+    return x0 <= float(x) <= x1 and y0 <= float(y) <= y1
 
 
 def _has_portal_plaque(frame, cx, y):

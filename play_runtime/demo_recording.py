@@ -623,11 +623,15 @@ _ATLAS_OCR_LOCK = threading.Lock()
 _ATLAS_OCR_READER = None
 
 
-def _atlas_button_rects(frame, top_y, bottom_y):
-    if bottom_y - top_y < 16:
+def _atlas_button_rects(frame, top_y, bottom_y, x0=380, x1=580):
+    if frame is None or bottom_y - top_y < 16:
         return ()
     y0 = max(0, top_y)
-    roi = frame[y0:min(frame.shape[0], bottom_y + 1), 380:580].max(axis=2).astype(np.int16)
+    bx0 = max(0, int(x0))
+    bx1 = min(frame.shape[1], int(x1))
+    if bx1 - bx0 < 30:
+        return ()
+    roi = frame[y0:min(frame.shape[0], bottom_y + 1), bx0:bx1].max(axis=2).astype(np.int16)
     h, w = roi.shape
     rects = []
     for y1 in range(1, h - 13):
@@ -649,7 +653,7 @@ def _atlas_button_rects(frame, top_y, bottom_y):
                 left_closed = c0 > 1 and (np.abs(roi[y1:y2 + 1, c0] - roi[y1:y2 + 1, c0 - 1]) > 10).mean() >= .7
                 right_closed = c1 < w - 1 and (np.abs(roi[y1:y2 + 1, c1 - 1] - roi[y1:y2 + 1, c1]) > 10).mean() >= .7
                 if left_closed and right_closed:
-                    rect = (380 + int(c0), y0 + int(y1), 380 + int(c1), y0 + int(y2) + 1)
+                    rect = (bx0 + int(c0), y0 + int(y1), bx0 + int(c1), y0 + int(y2) + 1)
                     if not any(abs(r[0] - rect[0]) <= 8 and abs(r[1] - rect[1]) <= 8 and abs(r[2] - rect[2]) <= 8 for r in rects):
                         rects.append(rect)
     return tuple(sorted(rects, key=lambda r: (r[0], r[1])))
