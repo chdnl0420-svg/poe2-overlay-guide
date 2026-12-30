@@ -946,11 +946,11 @@ class LearningPage(QtWidgets.QWidget):
         self._escape_timer = QtCore.QTimer(self)
         self._escape_timer.timeout.connect(self._check_escape)
 
-        self.progress.connect(self._progress)
-        self.finished.connect(self._done)
-        self.upload_progress.connect(self._on_upload_progress)
-        self._run_progress.connect(self._on_run_progress)
-        self._run_finished.connect(self._on_run_finished)
+        self.progress.connect(self._progress, QtCore.Qt.QueuedConnection)
+        self.finished.connect(self._done, QtCore.Qt.QueuedConnection)
+        self.upload_progress.connect(self._on_upload_progress, QtCore.Qt.QueuedConnection)
+        self._run_progress.connect(self._on_run_progress, QtCore.Qt.QueuedConnection)
+        self._run_finished.connect(self._on_run_finished, QtCore.Qt.QueuedConnection)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll)
         self._startup_trace("lp_step=sync")
@@ -1686,7 +1686,10 @@ class LearningPage(QtWidgets.QWidget):
                 except OSError:
                     rows = None
             if not self._closing:
-                self.history_ready.emit(index, (rows, durations, generation))
+                try:
+                    self.history_ready.emit(index, (rows, durations, generation))
+                except RuntimeError:
+                    pass
         Thread(target=read, daemon=True, name="learning-history").start()
 
     @QtCore.Slot(int, object)
@@ -1985,7 +1988,10 @@ class LearningPage(QtWidgets.QWidget):
         def emit(message):
             if self._closing or run_id != self._active_run_id or cancel_event.is_set():
                 return
-            self._run_progress.emit(run_id, str(message))
+            try:
+                self._run_progress.emit(run_id, str(message))
+            except RuntimeError:
+                pass
         return emit
 
     @QtCore.Slot(int, str)
@@ -3629,18 +3635,35 @@ class LearningPage(QtWidgets.QWidget):
 
     def _toggle_play(self):
         if not self.is_playing():
+            self._crash_resume_cancelled = False
+            self._crash_resume_pending = False
+            self._stop_crash_resume_latch()
             self._vision("vision_play")
 
     def _continue_vision_play(self, *, skip_flag=False):
         if not skip_flag:
             self._vision_play_sync_busy = False
-        if self._closing or not self._vision_allowed("vision_play") or self.is_playing():
+        crash_pending = bool(getattr(self, "_crash_resume_pending", False))
+        if getattr(self, "_crash_resume_cancelled", False) or (crash_pending and self._crash_resume_esc_hit()):
+            self._abort_crash_resume()
             return
+        if self._closing or not self._vision_allowed("vision_play") or self.is_playing():
+            if crash_pending:
+                self._abort_crash_resume()
+            return
+        if crash_pending:
+            self._crash_resume_pending = False
+            self._stop_crash_resume_latch()
         play_snapshot = self._vision_model_snapshot()
         self._start_vision_play_job(practice=True, expected_snapshot=play_snapshot)
 
     def _vision(self, job):
         if job != "vision_play" or not self._vision_allowed(job):
+            return
+        if getattr(self, "_crash_resume_pending", False) and (
+            getattr(self, "_crash_resume_cancelled", False) or self._crash_resume_esc_hit()
+        ):
+            self._abort_crash_resume()
             return
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             if getattr(self, "_vision_play_sync_busy", False):
@@ -3661,24 +3684,32 @@ class LearningPage(QtWidgets.QWidget):
         self._continue_vision_play(skip_flag=True)
 
     def eventFilter(self, obj, event):
-        if (event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape
-                and self._job in _PLAYBACK):
-            self._cancel_vision(reason="escape")
+        if event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape:
+            if self._job in _PLAYBACK:
+                self._cancel_vision(reason="escape")
+            elif getattr(self, "_crash_resume_pending", False):
+                self._abort_crash_resume()
         return super().eventFilter(obj, event)
 
     def _check_escape(self):
         from . import demo_recording as demo
         if self._job in _PLAYBACK and demo.physical_esc_triggered():
             self._cancel_vision(reason="escape")
+        elif getattr(self, "_crash_resume_pending", False) and self._crash_resume_esc_hit():
+            self._abort_crash_resume()
 
     def _end_escape_watch(self):
         self._escape_timer.stop()
-        QtWidgets.QApplication.instance().removeEventFilter(self)
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
 
     def _stop_vision(self):
         self._cancel_vision(reason="manual_stop")
 
     def _cancel_vision(self, reason=None):
+        if getattr(self, "_crash_resume_pending", False):
+            self._abort_crash_resume()
         if self._job in _VISION:
             if self._job in _PLAYBACK and not self._cancel.is_set():
                 self._cancel._vision_cancel_reason = reason or "manual_stop"
@@ -3697,6 +3728,122 @@ class LearningPage(QtWidgets.QWidget):
         except OSError as exc:
             self._set_rec_state("폴더 오류", "error")
             self._set_operation(str(exc))
+
+    @staticmethod
+    def _is_game_process_alive():
+        from .game_frames import is_game_process_alive
+        return is_game_process_alive()
+
+    def should_auto_resume_vision_play(self, *, crash_restarted=False, is_game_alive_fn=None):
+        if not crash_restarted or self._closing or self._recording or self._job or self.block_play():
+            return False
+        if not self._vision_allowed("vision_play"):
+            return False
+        status_path = self.root / "vision_session_status.json"
+        try:
+            if not status_path.is_file() or (time.time() - status_path.stat().st_mtime) > 1800.0:
+                return False
+        except OSError:
+            return False
+        diag = self._read_report(status_path)
+        if diag.get("running") is not True:
+            return False
+        if str(diag.get("ended_at") or "").strip():
+            return False
+        if str(diag.get("cancel_reason") or "").strip():
+            return False
+        stop_codes = ("escape", "cancelled", "manual_stop", "app_close", "emergency_stop")
+        if str(diag.get("reason_code") or "").strip() in stop_codes:
+            return False
+        if str(diag.get("last_reason_code") or "").strip() in stop_codes:
+            return False
+        try:
+            from . import vision_io_core as bot
+            for flag in (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG):
+                if flag.exists():
+                    return False
+        except Exception:
+            return False
+        alive_fn = is_game_alive_fn or self._is_game_process_alive
+        return bool(alive_fn())
+
+    def _stop_crash_resume_latch(self):
+        latch = getattr(self, "_crash_resume_latch", None)
+        self._crash_resume_latch = None
+        if latch is not None:
+            try:
+                latch.stop()
+            except Exception:
+                pass
+
+    def _crash_resume_esc_hit(self):
+        latch = getattr(self, "_crash_resume_latch", None)
+        if latch is not None and getattr(latch, "triggered", False):
+            return True
+        try:
+            from . import demo_recording as demo
+            return bool(demo.physical_esc_triggered())
+        except Exception:
+            return False
+
+    def _abort_crash_resume(self):
+        self._crash_resume_cancelled = True
+        self._crash_resume_pending = False
+        self._crash_resume_seq = int(getattr(self, "_crash_resume_seq", 0)) + 1
+        self._stop_crash_resume_latch()
+        if self._job not in _PLAYBACK:
+            self._end_escape_watch()
+        if not self._closing and not self._job:
+            self._set_vision_status("시각 AI 정지됨")
+
+    def resume_vision_play_after_crash(self, *, crash_restarted=False, is_game_alive_fn=None):
+        if not self.should_auto_resume_vision_play(
+            crash_restarted=crash_restarted,
+            is_game_alive_fn=is_game_alive_fn,
+        ):
+            return False
+        self._stop_crash_resume_latch()
+        self._crash_resume_cancelled = False
+        self._crash_resume_pending = True
+        seq = int(getattr(self, "_crash_resume_seq", 0)) + 1
+        self._crash_resume_seq = seq
+        try:
+            from . import demo_recording as demo
+            self._crash_resume_latch = demo.PhysicalEscLatch(
+                hook=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
+                on_trigger=None,
+            ).start()
+        except Exception:
+            self._crash_resume_latch = None
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        if os.name == "nt":
+            try:
+                import ctypes
+                ctypes.windll.user32.GetAsyncKeyState.restype = ctypes.c_short
+                ctypes.windll.user32.GetAsyncKeyState(0x1B)
+            except Exception:
+                pass
+            self._escape_timer.start(15)
+
+        def _kickoff():
+            if (
+                seq != getattr(self, "_crash_resume_seq", 0)
+                or getattr(self, "_crash_resume_cancelled", False)
+                or self._crash_resume_esc_hit()
+                or not self.should_auto_resume_vision_play(
+                    crash_restarted=True,
+                    is_game_alive_fn=is_game_alive_fn,
+                )
+            ):
+                if getattr(self, "_crash_resume_pending", False):
+                    self._abort_crash_resume()
+                return
+            self._vision("vision_play")
+
+        QtCore.QTimer.singleShot(1200, self, _kickoff)
+        return True
 
     def resume_on_launch(self, play_resumed=False):
         intent = self.root / "resume_recording.json"
@@ -3893,10 +4040,16 @@ class LearningPage(QtWidgets.QWidget):
                 result = task()
             except Exception as exc:
                 if not self._closing and run_id == self._active_run_id:
-                    self._run_finished.emit(run_id, str(exc) or type(exc).__name__, None)
+                    try:
+                        self._run_finished.emit(run_id, str(exc) or type(exc).__name__, None)
+                    except RuntimeError:
+                        pass
             else:
                 if not self._closing and run_id == self._active_run_id:
-                    self._run_finished.emit(run_id, "", result)
+                    try:
+                        self._run_finished.emit(run_id, "", result)
+                    except RuntimeError:
+                        pass
         self._worker = Thread(target=work, name=f"demo-{job}")
         self._worker.start()
 
@@ -4060,7 +4213,10 @@ class LearningPage(QtWidgets.QWidget):
                 )
             except Exception:
                 if not self._closing:
-                    self.upload_progress.emit({"phase": "error", "job_seq": job_seq, "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
+                    try:
+                        self.upload_progress.emit({"phase": "error", "job_seq": job_seq, "sent_bytes": 0, "total_bytes": 0, "percent": 0.0})
+                    except RuntimeError:
+                        pass
 
         Thread(target=work, daemon=True, name="github-sync-upload").start()
 
@@ -4094,6 +4250,9 @@ class LearningPage(QtWidgets.QWidget):
 
     def shutdown(self):
         self._closing = True
+        self._crash_resume_cancelled = True
+        self._crash_resume_pending = False
+        self._stop_crash_resume_latch()
         self._auto_timer.stop()
         self._judge_cancel.set()
         self._end_escape_watch()

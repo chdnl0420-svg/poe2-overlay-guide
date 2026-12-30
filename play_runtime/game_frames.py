@@ -19,8 +19,15 @@ def _capture(hwnd):
 
 
 def _wake(thread):
-    # WM_QUIT wakes a blocked capture loop even when a minimized target is silent.
-    ctypes.windll.user32.PostThreadMessageW(thread.native_id, 0x0012, 0, 0)
+    if thread is None or not thread.is_alive():
+        return
+    tid = getattr(thread, "native_id", None)
+    if not tid:
+        return
+    try:
+        ctypes.windll.user32.PostThreadMessageW(tid, 0x0012, 0, 0)
+    except Exception:
+        pass
 
 
 def _rect(hwnd):
@@ -81,6 +88,7 @@ class GameFrames:
         self._times = deque()
         self._count = 0
         self._interval = self._cost = 0.
+        self._last_wake = 0.
         self._error = None
         self._fatal = None
 
@@ -112,6 +120,8 @@ class GameFrames:
                             self._stream(hwnd)
                     finally:
                         _controller.release()
+                    if not self._stop.is_set():
+                        self._stop.wait(.15)
             except Exception as exc:
                 message = str(exc)
                 if ("InnerNativeWindowsCapture::start" in message
@@ -128,15 +138,30 @@ class GameFrames:
         capture = _capture(hwnd)
         last = None
         session = object()
+        stopped = threading.Event()
+        stop_lock = threading.Lock()
+
+        def stop_once(control):
+            with stop_lock:
+                if stopped.is_set():
+                    return
+                stopped.set()
+            try:
+                control.stop()
+            except Exception:
+                pass
 
         @capture.event
         def on_frame_arrived(frame, control):
             nonlocal last
+            if self._stop.is_set() or stopped.is_set():
+                stop_once(control)
+                return
             try:
                 start, wall = time.monotonic(), time.time()
                 rect = self._active(hwnd)
                 if not rect or self._session is not session:
-                    control.stop()
+                    stop_once(control)
                     self._clear()
                     return
                 if last is not None and frame.timespan <= last:
@@ -145,13 +170,13 @@ class GameFrames:
                 cx, cy = _cursor()
                 image = _pixels(hwnd, rect, frame.frame_buffer, native=self._native)
                 if self._active(hwnd) != rect:
-                    control.stop()
+                    stop_once(control)
                     self._clear()
                     return
                 done = time.monotonic()
                 with self._changed:
                     if self._session is not session or self._stop.is_set():
-                        control.stop()
+                        stop_once(control)
                         return
                     ident = int(self.next_id())
                     self._interval = (done - self._times[-1]) * 1000 if self._times else 0.
@@ -169,10 +194,11 @@ class GameFrames:
                     self._changed.notify_all()
             except Exception as exc:
                 self._clear(str(exc))
-                control.stop()
+                stop_once(control)
 
         @capture.event
         def on_closed():
+            stopped.set()
             with self._changed:
                 if self._session is session:
                     self._session = None
@@ -208,7 +234,10 @@ class GameFrames:
             while not self._stop.is_set() and not self._fatal:
                 if self._target and not self._active(self._target):
                     self._latest = None
-                    _wake(self._thread)
+                    now_m = time.monotonic()
+                    if now_m - self._last_wake >= .25:
+                        self._last_wake = now_m
+                        _wake(self._thread)
                     break
                 if self._latest:
                     shot, image, rect = self._latest
@@ -233,4 +262,18 @@ class GameFrames:
             if self._session:
                 _wake(thread)
         if thread and thread is not threading.current_thread():
-            thread.join(timeout=1)
+            thread.join(timeout=2.5)
+
+
+def is_game_process_alive():
+    if os.name != "nt":
+        return False
+    try:
+        import psutil
+        for proc in psutil.process_iter(["name"]):
+            name = (proc.info.get("name") or "").lower()
+            if name.startswith("pathofexile") and name.endswith(".exe"):
+                return True
+    except Exception:
+        return False
+    return False

@@ -2826,6 +2826,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     silent=self._update_auto_silent,
                     exit_app=False,
                 )
+            marker_fn = getattr(self, "_write_lifecycle_marker", None)
+            if callable(marker_fn):
+                marker_fn("update_restart.marker")
+                marker_fn("clean_exit.marker")
             self.quit_app()
         except Exception as exc:
             self.btn_install_update.setEnabled(True)
@@ -5640,8 +5644,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         ):
             self._geom_save_timer.start(400)
 
+    @staticmethod
+    def _write_lifecycle_marker(filename: str) -> None:
+        try:
+            import main as _overlay_main
+            _overlay_main.write_named_lifecycle_marker(filename)
+        except (ImportError, OSError):
+            pass
+
     def quit_app(self) -> None:
         self._quitting = True
+        self._write_lifecycle_marker("clean_exit.marker")
         self._save_window_geometry()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
@@ -5669,6 +5682,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             event.ignore()
             self.hide_to_tray()
             return
+        self._write_lifecycle_marker("clean_exit.marker")
         self._invalidate_town_goal("앱 종료", bump_scene=True, reset_watcher=False)
         self.learning_page.shutdown()
         if hasattr(self, "tray_icon"):
