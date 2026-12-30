@@ -1,5 +1,5 @@
 {
-  "version": "1.1.507",
-  "release_notes": "순수 AI(전 화면 384×48 조작 · 100% VisionRewardNet 단독 채점)에서 경로석 보급 필요 기억 센서(need_waystone_supply → state[381], vec[52], 감사 메타)를 추가하고 상단 모달 닫기 행(y=16, 36, 42, 48, 92 / x=90..944 10px 간격)을 보강해 런타임 시장 닫기(294.5, 36.4)·(370, 48)·우상단(944, 15)을 정밀 커버했습니다.",
-  "notes": "v1.1.507 경로석 보급 필요 센서(vec[52]) 추가 및 시장 닫기 행(y=36/48, 10px 간격) 보강"
+  "version": "1.1.508",
+  "release_notes": "일시적 NO_FRAME(frame_timeout/capture_no_frame) 이후 정적 은신처 화면에서 allow_play=False와 움직임 요구가 서로 맞물려 recovering_frames에 영구 고착되던 교착을 해소해, OS 행/데드락/프레임 정지(FROZEN_SCREEN) 방어는 그대로 유지한 채 정상 새 프레임 연속 수신(>=req_frames/req_span/req_os) 시 HEALTHY_IDLE로 즉시 복귀하도록 수정했습니다.",
+  "notes": "v1.1.508 NO_FRAME 이후 recovering_frames 영구 고착 해소"
 }

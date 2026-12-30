@@ -636,6 +636,9 @@ class VisionLiveness:
         self._recovery_moving_streak: int = 0
         self._recovery_world_hashes: set[bytes] = set()
         self._recovery_first_moving_mono: float | None = None
+        self._recovery_fresh_streak: int = 0
+        self._recovery_first_fresh_mono: float | None = None
+        self._recovery_requires_motion: bool = False
         self._recovery_os_ok_streak: int = 0
         self._counters: dict[str, int] = {
             "observations": 0,
@@ -736,6 +739,8 @@ class VisionLiveness:
         self._recovery_moving_streak = 0
         self._recovery_world_hashes.clear()
         self._recovery_first_moving_mono = None
+        self._recovery_fresh_streak = 0
+        self._recovery_first_fresh_mono = None
 
     def _reset_recovery_all(self) -> None:
         self._reset_recovery_motion()
@@ -782,6 +787,7 @@ class VisionLiveness:
             elif res.os_hung:
                 self._counters["os_hung_hits"] += 1
                 self._needs_verified_recovery = True
+                self._recovery_requires_motion = True
                 self._reset_recovery_all()
             elif self._needs_verified_recovery:
                 self._recovery_os_ok_streak += 1
@@ -789,10 +795,12 @@ class VisionLiveness:
         new_deadlock = self._log.poll(mono_now, force=force)
         if new_deadlock:
             self._needs_verified_recovery = True
+            self._recovery_requires_motion = True
             self._reset_recovery_all()
             return True
         if self._log.deadlock_active and not self._needs_verified_recovery:
             self._needs_verified_recovery = True
+            self._recovery_requires_motion = True
             self._reset_recovery_all()
             return True
         return False
@@ -962,6 +970,7 @@ class VisionLiveness:
 
         world_sample, world_hash = self._sampler.sample(frame)
         if deadlock_just_entered:
+            self._recovery_requires_motion = True
             if not is_stale_delivery:
                 self._last_world_sample = world_sample
                 self._last_world_hash = world_hash
@@ -985,8 +994,12 @@ class VisionLiveness:
             self._unchanged_world_since_mono = None
             if self._log.deadlock_active:
                 self._needs_verified_recovery = True
+                self._recovery_requires_motion = True
                 self._transition(LivenessState.GAME_HUNG, "client_deadlock_log")
             elif self._needs_verified_recovery:
+                if not is_stale_delivery and not self._log.deadlock_active and not self._recovery_requires_motion:
+                    self._recovery_fresh_streak = 1
+                    self._recovery_first_fresh_mono = mono_now
                 self._transition(LivenessState.RECOVERING, "recovering_frames")
             else:
                 self._transition(LivenessState.HEALTHY_IDLE, "idle")
@@ -1067,11 +1080,13 @@ class VisionLiveness:
         if unchanged_sec + _FLOAT_EPS >= self.config.frozen_screen_sec:
             if not id_advanced and capture_id is not None:
                 self._needs_verified_recovery = True
+                self._recovery_requires_motion = True
                 self._reset_recovery_motion()
                 self._transition(LivenessState.FROZEN_SCREEN, "stale_capture_id")
                 return self._build_snapshot(mono_now)
             if not time_advanced:
                 self._needs_verified_recovery = True
+                self._recovery_requires_motion = True
                 self._reset_recovery_motion()
                 self._transition(LivenessState.FROZEN_SCREEN, "stale_capture_time")
                 return self._build_snapshot(mono_now)
@@ -1100,12 +1115,18 @@ class VisionLiveness:
         req_frames, req_span, req_os = self._required_recovery_bars()
 
         if is_stale_delivery:
+            self._recovery_requires_motion = True
             self._reset_recovery_motion()
             if self._log.deadlock_active:
                 self._transition(LivenessState.GAME_HUNG, "client_deadlock_log")
             else:
                 self._transition(LivenessState.FROZEN_SCREEN, "stale_capture_time")
             return self._build_snapshot(mono_now)
+
+        if not self._recovery_requires_motion and not self._log.deadlock_active:
+            self._recovery_fresh_streak += 1
+            if self._recovery_first_fresh_mono is None:
+                self._recovery_first_fresh_mono = mono_now
 
         if world_has_motion:
             if world_hash not in self._recovery_world_hashes:
@@ -1130,19 +1151,37 @@ class VisionLiveness:
             if self._recovery_first_moving_mono is not None
             else 0.0
         )
-
-        if (
+        fresh_span_sec = (
+            max(0.0, mono_now - self._recovery_first_fresh_mono)
+            if self._recovery_first_fresh_mono is not None
+            else 0.0
+        )
+        motion_ready = (
             self._recovery_moving_streak >= req_frames
             and span_sec + _FLOAT_EPS >= req_span
             and self._recovery_os_ok_streak >= req_os
             and self._os_probe_result.os_hung is False
-        ):
+        )
+        fresh_ready = (
+            not self._recovery_requires_motion
+            and not self._log.deadlock_active
+            and self._recovery_fresh_streak >= req_frames
+            and fresh_span_sec + _FLOAT_EPS >= req_span
+            and self._recovery_os_ok_streak >= req_os
+            and self._os_probe_result.os_hung is False
+        )
+
+        if motion_ready or fresh_ready:
             if self._log.deadlock_active:
                 self._log.clear_deadlock_by_independent_proof()
             self._needs_verified_recovery = False
+            self._recovery_requires_motion = False
             self._reset_recovery_all()
             self._counters["recoveries_completed"] += 1
-            self._transition(LivenessState.HEALTHY, "ok")
+            if world_has_motion:
+                self._transition(LivenessState.HEALTHY, "ok")
+            else:
+                self._transition(LivenessState.HEALTHY_IDLE, "idle")
             return self._build_snapshot(mono_now)
 
         if self._log.deadlock_active:
@@ -1150,7 +1189,14 @@ class VisionLiveness:
                 self._transition(LivenessState.RECOVERING, "recovering_deadlock")
             else:
                 self._transition(LivenessState.GAME_HUNG, "client_deadlock_log")
-        elif self._recovery_moving_streak > 0 or self._state == LivenessState.RECOVERING:
+        elif (
+            self._recovery_moving_streak > 0
+            or self._state == LivenessState.RECOVERING
+            or (
+                not self._recovery_requires_motion
+                and (self._recovery_fresh_streak > 0 or self._state == LivenessState.NO_FRAME)
+            )
+        ):
             reason = (
                 "recovering_os"
                 if self._recovery_os_ok_streak < req_os
@@ -1184,9 +1230,14 @@ class VisionLiveness:
             if self._last_fresh_frame_mono is not None
             else None
         )
+        span_start = (
+            self._recovery_first_moving_mono
+            if self._recovery_requires_motion
+            else (self._recovery_first_moving_mono or self._recovery_first_fresh_mono)
+        )
         recovery_span_sec = (
-            max(0.0, mono_now - self._recovery_first_moving_mono)
-            if self._recovery_first_moving_mono is not None
+            max(0.0, mono_now - span_start)
+            if span_start is not None
             else 0.0
         )
         evidence: dict[str, Any] = {
@@ -1206,6 +1257,8 @@ class VisionLiveness:
             "capture_time_advanced": self._last_capture_time_advanced,
             "recovery_moving_streak": self._recovery_moving_streak,
             "recovery_moving_required": req_frames if self._needs_verified_recovery else 0,
+            "recovery_fresh_streak": self._recovery_fresh_streak,
+            "recovery_requires_motion": self._recovery_requires_motion,
             "recovery_os_ok_streak": self._recovery_os_ok_streak,
             "recovery_span_sec": round(recovery_span_sec, 3),
         }
