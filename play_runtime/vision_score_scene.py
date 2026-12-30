@@ -729,8 +729,6 @@ def pure_options(bound, *, atlas_bound=False, zone_kind="other"):
     if normalize_zone_kind(zone_kind) != "field":
         choices.append(Option("panel", label="open_market", duration=0.4))
         choices.append(Option("market_text", label="waystone_search", duration=0.4))
-        if atlas_bound:
-            choices.append(Option("panel", label="open_atlas_tree", duration=0.4))
     return choices
 
 
@@ -750,7 +748,17 @@ def _frame_edge_diff_maps(frame, prev_frame=None):
     return small, edge_12x6, diff_12x6
 
 
-def encode_visual_state(frame, prev_frame=None, *, zone_kind="other", prev_cursor=None, prev_action_vec=None):
+def encode_visual_state(
+    frame,
+    prev_frame=None,
+    *,
+    zone_kind="other",
+    prev_cursor=None,
+    prev_action_vec=None,
+    dead_hideout_portal=False,
+    map_cleared=False,
+    map_overtime=False,
+):
     small, edge_12x6, diff_12x6 = _frame_edge_diff_maps(frame, prev_frame)
     zk = normalize_zone_kind(zone_kind)
     z_idx = _PURE_ZONE_KINDS.index(zk)
@@ -763,15 +771,16 @@ def encode_visual_state(frame, prev_frame=None, *, zone_kind="other", prev_curso
     act_sum = np.zeros(14, dtype=np.float32)
     if prev_action_vec is not None and len(prev_action_vec) >= ACTION_DIM:
         pv = np.asarray(prev_action_vec, dtype=np.float32)
-        act_sum[:6] = pv[:6]
+        act_sum[1:6] = pv[1:6]
         act_sum[6] = pv[9] - pv[8]
         act_sum[7] = pv[7] - pv[6]
         act_sum[8] = float(pv[2] > 0.5 or pv[3] > 0.5 or abs(pv[21]) > 1e-4 or abs(pv[22]) > 1e-4)
         act_sum[9] = float(pv[10] > 0.5 or pv[13:21].any())
         act_sum[10] = pv[11]
         act_sum[11] = pv[12]
-        act_sum[12] = float(pv[5] > 0.5 or pv[45] > 0.5)
-        act_sum[13] = pv[44]
+    act_sum[0] = 1.0 if dead_hideout_portal else 0.0
+    act_sum[12] = 1.0 if map_cleared else 0.0
+    act_sum[13] = 1.0 if map_overtime else 0.0
     return np.concatenate([
         (small - 0.5).ravel(),
         edge_12x6.ravel(),
@@ -824,7 +833,7 @@ def pure_action_groups(vectors):
     return out
 
 
-def reward_net_action_vec(frame, opt):
+def reward_net_action_vec(frame, opt, *, dead_hideout_portal=False, map_cleared=False, map_overtime=False):
     vec = np.zeros(56, dtype=np.float32)
     if opt.kind == "wait":
         vec[0] = 1.0
@@ -864,6 +873,9 @@ def reward_net_action_vec(frame, opt):
             if patch.size:
                 vec[base + 3:base + 6] = patch.mean(axis=(0, 1)) / 510.0
     vec[base + 2] = float(opt.duration) / 2.0
+    vec[53] = 1.0 if dead_hideout_portal else 0.0
+    vec[54] = 1.0 if map_cleared else 0.0
+    vec[55] = 1.0 if map_overtime else 0.0
     return vec
 
 

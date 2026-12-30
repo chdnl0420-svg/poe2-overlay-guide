@@ -1,5 +1,5 @@
 {
-  "version": "1.1.504",
-  "release_notes": "순수 AI(전 화면 384×48 조작 · 100% VisionRewardNet 단독 채점) 원칙을 그대로 유지한 채, 지도 클리어·귀환·사이클·평균+5분 초과시간 관측 성적표(Expedition.observe/record_time)를 복구하고 장기체류·클리어 감사 샘플 메타데이터(map_play_seconds, map_mean_seconds, map_overtime, map_cleared) 전달을 보강했습니다.",
-  "notes": "v1.1.504 순수 AI 유지 성적표 관측 복구 및 장기체류 감사 메타 전달"
+  "version": "1.1.505",
+  "release_notes": "순수 AI(전 화면 384×48 조작 · 100% VisionRewardNet 단독 채점)에서 불필요한 open_atlas_tree(Ctrl+U)를 제거하고, 헌 포탈·클리어·초과시간 진행 기억 3비트 센서를 상태·채점 벡터(384·56차원 유지)에 반영했으며, 동일 액션 4회 이상 연속 반복 감사(repeat_streak) 및 dead_hideout_portal 메타 전달을 추가했습니다.",
+  "notes": "v1.1.505 헌 포탈·완료 기억 센서 보강 및 불필요한 Ctrl+U 제거·반복 해킹 감사"
 }

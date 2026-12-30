@@ -83,10 +83,6 @@ def _match_pure_option(all_opts, actions, cursor, dt=0.5):
         for o in all_opts:
             if o.kind == "panel" and o.label == "open_tab_map":
                 return o
-    if any(a in ("open_atlas_tree", "panel/open_atlas_tree", "ctrl+u") for a in lower_acts):
-        for o in all_opts:
-            if o.kind == "panel" and o.label == "open_atlas_tree":
-                return o
     is_ctrl = any(a in ("ctrl", "control") or a.startswith("transfer") for a in lower_acts)
     is_left_click = any(a == "mouse_left" or a.startswith("click") for a in lower_acts)
     if is_ctrl and (is_left_click or any(a.startswith("transfer") for a in lower_acts)):
@@ -292,7 +288,6 @@ def bootstrap_pure_policy(
         next(o for o in all_opts if o.kind == "panel" and o.label == "open_market"),
         next(o for o in all_opts if o.kind == "market_text"),
         next(o for o in all_opts if o.kind == "panel" and o.label == "open_tab_map"),
-        next(o for o in all_opts if o.kind == "panel" and o.label == "open_atlas_tree"),
         next(o for o in all_opts if o.kind == "play" and o.keys == ("flask",)),
         next(o for o in all_opts if o.kind == "play" and o.keys == ("move_up",)),
         next(o for o in all_opts if o.kind == "play" and o.keys == ("move_down",)),

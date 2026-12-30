@@ -181,6 +181,9 @@ class ScoreRun:
         self._prev_frame = None
         self._prev_cursor = None
         self._prev_action_vec = None
+        self._prev_progress = (False, False, False)
+        self._repeat_action_key = None
+        self._repeat_streak = 0
         self._stagnant_since = None
         self._stagnant_sig = None
         self._prev_zone_tick_at = 0.0
@@ -357,6 +360,29 @@ class ScoreRun:
                 self.book.mark_overtime(zone)
         self.zone = zone
 
+    def _progress_sensors(self, zone, kind, atlas):
+        zk = normalize_zone_kind(kind)
+        if zk == "hideout":
+            unfin = self.book.unfinished
+            if unfin:
+                dead_portal = bool(
+                    unfin in self.book.cleared
+                    or unfin in self.book.overtime_zones
+                    or unfin in self.book.portals
+                    or unfin == self.book.overtime_return
+                    or self.book.is_overtime(unfin)
+                )
+            else:
+                dead_portal = bool(
+                    self.book.last_clear
+                    and self.book.last_clear in self.book.cleared
+                    and self.book.last_clear in self.book.returned
+                )
+            return dead_portal, False, False
+        if atlas and zone:
+            return False, bool(zone in self.book.cleared), bool(self.book.is_overtime(zone))
+        return False, False, False
+
     def _update_stagnation_clock(self, frame, captured):
         if not isinstance(frame, np.ndarray) or frame.ndim != 3:
             return 0.0
@@ -392,6 +418,9 @@ class ScoreRun:
         self._prev_frame = None
         self._prev_cursor = None
         self._prev_action_vec = None
+        self._prev_progress = (False, False, False)
+        self._repeat_action_key = None
+        self._repeat_streak = 0
         self._stagnant_since = None
         self._stagnant_sig = None
         self.rewards.clear()
@@ -427,10 +456,13 @@ class ScoreRun:
         if deaths_n:
             self.deaths += deaths_n
             self.dead = True
+            self._repeat_action_key = None
+            self._repeat_streak = 0
         elif kind != "death":
             self.dead = False
         previous = self.pending
         self._observe_zone_telemetry(frame, zone, kind or "other", bool(atlas), deaths_n, captured)
+        cur_dead_portal, cur_map_cleared, cur_map_overtime = self._progress_sensors(zone, kind or "other", bool(atlas))
         holding = (previous is not None and zone == previous.zone and not deaths_n
                    and captured - self.ack_time < previous.action.duration)
         if holding:
@@ -444,6 +476,9 @@ class ScoreRun:
             zone_kind=zk,
             prev_cursor=self._prev_cursor,
             prev_action_vec=self._prev_action_vec,
+            dead_hideout_portal=cur_dead_portal,
+            map_cleared=cur_map_cleared,
+            map_overtime=cur_map_overtime,
         )
         vectors = pure_features(frame, choices, prev_frame=self._prev_frame)
         stalled_sec = self._update_stagnation_clock(frame, captured)
@@ -456,7 +491,14 @@ class ScoreRun:
                     if isinstance(self._prev_frame, np.ndarray) and self._prev_frame.shape == frame.shape
                     else frame
                 )
-            rn_act_vec = reward_net_action_vec(before_frame, previous.action)
+            prev_dead_portal, prev_map_cleared, prev_map_overtime = self._prev_progress
+            rn_act_vec = reward_net_action_vec(
+                before_frame,
+                previous.action,
+                dead_hideout_portal=prev_dead_portal,
+                map_cleared=prev_map_cleared,
+                map_overtime=prev_map_overtime,
+            )
             prev_zk = normalize_zone_kind(previous.screen)
             has_net = self.reward_net is not None
             if has_net:
@@ -478,6 +520,7 @@ class ScoreRun:
             in_finished_or_overtime_map = bool(previous.screen == "field" and (map_overtime or map_cleared))
             if (isinstance(frame, np.ndarray) and frame.ndim == 3
                     and (self._audit_counter % 25 == 0
+                         or (self._repeat_streak >= 4 and self._repeat_streak % 4 == 0)
                          or (has_net and math.isfinite(rn_unc) and rn_unc >= 0.45)
                          or stalled_sec >= 10.0
                          or (in_finished_or_overtime_map and self._audit_counter % 5 == 1))):
@@ -502,6 +545,8 @@ class ScoreRun:
                         "map_mean_seconds": round(float(map_mean_sec), 2) if map_mean_sec is not None else None,
                         "map_overtime": map_overtime,
                         "map_cleared": map_cleared,
+                        "dead_hideout_portal": prev_dead_portal,
+                        "repeat_streak": int(self._repeat_streak),
                     },
                 )
                 now_mono = time.monotonic()
@@ -554,6 +599,7 @@ class ScoreRun:
             frame_copy,
             action.point if action.point else cursor,
             vectors[index].copy(),
+            (cur_dead_portal, cur_map_cleared, cur_map_overtime),
         )
         self.last_frame = captured
         self.proposal = Offer(
@@ -604,13 +650,18 @@ class ScoreRun:
         self.approved += 1
         self.ack_time = at
         self.pending = proposal
-        self.last_action = self._name(proposal.action)
+        name = self._name(proposal.action)
+        action_key = (proposal.screen, proposal.zone, name, tuple(proposal.action.point) if proposal.action.point else None)
+        self._repeat_streak = self._repeat_streak + 1 if action_key == self._repeat_action_key else 1
+        self._repeat_action_key = action_key
+        self.last_action = name
         if ctx is not None:
-            frame_copy, cur, act_vec = ctx
+            frame_copy, cur, act_vec, prev_progress = ctx
             self._reward_net_before = frame_copy
             self._prev_frame = frame_copy
             self._prev_cursor = cur
             self._prev_action_vec = act_vec
+            self._prev_progress = prev_progress
 
     @staticmethod
     def _name(action):
