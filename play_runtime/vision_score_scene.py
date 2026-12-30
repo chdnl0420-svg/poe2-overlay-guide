@@ -712,7 +712,14 @@ _TOP_MODAL_BAR_POINTS = tuple(
     for x in range(90, 945, 10)
     if is_safe_grid_point(x, y)
 )
-_CLICK_GRID_POINTS = tuple(dict.fromkeys((*_GRID_24X14_POINTS, *_TOP_MODAL_BAR_POINTS)))
+_CENTER_MODAL_CLOSE_BAR_POINTS = tuple(
+    (x, y)
+    for y, x0, x1 in ((198, 640, 760), (377, 480, 590))
+    for x in range(x0, x1 + 1, 10)
+    if is_safe_grid_point(x, y)
+)
+_MODAL_CLOSE_BAR_POINTS = tuple(dict.fromkeys((*_TOP_MODAL_BAR_POINTS, *_CENTER_MODAL_CLOSE_BAR_POINTS)))
+_CLICK_GRID_POINTS = tuple(dict.fromkeys((*_GRID_24X14_POINTS, *_MODAL_CLOSE_BAR_POINTS)))
 
 
 def pure_options(bound, *, atlas_bound=False, zone_kind="other"):

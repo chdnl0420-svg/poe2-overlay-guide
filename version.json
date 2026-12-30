@@ -1,5 +1,5 @@
 {
-  "version": "1.1.510",
-  "release_notes": "G_Endgame_Town(지구라트 피난처) 등 허브(hideout·town)에서 완료·시간초과 맵 포탈이 열려 있을 때 dead_hideout_portal(state[370], vec[53]) 기억 비트가 꺼지지 않고 그대로 유지되도록 복원해 헌 포탈 재입장↔귀환 반복을 차단했습니다.",
-  "notes": "v1.1.510 G_Endgame_Town 엔드게임 거점 헌 포탈 기억(dead_hideout_portal) 유지"
+  "version": "1.1.511",
+  "release_notes": "공용 거점(G_Endgame_Town 등)에서 실수로 다른 유저를 클릭해 중앙 신고하기 모달(X=(698, 198), 취소=(534, 377))이 떴을 때도 1클릭으로 닫을 수 있도록 고정 균일 모달 닫기·취소 격자 행(y=198, y=377)을 확장했습니다.",
+  "notes": "v1.1.511 중앙 모달(신고하기 X·취소) 닫기 고정 격자 추가"
 }
