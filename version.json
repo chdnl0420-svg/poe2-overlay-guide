@@ -1,5 +1,5 @@
 {
-  "version": "1.1.500",
-  "release_notes": "크래시 재시작 자동 복구 시 게임 프로세스 생존 확인 함수(is_game_process_alive)에서 os 모듈 임포트 누락으로 NameError가 발생해 복구가 실패하던 문제를 수정했습니다. play_runtime/game_frames.py에 os 임포트를 추가하고 Windows·비Windows 프로세스 판별 단위 테스트로 회귀를 검증했습니다.",
-  "notes": "v1.1.500 game_frames.is_game_process_alive import os 누락 수정 및 크래시 자동 복구 안정화"
+  "version": "1.1.501",
+  "release_notes": "자동 휴식 스케줄러(RestLearningScheduler) 휴식 구간 동안 상태 파일(vision_session_status.json)이 갱신되지 않아 스레드 정지처럼 보이던 문제와 실제 스레드 무응답 감시 부재를 보완했습니다. 휴식 중 5초 주기로 상태와 남은 휴식 시간을 갱신하고 get_vision_practice_status가 'resting' 단계를 명확히 표시하며, 휴식 외 구간에서 20초 이상 메인 루프가 멈추면 전체 스레드 스택 트레이스를 vision_stall_traces.log에 기록하고 비동기 소스 해제 및 session_stall 자동 복구를 수행합니다.",
+  "notes": "v1.1.501 자동 휴식 상태 실시간 표시(resting) + 20초 무응답 워치독(스택 덤프/자동 복구)"
 }

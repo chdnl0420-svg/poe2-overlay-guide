@@ -3473,16 +3473,22 @@ class LearningPage(QtWidgets.QWidget):
                     default="stopping",
                 )
             elif is_practice_diag and diag.get("running") is True:
-                raw_stage = (
-                    diag.get("state")
-                    if diag.get("state") in ("waiting", "recovering")
-                    else (diag.get("stage") or diag.get("state"))
-                )
-                stage = self._sanitize_diag_token(raw_stage, default="running")
-                reason = self._sanitize_diag_token(
-                    diag.get("reason_code") or diag.get("last_reason_code"),
-                    default="",
-                )
+                rest_sched = diag.get("rest_schedule") if isinstance(diag.get("rest_schedule"), dict) else {}
+                if rest_sched.get("resting") is True:
+                    stage = "resting"
+                    rem = max(0, self._safe_int(rest_sched.get("rest_remaining_sec")))
+                    reason = f"rest_{rem}s"
+                else:
+                    raw_stage = (
+                        diag.get("state")
+                        if diag.get("state") in ("waiting", "recovering")
+                        else (diag.get("stage") or diag.get("state"))
+                    )
+                    stage = self._sanitize_diag_token(raw_stage, default="running")
+                    reason = self._sanitize_diag_token(
+                        diag.get("reason_code") or diag.get("last_reason_code"),
+                        default="",
+                    )
             else:
                 stage = "starting"
                 reason = ""

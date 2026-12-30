@@ -283,6 +283,7 @@ _RESTART_SESSION_CODES = frozenset({
     "overlay_timeout",
     "overlay_unhealthy",
     "session_stopped",
+    "session_stall",
 })
 _WAIT_CODES = frozenset({
     "game_unavailable",
@@ -1953,6 +1954,100 @@ class RestLearningScheduler:
         return self.snapshot(t)
 
 
+def _dump_stall_stacks(root_dir, target_tid, idle_sec):
+    import traceback
+
+    frames = sys._current_frames()
+    blocks = []
+    for tid, frame in frames.items():
+        tag = " [STALLED_MAIN_THREAD]" if tid == target_tid else ""
+        stack_txt = "".join(traceback.format_stack(frame)).strip()
+        blocks.append(f"Thread {tid}{tag}:\n{stack_txt}")
+    report = "\n".join(blocks)
+    if root_dir is not None:
+        try:
+            log_path = Path(root_dir) / "vision_stall_traces.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            entry = f"[{stamp}] stall_sec={idle_sec:.1f} main_tid={target_tid}\n{report}\n\n"
+            mode = "w" if (log_path.exists() and log_path.stat().st_size > 262144) else "a"
+            with log_path.open(mode, encoding="utf-8") as fh:
+                fh.write(entry)
+        except Exception:
+            pass
+    return report
+
+
+class _SessionStallWatchdog:
+    """Detect stalled main session loops outside rest and dump all thread stacks."""
+
+    def __init__(self, *, root_dir, diag, cancel, stall_sec=20.0, clock=time.monotonic, on_stall=None, active=True):
+        self.root_dir = Path(root_dir) if root_dir is not None else None
+        self.diag = diag
+        self.cancel = cancel
+        self.stall_sec = max(0.05, float(stall_sec))
+        self.clock = clock
+        self.on_stall = on_stall
+        self._progress_at = float(self.clock())
+        self._tripped = False
+        self._resting = False
+        self._active = bool(active)
+        self._seq = 0
+        self._token = None
+        self._main_tid = threading.get_ident()
+        self.stall_events = 0
+        self._lock = threading.Lock()
+
+    def touch(self, *, resting=False, active=True, token=None):
+        with self._lock:
+            self._resting = bool(resting)
+            self._active = bool(active)
+            self._token = token
+            self._progress_at = float(self.clock())
+            self._tripped = False
+            self._seq += 1
+            return self._seq
+
+    def is_current(self, seq):
+        with self._lock:
+            return self._seq == seq and self._active and not self._resting
+
+    def check(self):
+        with self._lock:
+            if not self._active or self._resting or self._tripped or self.cancel.is_set():
+                return False
+            idle = float(self.clock()) - self._progress_at
+            if idle < self.stall_sec:
+                return False
+            self._tripped = True
+            self.stall_events += 1
+            tid = self._main_tid
+            seq = self._seq
+            token = self._token
+        try:
+            _dump_stall_stacks(self.root_dir, tid, idle)
+        except Exception:
+            pass
+        if self.diag is not None:
+            try:
+                self.diag.record_gate("session_thread_stall")
+            except Exception:
+                pass
+        with self._lock:
+            still_valid = (
+                self._active
+                and not self._resting
+                and not self.cancel.is_set()
+                and self._seq == seq
+            )
+        if still_valid and callable(self.on_stall):
+            try:
+                self.on_stall(idle, seq, token)
+            except Exception:
+                pass
+        return True
+
+
 class _SessionDiag:
     _MAX_DROP_REASONS = _HISTORY_MAX_DROP_REASONS
 
@@ -2701,12 +2796,33 @@ class _SessionDiag:
             self._build_metrics_summary = dict(summary)
             self._state_seq += 1
 
-    def record_rest_schedule(self, summary):
+    def record_rest_schedule(self, summary, *, flush: bool = False):
         if not isinstance(summary, dict):
             return
+        status_payload = None
+        seq = 0
         with self._lock:
+            prev_resting = bool((self._rest_schedule_summary or {}).get("resting"))
+            now_resting = bool(summary.get("resting"))
             self._rest_schedule_summary = dict(summary)
+            is_terminal = bool(self.finalized or self.state in ("stopped", "failed", "interrupted"))
+            if not is_terminal and (now_resting or prev_resting != now_resting or flush):
+                self.updated_at = _now_iso()
+                if now_resting:
+                    self.state = "waiting"
+                    self.reason_code = "rest_learning"
+                elif prev_resting and not now_resting:
+                    if self.state == "waiting":
+                        self.state = "running"
+                    if self.reason_code == "rest_learning":
+                        self.reason_code = ""
             self._state_seq += 1
+            if not is_terminal and (flush or prev_resting != now_resting):
+                seq = self._state_seq
+                status_payload = self._build_status_payload_locked()
+        if status_payload is not None:
+            self._write_status_if_newer(seq, status_payload)
+            self._writer.submit("rest", urgent=True)
 
     def record_atlas_error(self, error_text):
         text = str(error_text or "").strip()[:200]
@@ -4537,9 +4653,15 @@ def _play(
                     raise _cancel_stop(cancel, stop_label, mode_label)
 
         score_run = None
+        stall_abort = [None]
 
         def check(*, allow_mouse_release=False):
             check_fatal(deep=False)
+            aborted_seq = stall_abort[0]
+            if aborted_seq is not None:
+                stall_abort[0] = None
+                if stall_watchdog.is_current(aborted_seq):
+                    raise _Stop("세션 응답 지연으로 다시 연결합니다.", code="session_stall", category="overlay")
             if lost.is_set():
                 info = lost_info[0]
                 if info is not None:
@@ -4966,6 +5088,34 @@ def _play(
         if rest_scheduler is not None:
             diag.record_rest_schedule(rest_scheduler.snapshot())
         rest_released_inputs = False
+        last_rest_flush_mono = -999.0
+
+        def _on_session_stall(idle_sec, stall_seq, stalled_source):
+            if not stall_watchdog.is_current(stall_seq):
+                return
+            stall_abort[0] = stall_seq
+            try:
+                emitter.emit(f"{mode_label} 응답 지연({idle_sec:.0f}초) 감지로 자동 복구합니다.", kind="system", force=True)
+            except Exception:
+                pass
+            if stalled_source is not None:
+                def _async_close_stalled():
+                    if not cancel.is_set() and stalled_source is source and stall_watchdog.is_current(stall_seq):
+                        try:
+                            stalled_source.close()
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_async_close_stalled, daemon=True, name="vision-stall-unblock").start()
+
+        stall_watchdog = _SessionStallWatchdog(
+            root_dir=root_path,
+            diag=diag,
+            cancel=cancel,
+            stall_sec=20.0,
+            on_stall=_on_session_stall,
+            active=False,
+        )
         _rl_model_hash = str(
             getattr(diag, "model_id", None)
             or getattr(diag, "_model_id", None)
@@ -5018,7 +5168,12 @@ def _play(
         stack.callback(_finish_health, bot, read)
 
         def teardown_runtime(*, close_session=False, close_source=False, release=True):
-            nonlocal session, escape_thread, overlay, source, user_seq, our_teardown_flags
+            nonlocal session, escape_thread, overlay, source, user_seq, our_teardown_flags, rest_released_inputs, last_rest_flush_mono
+            stall_abort[0] = None
+            stall_watchdog.touch(active=False)
+            if close_source:
+                rest_released_inputs = False
+                last_rest_flush_mono = -999.0
             if release:
                 release_inputs()
             if close_source and source is not None:
@@ -5247,11 +5402,12 @@ def _play(
             class _SelfOverlayHeartbeat:
                 """구 몬스터 디버그 오버레이(--play-overlay) 없이 순수 AI 자체 하트비트를 유지한다."""
 
-                def __init__(self, _bot_mod, _cancel_ev):
+                def __init__(self, _bot_mod, _cancel_ev, _watchdog=None):
                     self.pid = os.getpid()
                     self._bot = _bot_mod
                     self._stop = threading.Event()
                     self._cancel = _cancel_ev
+                    self._watchdog = _watchdog
                     self._write_once()
                     self._thread = threading.Thread(target=self._loop, daemon=True, name="vision-self-heartbeat")
                     self._thread.start()
@@ -5268,6 +5424,11 @@ def _play(
                 def _loop(self):
                     while not self._stop.is_set() and not self._cancel.is_set():
                         self._write_once()
+                        if self._watchdog is not None:
+                            try:
+                                self._watchdog.check()
+                            except Exception:
+                                pass
                         self._stop.wait(0.35)
 
                 def poll(self):
@@ -5281,7 +5442,7 @@ def _play(
                     self._thread.join(timeout=timeout)
                     return 0
 
-            overlay = _SelfOverlayHeartbeat(bot, cancel)
+            overlay = _SelfOverlayHeartbeat(bot, cancel, stall_watchdog)
             stack.callback(lambda ov=overlay: (ov.terminate(), ov.wait(1.0)))
             session.children.append(overlay)
             deadline = time.monotonic() + 5
@@ -5711,12 +5872,19 @@ def _play(
                 no_frame_started = None
 
                 while not cancel.is_set():
+                    cur_resting = bool(rest_scheduler is not None and rest_scheduler.resting)
+                    stall_watchdog.touch(resting=cur_resting, active=True, token=source)
                     if rest_scheduler is not None:
                         _cur_zone_kind_rest = str(getattr(zone_tracker, "zone_kind", "") or "")
                         _safe_rest_now = _cur_zone_kind_rest in ("hideout", "town", "")
                         _rest_snap = rest_scheduler.tick(safe_to_rest=_safe_rest_now)
-                        diag.record_rest_schedule(_rest_snap)
                         if _rest_snap.get("resting"):
+                            now_rest_m = time.monotonic()
+                            need_rest_flush = (not rest_released_inputs) or (now_rest_m - last_rest_flush_mono >= 5.0)
+                            diag.record_rest_schedule(_rest_snap, flush=need_rest_flush)
+                            if need_rest_flush:
+                                last_rest_flush_mono = now_rest_m
+                            stall_watchdog.touch(resting=True, active=True, token=source)
                             if not rest_released_inputs:
                                 if score_run is not None:
                                     score_run.interrupt()
@@ -5734,6 +5902,12 @@ def _play(
                             after = None
                             wait_cancellable(1.0)
                             continue
+                        if rest_released_inputs:
+                            diag.record_rest_schedule(_rest_snap, flush=True)
+                            diag.mark_running()
+                            last_rest_flush_mono = -999.0
+                        else:
+                            diag.record_rest_schedule(_rest_snap)
                         rest_released_inputs = False
                     guard()
                     if not liveness.snapshot().safe_for_window_calls:
