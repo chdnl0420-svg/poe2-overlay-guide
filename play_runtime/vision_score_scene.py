@@ -313,8 +313,7 @@ def frontier_offsets(raw):
     return tuple(points)
 
 
-def landmark_offset(raw, label):
-    overlay = _overlay_crop(raw,375,400)
+def _landmark_offset_in_crop(overlay, label):
     if overlay is None or label not in _TEXT:
         return None
     crop,hsv = overlay
@@ -336,8 +335,19 @@ def landmark_offset(raw, label):
     if label=="stash":
         bounds=((4,32,93),(24,134,215))
     if cv2.countNonZero(cv2.inRange(band,*bounds)) < 12:
+        if label == "device" and s >= .80:
+            cyan_band = hsv[max(0, y - 4):min(h, y + 48), max(0, x - 28):min(w, x + 28)]
+            if cv2.countNonZero(cv2.inRange(cyan_band, (88, 80, 110), (130, 255, 255))) >= 12:
+                return x - w // 2, y - h // 2
         return None
     return x-w//2,y-h//2
+
+
+def landmark_offset(raw, label):
+    found = _landmark_offset_in_crop(_overlay_crop(raw, 375, 400), label)
+    if found is not None or label not in ("device", "stash"):
+        return found
+    return _landmark_offset_in_crop(_overlay_crop(raw, 720, 520), label)
 
 
 def portal_group_offset(raw):
@@ -1169,33 +1179,39 @@ def _dark_portal_void(px, py, blue, frame):
     return sides >= 2
 
 
-def _safe_device_point(x, y, ellipses, blue, frame=None):
-    if not ellipses and not _dark_portal_void(x, y, blue, frame):
+def _safe_device_point(x, y, ellipses, blue, frame=None, ring_pts=()):
+    near_ring = any(float(np.hypot(x - rx, y - ry)) <= 38. for rx, ry in ring_pts)
+    if not ellipses and not near_ring and not _dark_portal_void(x, y, blue, frame):
         return x, y
     near_blue = float(blue[max(0, y - 6):y + 7, max(0, x - 6):x + 7].mean()) if blue is not None else 0.
-    if not _inside_portal_ellipse(x, y, ellipses, pad=18.) and near_blue < .08 and not _dark_portal_void(x, y, blue, frame):
+    if not near_ring and not _inside_portal_ellipse(x, y, ellipses, pad=18.) and near_blue < .08 and not _dark_portal_void(x, y, blue, frame):
         return x, y
+    max_r = 64. if (ellipses or ring_pts) else 90.
     pedestal_x = min(894, max(65, x))
     pedestal_y = min(434, max(60, y - 36 if y >= 395 else y + 36))
     candidates = [(pedestal_x, pedestal_y)]
     if len(ellipses) >= 2:
         cx = min(894, max(65, round(sum(e[0] for e in ellipses) / len(ellipses))))
         cy = min(434, max(60, round(sum(e[1] for e in ellipses) / len(ellipses))))
-        if abs(cx - x) <= 72 and -48 <= cy - y <= 84 and float(np.hypot(cx - x, cy - y)) <= 90.:
+        if abs(cx - x) <= 64 and -48 <= cy - y <= 64 and float(np.hypot(cx - x, cy - y)) <= max_r:
             candidates.append((cx, cy))
-    for dy in (24, 42, 60, 76, 0, -24, -44, -60, -76):
+    for dy in (24, 42, 56, 0, -24, -44, -56, 76, -76):
         for dx in (0, -24, 24, -44, 44, -64, 64):
             cx, cy = x + dx, y + dy
-            if 65 <= cx < 895 and 60 <= cy < 435 and float(np.hypot(cx - x, cy - y)) <= 90.:
+            if 65 <= cx < 895 and 60 <= cy < 435 and float(np.hypot(cx - x, cy - y)) <= max_r:
                 candidates.append((cx, cy))
     candidates = tuple(dict.fromkeys(candidates))
     best_pt = None
     best_score = -1e9
     for cx, cy in candidates:
+        if any(float(np.hypot(cx - rx, cy - ry)) <= 38. for rx, ry in ring_pts):
+            continue
         if _inside_portal_ellipse(cx, cy, ellipses, pad=14.):
             continue
         bf = float(blue[max(0, cy - 8):cy + 9, max(0, cx - 8):cx + 9].mean()) if blue is not None else 0.
         if bf >= .08 or _dark_portal_void(cx, cy, blue, frame):
+            continue
+        if (ring_pts or ellipses) and frame is not None and (abs(cx - x) > 16 or abs(cy - y) > 12) and _has_portal_plaque(frame, cx, cy):
             continue
         clear = _portal_clearance(cx, cy, ellipses)
         score = min(clear, 48.) - .15 * float(np.hypot(cx - pedestal_x, cy - pedestal_y))
@@ -1788,7 +1804,17 @@ class Reader:
         if frame is self.frame:
             hp = self.life_ratio(frame,hp)
         bars=overhead_bars(self.original) if frame is self.frame else ()
-        field = self.field(frame, atlas, poll_banner, combat=bool(bars))
+        self._bars_for_frame = (self.original, bool(bars)) if frame is self.frame else None
+        try:
+            field = self.field(frame, atlas, poll_banner)
+        finally:
+            self._bars_for_frame = None
+        if bars and "mechanism_visible" in field.signals:
+            field = replace(
+                field,
+                targets=tuple(t for t in field.targets if t.name != "ladder"),
+                signals=tuple(s for s in field.signals if s != "mechanism_visible"),
+            )
         flask = self.life_flask_hud.read(self.original, self.captured) if frame is self.frame else None
         signals = field.signals + (flask,) if flask else field.signals
         if self.last_life is not previous_life:
@@ -2133,6 +2159,12 @@ class Reader:
                             return Scene("atlas",(Target("close",close),) if close else (),
                                          signals=tuple(signals)+("tier_incompatible",))
                     button = activation_point(frame,(x,y))
+                    if button is None and getattr(obs, "activate_button_point", None) and getattr(obs, "activate_button_enabled", False):
+                        bx, by = _pixel(obs.activate_button_point)
+                        if 40 <= bx <= frame.shape[1] - 40 and 16 <= by <= frame.shape[0] - 16:
+                            b_patch = frame[by - 8:by + 8, bx - 22:bx + 22]
+                            if b_patch.size and float(b_patch[:, :, 2].mean()) > float(b_patch[:, :, 0].mean()) + 6.:
+                                button = (bx, by)
                     if button:
                         targets.append(Target("activate", button))
             elif obs.inventory_open:
@@ -2180,7 +2212,7 @@ class Reader:
             signals.append("bag_unmarked")
         return Scene("atlas", tuple(targets), signals=tuple(signals))
 
-    def _landmark_targets(self, frame):
+    def _landmark_targets(self, frame, ring_pts=()):
         area = frame[32:448,25:890]
         gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
         ink = cv2.inRange(cv2.cvtColor(area, cv2.COLOR_BGR2HSV), (0,0,104), (180,98,255))
@@ -2219,7 +2251,7 @@ class Reader:
                     if ellipses is None:
                         ellipses, blue_mask, portal_mask = _portal_ellipses(frame)
                         ellipses = ellipses + _portal_avoid_ellipses(frame, ellipses, blue_mask, portal_mask)
-                    pt = _safe_device_point(x, y, ellipses, blue_mask, frame=frame)
+                    pt = _safe_device_point(x, y, ellipses, blue_mask, frame=frame, ring_pts=ring_pts)
                     if pt is not None:
                         yield Target("device", pt)
             elif not split_pair and w <= 26 and not any(bad in text for bad in ("길드", "기드", "골드", "유물")):
@@ -2296,17 +2328,26 @@ class Reader:
     def hub(self, frame, kind):
         targets = []
         waypoint = _waypoint(frame, self.region)
-        if kind == "hideout":
-            targets.extend(self._landmark_targets(frame))
-        if waypoint:
-            targets.append(Target("waypoint", waypoint))
         matcher = (self._portal_caption(frame, lambda text: "".join(text.split()) == "".join(self.return_label.split()))
                    if kind == "hideout" and self.return_label else None)
-        targets.extend(Target("ring", point) for point in rings(frame,matcher)
-                       if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65)
+        ring_pts = tuple(
+            point for point in rings(frame, matcher)
+            if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65
+        )
+        if kind == "hideout":
+            targets.extend(self._landmark_targets(frame, ring_pts=ring_pts))
+        if waypoint:
+            targets.append(Target("waypoint", waypoint))
+        targets.extend(Target("ring", point) for point in ring_pts)
         return Scene(kind, tuple(targets))
 
-    def field(self, frame, atlas, poll_banner, *, combat=False):
+    def field(self, frame, atlas, poll_banner, *, combat=None):
+        if combat is None:
+            cached = getattr(self, "_bars_for_frame", None)
+            if cached is not None and cached[0] is self.original and frame is self.frame:
+                combat = cached[1]
+            else:
+                combat = bool(overhead_bars(self.original)) if (frame is self.frame and self.original is not None) else False
         targets = []
         for left,top,w,h in vision_io_core.flat_drop_plates(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)):
             x,y=left+w//2,top+h//2

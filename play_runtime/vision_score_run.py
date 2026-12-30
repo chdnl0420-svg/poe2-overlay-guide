@@ -1511,6 +1511,13 @@ class ScoreRun:
                 key=zone+"/entry"
         if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
                 and "workbench_modal" not in scene.signals and not _in_forbidden_ui(scene.signals)
+                and key == zone + "/device" and scene.offset is None and frame is self.reader.frame):
+            from .vision_score_scene import portal_group_offset
+            dev_portal_off = portal_group_offset(self.reader.original)
+            if dev_portal_off is not None:
+                scene = replace(scene, offset=dev_portal_off)
+        if (zone and zone==self.book.private_hub and scene.screen=="hideout" and scene.inventory_closed
+                and "workbench_modal" not in scene.signals and not _in_forbidden_ui(scene.signals)
                 and not {"supply_empty_tier", "supply_empty_t1"}.isdisjoint(scene.signals)
                 and scene.offset is None and key == zone + "/device"):
             scene = replace(scene, offset=(12, -210))
@@ -2239,6 +2246,19 @@ class ScoreRun:
                           and {"selected", "occupied"}.issubset(scene.signals)
                           and any(t.name == "activate" for t in scene.targets)):
                         self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -0.85)
+                elif ("selected" in previous.signals
+                      and "bag_tier_mismatch" not in previous.signals
+                      and ("occupied" in previous.signals or (self.book.supplied and "activated" not in self.book.stages))):
+                    if previous.action.kind == "click" and previous.action.label == "close" and lost_atlas_setup:
+                        self.rewards["setup_lost"] = min(self.rewards.get("setup_lost", 0.), -2.25)
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
+                    elif (previous.action.kind == "wait"
+                          and scene.screen == "atlas"
+                          and "selected" in scene.signals
+                          and "unread" in previous.targets
+                          and any(t.name == "unread" for t in scene.targets)
+                          and not any(t.name in ("stone", "activate") for t in scene.targets)):
+                        self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -0.85)
             before_forbidden = _in_forbidden_ui(previous.signals)
             after_forbidden = _in_forbidden_ui(scene.signals)
             if (not terminal and after_forbidden and previous.offered > 1
@@ -2301,7 +2321,9 @@ class ScoreRun:
                         self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -1.85)
             if (not deaths and scene.screen != "death" and previous.screen == "hideout"
                     and previous.zone == self.book.private_hub and "stale_portal" in previous.signals
-                    and previous.action.kind == "click" and previous.action.label == "ring"
+                    and previous.action.kind == "click"
+                    and (previous.action.label == "ring"
+                         or (previous.action.label == "device" and scene.screen == "field" and zone != self.book.private_hub))
                     and previous.offered > 1):
                 self.rewards["repeat_map"] = -2.75
                 entered = self.ui_actions.get("entered")
@@ -2359,7 +2381,7 @@ class ScoreRun:
                         suppress_pos = (
                             (previous.screen == "hideout" and previous.action.kind == "wait" and not self.book.supplied)
                             or bool({"interface_waste", "repeat_view", "repeat_map", "forbidden_action",
-                                     "portal_waste", "early_exit_attempt", "early_exit"}.intersection(self.rewards))
+                                     "setup_lost", "portal_waste", "early_exit_attempt", "early_exit"}.intersection(self.rewards))
                         )
                         self.rewards["reward_net"] = 0.0 if (suppress_pos and rn_score > 0.0) else round(0.35 * rn_score, 4)
                     else:
@@ -2411,7 +2433,7 @@ class ScoreRun:
                 self._reward_net_before = None
                 bootstrap_blocked = terminal or bool(
                     {"interface_waste", "repeat_view", "repeat_map", "forbidden_action",
-                     "early_exit_attempt", "early_exit"}.intersection(self.rewards)
+                     "setup_lost", "early_exit_attempt", "early_exit"}.intersection(self.rewards)
                     or self.rewards.get("portal_waste", 0.) <= -2.0
                 )
                 total_reward = sum(self.rewards.values())

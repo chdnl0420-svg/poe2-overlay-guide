@@ -1,5 +1,5 @@
 {
-  "version": "1.1.495",
-  "release_notes": "미도달/정체 프론티어 은퇴·타 섹터 순환, 레버/스위치 기믹 상호작용 및 트래커 지도 완료 감지, 초과시간 기준 정상화·무진전 초과시간 보정을 적용했습니다. 18초 이상 거리/탐색/전투 진전 없이 정체된 프론티어를 Survey 세계·로컬 제외 목록으로 은퇴시켜 다른 방향 후보로 전환하고, 비전투 중 레버/스위치 상호작용 표식(mechanism_visible)의 2프레임 작동 확인 보상(+0.65) 및 우상단 트래커 '지도 완료' 감지를 추가했습니다. 또한 Expedition play_seconds 이상치를 900초 상한으로 정규화하고, 은신처 왕복 시간을 제외한 순수 필드 무진전 210초 경과 시 map_overtime으로 전환해 자발적 귀환·새 지도 개방으로 이어지게 했습니다.",
-  "notes": "v1.1.495 정체 프론티어 은퇴·전환 + 레버 상호작용/지도 완료 감지 + 900초 상한·무진전 초과시간 보정"
+  "version": "1.1.496",
+  "release_notes": "아틀라스 미확인(unread) 및 로딩 직후(selected) 조기 닫기 감점·활성화 버튼 폴백, 은신처 원거리 지도 장치 복귀 벡터 보강, stale_portal 오진입 차단·감점을 적용했습니다. 아틀라스에서 경로석 삽입 후 activate 버튼 인식 실패 시 obs.activate_button_point를 폴백으로 연결하고, unread/로딩 상태에서 click/close 이탈 시 setup_lost(-2.25)와 interface_waste(-1.85)를 부여합니다. 또한 은신처 북쪽 구석 이탈 시 넓은 미니맵 크롭과 포탈 링 중심(portal_group_offset)으로 지도 장치 복귀 벡터를 유지하고, _safe_device_point가 포탈 링 주변 38px을 회피하며 stale_portal 상태에서 device 오클릭으로 기존 필드에 재진입할 경우 repeat_map(-2.75)을 부과합니다.",
+  "notes": "v1.1.496 아틀라스 조기 닫기 감점·activate 폴백 + 은신처 지도 장치 원거리 복귀 + stale_portal 오진입 차단"
 }

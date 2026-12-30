@@ -5109,3 +5109,124 @@ def test_v11495_play_seconds_clamped_and_stagnant_field_triggers_overtime_return
     run.close()
 
 
+def test_v11496_atlas_unread_close_penalized_and_activate_point_fallback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_scene import Reader, features, options
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[90:440, 135:612] = 45
+    bx, by = 400, 380
+    frame[by - 8:by + 8, bx - 22:bx + 22] = (30, 110, 185)
+    rd = Reader()
+    monkeypatch.setattr(rd, "region", lambda *_a, **_k: [])
+    obs = SimpleNamespace(
+        inventory_open=False,
+        atlas_nodes=(),
+        atlas_node_selected=True,
+        waystone_inserted=True,
+        waystone_slot_point=(400 / 960.0, 290 / 576.0),
+        activate_button_point=(bx / 960.0, by / 576.0),
+        activate_button_enabled=True,
+        unidentified_slots=(),
+    )
+    sc_atlas = rd.atlas(frame, obs, None)
+    assert any(t.name == "activate" and t.point == (bx, by) for t in sc_atlas.targets)
+    rd.close()
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "atlas-unread-close")
+    hub = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.supplied = True
+
+    class PosRewardNet:
+        def predict(self, before, after, point, vec, zk):
+            return 1.0, 0.1, np.zeros(4, np.float32)
+
+    run.reward_net = PosRewardNet()
+    hub_scene = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
+    for label, sc in (
+        ("empty_unread", Scene("atlas", (Target("unread", (398, 316)), Target("close", (600, 16))), signals=("atlas", "selected", "slot_empty"))),
+        ("occ_unread", Scene("atlas", (Target("unread", (398, 316)), Target("close", (600, 16))), signals=("atlas", "selected", "occupied"))),
+        ("loading_close", Scene("atlas", (Target("close", (600, 16)),), signals=("atlas", "selected"))),
+    ):
+        opts = options(sc, ())
+        close_idx = next(i for i, o in enumerate(opts) if o.label == "close")
+        x_s, a_s = features(frame, sc, opts, [0.] * 96, None)
+        p_before = float(run.policy.probabilities(x_s, a_s)[close_idx])
+        t0 = 10.0 + (0.0 if label == "empty_unread" else 10.0 if label == "occ_unread" else 20.0)
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=close_idx: idx)
+        off = run.offer(frame, scene=sc, captured=t0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        run.ack(off, True, t0 + 0.02)
+        monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+        run.offer(frame, scene=hub_scene, captured=t0 + 1.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+        assert run.last_rewards.get("setup_lost", 0.0) <= -2.25
+        assert run.last_rewards.get("interface_waste", 0.0) <= -1.85
+        assert run.last_rewards.get("reward_net", 0.0) <= 0.0
+        assert float(run.policy.probabilities(x_s, a_s)[close_idx]) < p_before * 0.5
+
+    sc_mismatch = Scene("atlas", (Target("unread", (398, 316)), Target("close", (600, 16))), signals=("atlas", "selected", "slot_empty", "bag_tier_mismatch"))
+    m_opts = options(sc_mismatch, ())
+    m_close = next(i for i, o in enumerate(m_opts) if o.label == "close")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: m_close)
+    off_m = run.offer(frame, scene=sc_mismatch, captured=40.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off_m, True, 40.02)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    run.offer(frame, scene=hub_scene, captured=41.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("setup_lost", 0.0) == 0.0
+
+    sc_unread_occ = Scene("atlas", (Target("unread", (398, 316)), Target("close", (600, 16))), signals=("atlas", "selected", "occupied"))
+    sc_act_occ = Scene("atlas", (Target("unread", (398, 316)), Target("activate", (400, 380)), Target("close", (600, 16))), signals=("atlas", "selected", "occupied"))
+    w_opts = options(sc_unread_occ, ())
+    w_idx = next(i for i, o in enumerate(w_opts) if o.kind == "wait")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: w_idx)
+    off_w1 = run.offer(frame, scene=sc_unread_occ, captured=50.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    run.ack(off_w1, True, 50.02)
+    off_w2 = run.offer(frame, scene=sc_unread_occ, captured=51.5, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("interface_waste", 0.0) <= -0.85
+    run.ack(off_w2, True, 51.52)
+    run.offer(frame, scene=sc_act_occ, captured=53.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert run.last_rewards.get("interface_waste", 0.0) == 0.0
+    run.close()
+
+
+def test_v11496_landmark_offset_wide_and_cyan_portal_device_and_safe_point_avoids_rings():
+    from play_runtime.vision_score_scene import _TEXT, _safe_device_point, landmark_offset
+
+    raw = np.zeros((1351, 2560, 3), np.uint8)
+    cx, cy = 1280, round(0.485 * 1351)
+    raw[cy - 2:cy + 3, cx - 3:cx + 3] = (0, 130, 213)
+    glyph = _TEXT["device"]
+    gh, gw = glyph.shape
+    dx, dy = 120, 445
+    px, py = cx + dx - gw // 2, cy + dy - gh // 2
+    raw[py:py + gh, px:px + gw][glyph > 0] = (230, 230, 230)
+    raw[cy + dy + 12:cy + dy + 32, cx + dx - 14:cx + dx + 14] = (220, 195, 60)
+    found = landmark_offset(raw, "device")
+    assert found is not None and abs(found[0] - dx) <= 3 and abs(found[1] - dy) <= 3
+
+    safe_pt = _safe_device_point(361, 230, (), np.zeros((576, 960), bool), ring_pts=((361, 230),))
+    assert safe_pt is not None and np.hypot(safe_pt[0] - 361, safe_pt[1] - 230) > 38.0
+
+
+def test_v11496_stale_portal_device_field_entry_charges_repeat_map(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "stale-device-entry")
+    hub = run.book.zone = run.book.private_hub = "HideoutShrine:1"
+    run.book.kind = "hideout"
+    run.book.seen.add("MapAugury:1897546073")
+    run.book.unfinished = run.book.early_exited = "MapAugury:1897546073"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    sc_hub = Scene("hideout", (Target("device", (742, 256)), Target("ring", (730, 250))), inventory_closed=True)
+    opts = options(sc_hub, ())
+    dev_idx = next(i for i, o in enumerate(opts) if o.label == "device")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: dev_idx)
+    off = run.offer(frame, scene=sc_hub, captured=10.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
+    assert "stale_portal" in off.signals and "early_exit_pending" in off.signals
+    run.ack(off, True, 10.02)
+    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
+    run.offer(frame, scene=Scene("field", life=1.0), captured=11.0, zone="MapAugury:1897546073", kind="combat", atlas=True, deaths=0, bound=())
+    assert run.last_rewards.get("repeat_map") == -2.75
+    run.close()
+
+
