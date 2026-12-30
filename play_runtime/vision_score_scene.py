@@ -2399,15 +2399,24 @@ class Reader:
         targets = []
         for left,top,w,h in vision_io_core.flat_drop_plates(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)):
             x,y=left+w//2,top+h//2
-            if not (90<x<733 and 72<y<433) or (x<435 and y>=245):
+            if (not (24 <= x <= 935 and 28 <= y <= 525)
+                    or (x < 150 and y >= 455) or (x > 670 and y >= 475) or (x > 820 and y >= 435)):
                 continue
             from .economy_evidence import classify_currency_name
             rows=self.region(frame,(left,top,left+w,top+h),3.)
-            if len(rows)!=1:
+            if not rows:
                 continue
-            raw_title=rows[0]["text"].strip()
-            title=re.sub(r"^(상위|완벽한)\s+","",raw_title)
-            if classify_currency_name(title) not in (None,"scroll") or re.search(r"경로석|waystone",raw_title,re.I):
+            lines=[str(r.get("text") or "").strip() for r in rows if str(r.get("text") or "").strip()]
+            if not lines or len(lines) > 3:
+                continue
+            raw_title=" ".join(lines)
+            compact_title="".join(lines)
+            title=re.sub(r"^(?:상위|완벽한)\s+","",raw_title)
+            no_trade=not re.search(r"팝니다|삽니다|거래|\bwts\b|\bwtb\b",raw_title,re.I)
+            curr_match=classify_currency_name(title) not in (None,"scroll") or any(
+                classify_currency_name(re.sub(r"^(?:상위|완벽한)\s+","",ln)) not in (None,"scroll") for ln in lines
+            )
+            if no_trade and (curr_match or re.search(r"경로석|waystone",compact_title,re.I)):
                 targets.append(Target("loot",(x,y)))
         area = frame[45:433, 65:880]
         gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)

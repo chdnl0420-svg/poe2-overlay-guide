@@ -99,13 +99,13 @@ def test_average_overtime_returns_to_fresh_map_without_fake_completion(tmp_path)
     book.kind="combat"
     book.private_hub="HideoutA:1"
     book.seen.update(("MapTrial:1","MapTrial:2",book.zone))
-    book.play_seconds={"MapTrial:1":400.,"MapTrial:2":800.,book.zone:599.}
+    book.play_seconds={"MapTrial:1":400.,"MapTrial:2":800.,book.zone:899.}
     book.baseline_runs={"MapTrial:1","MapTrial:2"}
     assert book.mean_duration()==600.
     assert book.record_time(book.zone,1.)==0
     assert book.record_time(book.zone,1.)<0
     assert not book.record_time(book.zone,15.)
-    assert book.play_seconds[book.zone]==601.
+    assert book.play_seconds[book.zone]==901.
     book.save()
     book=Expedition(tmp_path)
     assert book.mean_duration()==600.
@@ -275,7 +275,7 @@ def test_first_overdue_hub_observation_considers_fresh_proof_in_the_same_frame(t
     book.kind="combat"
     book.seen.update({"MapOld:2","MapFull:1"})
     book.cleared.add("MapFull:1")
-    book.play_seconds={"MapOld:2":700.,"MapFull:1":600.}
+    book.play_seconds={"MapOld:2":950.,"MapFull:1":600.}
     signals={"voluntary_return","atlas","selected","slot_tier_1","inserted","occupied"}
     first=book.observe(book.private_hub,"hideout",False,0,signals)
     assert first=={"overtime_return":.3,"inserted":1.25}

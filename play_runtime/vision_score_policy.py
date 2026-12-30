@@ -52,7 +52,7 @@ class InterfaceValue:
                 return screen, frozenset(("map_cleared",)), label_set
             if "map_overtime" in signals:
                 return screen, frozenset(("map_overtime",)), label_set
-            portal_labels = label_set & frozenset(("button", "ring"))
+            portal_labels = label_set & frozenset(("button", "ring", "loot"))
             return screen, frozenset(), portal_labels or label_set
         if screen == "hideout":
             allowed = _STALE_HIDEOUT_SIGNALS if "stale_portal" in signals else _HIDEOUT_INTERFACE_SIGNALS

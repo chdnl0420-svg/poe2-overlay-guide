@@ -190,6 +190,10 @@ class ScoreRun:
         self._stagnant_field = None
         self._mechanism_uses = {}
         self._mechanism_pending = None
+        self._loot_pending = None
+        self._loot_stalled = None
+        self._last_boss_seen = -100.
+        self._boss_engaged = False
         self._atlas_since = None
         self._atlas_checked_view = None
         self._penalized_repeat_view = None
@@ -613,6 +617,10 @@ class ScoreRun:
             self.ui_actions["early_exit"] = (offer,now,None)
         if offer.action.label == "ring" and offer.screen == "hideout":
             self.ui_actions["entered"] = (offer,now,None)
+        if offer.screen == "field" and offer.action.kind == "click" and offer.action.label == "loot" and offer.action.point:
+            pt = tuple(offer.action.point)
+            self.ui_actions["loot"] = (offer, now, None)
+            self._loot_pending = (offer, now, pt, math.hypot(pt[0] - 480., pt[1] - 245.), 0, False, 0)
         if (offer.screen == "field" and offer.action.kind == "click" and offer.action.label == "ladder"
                 and offer.zone and offer.zone not in self._boss_entry_zones
                 and "boss_visible" not in getattr(offer, "signals", ())):
@@ -1304,6 +1312,11 @@ class ScoreRun:
         self._previous_ui = self._map_walls = self._timed_frame = None
         self.ui_actions.pop("portal_visible",None)
         self._portal_cancel_penalized = None
+        self._loot_pending = None
+        self._loot_stalled = None
+        self.ui_actions.pop("loot", None)
+        self._last_boss_seen = -100.
+        self._boss_engaged = False
         self.focus = EnemyFocus()
         self.ranger.observe_motion(None,self.last_frame)
         self.pending = self.proposal = None
@@ -1408,6 +1421,11 @@ class ScoreRun:
             self._hub_offset_hold = None
             self._hub_stalled = 0.
             self._hub_blocked_dir = self._field_blocked_dir = None
+            self._last_boss_seen = -100.
+            self._boss_engaged = False
+            self._loot_pending = None
+            self._loot_stalled = None
+            self.ui_actions.pop("loot", None)
             self._clear_valid_portal()
         if zone!=self.zone and self.zone:
             if (len(self.book.cleared) > self._atlas_checked_cleared
@@ -1569,6 +1587,8 @@ class ScoreRun:
         self.enemy = 0.
         self.xp = None
         self.killed = False
+        boss_engaged = False
+        loot_reward = 0.0
         if scene.screen == "field" and not deaths:
             vitality = self._recovery_credit(scene,zone,captured,self.vitality.observe(scene.life))
             if vitality:
@@ -1585,6 +1605,9 @@ class ScoreRun:
             if traits:
                 scene = replace(scene,focus=focused,signals=scene.signals+traits,
                                 boss_point=getattr(self.focus,"boss_point",None))
+            if "boss_visible" in scene.signals:
+                self._last_boss_seen = captured
+            boss_engaged = bool(atlas and ("boss_visible" in scene.signals or (0. <= captured - self._last_boss_seen <= 15.)))
             self.xp = experience_edge(self.reader.original) if frame is self.reader.frame else None
             self.killed = self.resolve_combat(enemy, self.xp, captured, deaths)
             self.experience_progress(captured)
@@ -1696,6 +1719,74 @@ class ScoreRun:
                         self._mechanism_pending = (m_offer, m_stamp, m_miss + 1)
                 else:
                     self._mechanism_pending = None
+        loot_entry = self._loot_pending
+        if loot_entry is not None:
+            l_offer, l_stamp, l_pt, l_dist, l_miss, l_moved, l_gone = loot_entry
+            if (deaths or not atlas or scene.screen != "field" or not zone or zone != l_offer.zone
+                    or captured - l_stamp > 3.5 or not scene.inventory_closed):
+                self._loot_pending = None
+                self.ui_actions.pop("loot", None)
+            else:
+                dx = self.exploration.shift.real if self.exploration.verified else 0.
+                dy = self.exploration.shift.imag if self.exploration.verified else 0.
+                ex, ey = l_pt[0] - dx, l_pt[1] - dy
+                moved_now = l_moved or self.moved or (self.exploration.verified and abs(self.exploration.shift) >= 4.)
+                loot_pts = [t.point for t in scene.targets if t.name == "loot"]
+                match = min(
+                    (p for p in loot_pts if math.hypot(p[0] - ex, p[1] - ey) <= 95.),
+                    key=lambda p: math.hypot(p[0] - ex, p[1] - ey),
+                    default=None,
+                )
+                if match is None and not self.exploration.verified and l_dist > 1e-3:
+                    ox, oy = l_pt[0] - 480., l_pt[1] - 245.
+                    inward = []
+                    for p in loot_pts:
+                        nx, ny = p[0] - 480., p[1] - 245.
+                        nd = math.hypot(nx, ny)
+                        if (1e-3 < nd < l_dist and math.hypot(p[0] - l_pt[0], p[1] - l_pt[1]) <= 260.
+                                and (ox * nx + oy * ny) >= .75 * l_dist * nd):
+                            inward.append((nd, p))
+                    if inward:
+                        match = min(inward, key=lambda item: item[0])[1]
+                in_loot_view = (
+                    24 <= ex <= 935 and 28 <= ey <= 525
+                    and not (ex < 150 and ey >= 455)
+                    and not (ex > 670 and ey >= 475)
+                    and not (ex > 820 and ey >= 435)
+                )
+                if match is None:
+                    if in_loot_view and (l_dist <= 135. or moved_now) and not _in_forbidden_ui(l_offer.signals):
+                        if l_gone + 1 >= 2:
+                            self._loot_pending = None
+                            self._loot_stalled = None
+                            loot_reward = 0.85
+                        else:
+                            self._loot_pending = (l_offer, l_stamp, (ex, ey), l_dist, l_miss, moved_now, l_gone + 1)
+                    else:
+                        self._loot_pending = None
+                        self.ui_actions.pop("loot", None)
+                else:
+                    cur_dist = math.hypot(match[0] - 480., match[1] - 245.)
+                    progress = l_dist - cur_dist
+                    if progress >= 12.:
+                        if l_offer is self.pending:
+                            self.rewards["loot_approach"] = max(self.rewards.get("loot_approach", 0.), min(.35, .003 * progress))
+                        self._loot_pending = (l_offer, l_stamp, match, cur_dist, 0, True, 0)
+                        self._loot_stalled = None
+                    elif (l_offer is self.pending and math.hypot(match[0] - l_pt[0], match[1] - l_pt[1]) <= 20.
+                          and abs(self.exploration.shift) < 3.):
+                        prev_stalled = self._loot_stalled
+                        cnt = (prev_stalled[1] + 1) if (prev_stalled and math.hypot(prev_stalled[0][0] - l_pt[0], prev_stalled[0][1] - l_pt[1]) <= 24.) else 1
+                        self._loot_stalled = (match, cnt)
+                        if l_offer.offered > 1:
+                            self.rewards["interface_waste"] = min(self.rewards.get("interface_waste", 0.), -.55 if cnt >= 2 else -.25)
+                        self._loot_pending = None
+                        self.ui_actions.pop("loot", None)
+                    elif l_miss + 1 >= 3:
+                        self._loot_pending = None
+                        self.ui_actions.pop("loot", None)
+                    else:
+                        self._loot_pending = (l_offer, l_stamp, match, min(l_dist, cur_dist), l_miss + 1, moved_now, 0)
         if atlas and scene.screen == "field" and zone and zone not in self.book.cleared and not deaths:
             anchors_n = len(self.exploration.anchors)
             progress_now = bool(
@@ -1905,10 +1996,11 @@ class ScoreRun:
                 if self.book.desired_tier == 1:
                     signals.add("slot_tier_one")
                 self._activation_inserted = None
+        self._boss_engaged = boss_engaged
         active=zone if atlas and not deaths and scene.screen=="field" else None
         if active and active==self._timed_frame:
             cost=self.book.record_time(active,dt)
-            if cost and self.pending and self.pending.screen=="field" and self.pending.zone==zone:
+            if cost and not boss_engaged and self.pending and self.pending.screen=="field" and self.pending.zone==zone:
                 self.rewards["map_overtime"]+=cost
         self._timed_frame=active
         if (scene.screen=="atlas" and zone and zone==self.book.private_hub and not deaths
@@ -1938,6 +2030,8 @@ class ScoreRun:
                         if (activating_now and "occupied" not in signals and "tier_incompatible" not in signals)
                         else signals)
         scores=self.book.observe(zone, kind, atlas, deaths, book_signals)
+        if loot_reward:
+            scores["loot"] = loot_reward
         if (len(self.book.cleared) > self._atlas_checked_cleared
                 or self.book.cycles > self._atlas_checked_cycles):
             self.atlas_progress = AtlasProgress()
@@ -1997,7 +2091,7 @@ class ScoreRun:
             self.ui_actions["return"]=self.ui_actions.pop("early_exit")
         if atlas and scene.screen=="field" and zone in self.book.cleared:
             scene=replace(scene,signals=scene.signals+("map_cleared",),offset=None,remaining=None,goal_id=None)
-        elif atlas and scene.screen=="field" and self.book.is_overtime(zone) and "map_overtime" not in scene.signals:
+        elif atlas and scene.screen=="field" and self.book.is_overtime(zone) and not boss_engaged and "map_overtime" not in scene.signals:
             scene=replace(scene,signals=scene.signals+("map_overtime",))
         if deaths:
             self.ui_actions.pop("revive",None)
@@ -2158,7 +2252,9 @@ class ScoreRun:
                     self.rewards["portal_waste"] = -2.75
                 else:
                     mean = self.book.mean_duration()
-                    if "ring" in previous.targets or mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
+                    limit = 1200. if mean is None else min(1200., mean + 300.)
+                    dur = self.book.play_seconds.get(zone, 0.)
+                    if "ring" in previous.targets or (dur < 1200. and dur <= limit):
                         self.rewards["portal_waste"] = -.75
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and previous.action.kind == "click" and previous.action.label == "ring"
@@ -2507,6 +2603,12 @@ class ScoreRun:
             [c.kind == "click" and c.label in ("button", "ring") for c in choices],
             bool,
         )
+        field_ui_mask = np.array(
+            [c.kind == "click" and (c.label in ("button", "ring")
+             or (c.label == "loot" and not scene.bars and not self._boss_engaged))
+             for c in choices],
+            bool,
+        )
         ui_adj = ()
         if (scene.screen in self.interface.screens and (
                 scene.screen != "hideout"
@@ -2514,7 +2616,7 @@ class ScoreRun:
                         "supply_seek_vendor", "supply_empty_tier", "supply_empty_t1",
                         "atlas_checked"}.isdisjoint(scene.signals))) or (
                 scene.screen == "field" and (
-                    portal_mask.any()
+                    field_ui_mask.any()
                     or (("map_cleared" in scene.signals or "map_overtime" in scene.signals)
                         and not scene.bars and "boss_visible" not in scene.signals))):
             ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
@@ -2546,7 +2648,7 @@ class ScoreRun:
                 )
             move_mask = np.array([c.kind == "play" and SteeringValue.move_vector(c.keys) is not None for c in choices], bool)
             if ui_adj and uncleared_field:
-                portal_vals = np.where(portal_mask, ui_adj[0], 0.).astype(np.float32)
+                portal_vals = np.where(field_ui_mask, ui_adj[0], 0.).astype(np.float32)
                 ui_adj = (portal_vals, ui_adj[1]) if portal_vals.any() else ()
             if ui_adj and nav_adj:
                 top_w = float(max(ui_adj[1], nav_adj[1]))

@@ -166,9 +166,10 @@ class Expedition:
             self.paid_stages.add("supplied")
         self.portals = set(data.get("portals", ()))
         self.mapped = set(data.get("mapped", ()))
+        self.unfinished = data.get("unfinished", self.zone if self.zone in self.seen - self.cleared else "")
         raw_seconds = data.get("play_seconds", {})
         self.play_seconds = {
-            k: min(900., float(v))
+            k: min(1500. if k == self.unfinished else 900., float(v))
             for k, v in (raw_seconds.items() if isinstance(raw_seconds, dict) else ())
             if isinstance(v, (int, float)) and v >= 0.
         }
@@ -182,7 +183,6 @@ class Expedition:
         self.last_clear = data.get("last_clear", "")
         self.private_hub = data.get("private_hub", "")
         self.closest = data.get("closest", {})
-        self.unfinished = data.get("unfinished", self.zone if self.zone in self.seen - self.cleared else "")
         tier = data.get("desired_tier",1)
         self.desired_tier = tier if type(tier) is int and 1 <= tier <= 16 else 1
         shortage_from = data.get("shortage_from")
@@ -255,24 +255,23 @@ class Expedition:
         if zone in self.overtime_zones:
             return True
         dur = self.play_seconds.get(zone, 0.)
-        if dur >= 900.:
+        if dur >= 1200.:
             return True
         mean = self.mean_duration()
-        return mean is not None and dur > mean
+        return mean is not None and dur > min(1200., mean + 300.)
 
     def record_time(self, zone, elapsed):
         if (not zone or zone!=self.unfinished or zone in self.cleared or zone not in self.play_seconds
                 or not 0<elapsed<=2.8):
             return 0.
         previous = self.play_seconds[zone]
-        new_dur = min(1200., previous + elapsed)
+        new_dur = min(1500., previous + elapsed)
         self.play_seconds[zone] = new_dur
-        mean = self.mean_duration()
-        if zone in self.overtime_zones and (mean is None or new_dur <= mean):
+        if zone in self.overtime_zones:
             return -.02 * elapsed
-        if mean is None:
-            return 0.
-        return -.02 * min(elapsed, max(0., new_dur - mean))
+        mean = self.mean_duration()
+        limit = 1200. if mean is None else min(1200., mean + 300.)
+        return -.02 * min(elapsed, max(0., new_dur - limit))
 
     def _replacement(self):
         zone = self.unfinished

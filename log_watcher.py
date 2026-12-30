@@ -157,9 +157,14 @@ def find_poe2_log_file(extra_paths: Optional[List[str]] = None) -> Optional[Path
 
     # C:, D:, E: 드라이브 주요 설치 경로 추가 탐색
     common_relatives = [
+        r"Kakaogames\Path of Exile2\logs\KakaoClient.txt",
         r"Daum Games\Path of Exile 2\logs\KakaoClient.txt",
+        r"Daum Games\Path of Exile2\logs\KakaoClient.txt",
+        r"DaumGames\Path of Exile 2\logs\KakaoClient.txt",
+        r"DaumGames\Path of Exile2\logs\KakaoClient.txt",
         r"KakaoGames\Path of Exile 2\logs\KakaoClient.txt",
         r"Games\Path of Exile 2\logs\KakaoClient.txt",
+        r"Games\Path of Exile2\logs\KakaoClient.txt",
         r"Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
         r"Program Files\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
         r"Program Files (x86)\Steam\steamapps\common\Path of Exile 2\logs\Client.txt",

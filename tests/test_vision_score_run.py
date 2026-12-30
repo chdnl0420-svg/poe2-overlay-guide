@@ -3616,7 +3616,7 @@ def test_overtime_map_isolates_early_exit_poison_and_converges_to_return_while_p
     run.book.private_hub = "HideoutShrine:1"
     run.book.cleared.update(("MapPrev:1", "MapPrev:2"))
     run.book.seen.update(("MapPrev:1", "MapPrev:2", "MapOver:1", "MapNorm:1"))
-    run.book.play_seconds.update({"MapPrev:1": 100., "MapPrev:2": 100., "MapOver:1": 105., "MapNorm:1": 50.})
+    run.book.play_seconds.update({"MapPrev:1": 100., "MapPrev:2": 100., "MapOver:1": 405., "MapNorm:1": 50.})
     frame = np.zeros((576, 960, 3), np.uint8)
     bounds = ("move_up", "move_down", "move_left", "move_right")
     ring_scene = Scene("field", (Target("button", (752, 523)), Target("ring", (500, 220))), life=1.)
@@ -4127,7 +4127,7 @@ def test_overtime_portal_cast_self_cancel_penalized_without_punishing_combat_dod
     run.book.kind = "combat"
     run.book.seen.update(("MapPrev:1", zone))
     run.book.cleared.add("MapPrev:1")
-    run.book.play_seconds.update({"MapPrev:1": 60., zone: 120.})
+    run.book.play_seconds.update({"MapPrev:1": 60., zone: 400.})
     frame = np.zeros((576, 960, 3), np.uint8)
     bounds = ("dodge", "move_up")
 
@@ -4166,7 +4166,7 @@ def test_overtime_portal_cast_self_cancel_penalized_without_punishing_combat_dod
 
     zone2 = "MapOver:8"
     run.book.seen.add(zone2)
-    run.book.play_seconds[zone2] = 120.
+    run.book.play_seconds[zone2] = 400.
 
     def step_z(z, t, sc, label_or_key, d=0):
         opts = options(sc, bounds)
@@ -4186,7 +4186,7 @@ def test_overtime_portal_cast_self_cancel_penalized_without_punishing_combat_dod
 
     zone3 = "MapOver:9"
     run.book.seen.add(zone3)
-    run.book.play_seconds[zone3] = 120.
+    run.book.play_seconds[zone3] = 400.
     step_z(zone3, 45.0, safe_btn, "button")
     step_z(zone3, 45.7, safe_btn, "dodge")
     step_z(zone3, 46.4, safe_btn, "move_up")
@@ -4196,7 +4196,7 @@ def test_overtime_portal_cast_self_cancel_penalized_without_punishing_combat_dod
 
     zone4 = "MapOver:10"
     run.book.seen.add(zone4)
-    run.book.play_seconds[zone4] = 120.
+    run.book.play_seconds[zone4] = 400.
     step_z(zone4, 55.0, safe_btn, "button")
     step_z(zone4, 56.2, safe_btn, "dodge")
     step_z(zone4, 57.2, safe_btn, "move_up")
@@ -5058,7 +5058,7 @@ def test_v11495_play_seconds_clamped_and_stagnant_field_triggers_overtime_return
     exp_max = Expedition(tmp_path / "exp_max")
     exp_max.seen.update(("M1:1", "M2:1"))
     exp_max.cleared.add("M1:1")
-    exp_max.play_seconds = {"M1:1": 2400.0, "M2:1": 900.0}
+    exp_max.play_seconds = {"M1:1": 2400.0, "M2:1": 1200.0}
     exp_max.unfinished = exp_max.zone = "M2:1"
     exp_max.save()
     exp_max2 = Expedition(tmp_path / "exp_max")
