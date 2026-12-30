@@ -1,5 +1,5 @@
 {
-  "version": "1.1.499",
-  "release_notes": "아틀라스 지도 장치에서 빈 경로석 슬롯과 비활성 회색 [이동] 버튼이 'occupied' 및 활성 'activate'로 오인식돼 헛클릭을 반복하던 문제를 수정하고, 무반응 [이동] 클릭에 감점과 학습 차단을 적용했습니다. _evaluate_node_panel_at_offset과 activation_point가 초록 지형·회색 버튼·붉은 잠금 석판 행을 활성 버튼 및 삽입 완료로 오판하지 않도록 색상·점수 기준을 바로잡고, 무반응 click/activate 시 interface_waste 감점과 reward_net·부트스트랩 차단이 동작하도록 보완했습니다.",
-  "notes": "v1.1.499 아틀라스 빈 슬롯/비활성 회색 [이동] 오인식 차단 + 무반응 activate 반복 감점 보완"
+  "version": "1.1.500",
+  "release_notes": "크래시 재시작 자동 복구 시 게임 프로세스 생존 확인 함수(is_game_process_alive)에서 os 모듈 임포트 누락으로 NameError가 발생해 복구가 실패하던 문제를 수정했습니다. play_runtime/game_frames.py에 os 임포트를 추가하고 Windows·비Windows 프로세스 판별 단위 테스트로 회귀를 검증했습니다.",
+  "notes": "v1.1.500 game_frames.is_game_process_alive import os 누락 수정 및 크래시 자동 복구 안정화"
 }

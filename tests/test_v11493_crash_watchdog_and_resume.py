@@ -338,3 +338,26 @@ def test_v11493_failed_updater_launch_does_not_leave_lifecycle_markers(tmp_path,
     h._on_update_download_finished(str(zip_path), "")
     assert markers == ["update_restart.marker", "clean_exit.marker"]
     assert quit_calls == [1]
+
+
+def test_v11500_game_frames_is_game_process_alive_handles_nt_and_non_nt(monkeypatch):
+    import psutil
+    from play_runtime import game_frames
+
+    monkeypatch.setattr(game_frames, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(
+        psutil,
+        "process_iter",
+        lambda _attrs: [SimpleNamespace(info={"name": "notepad.exe"}), SimpleNamespace(info={"name": "PathOfExile_KG.exe"})],
+    )
+    assert game_frames.is_game_process_alive() is True
+
+    monkeypatch.setattr(
+        psutil,
+        "process_iter",
+        lambda _attrs: [SimpleNamespace(info={"name": "notepad.exe"})],
+    )
+    assert game_frames.is_game_process_alive() is False
+
+    monkeypatch.setattr(game_frames, "os", SimpleNamespace(name="posix"))
+    assert game_frames.is_game_process_alive() is False
