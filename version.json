@@ -1,5 +1,5 @@
 {
-  "version": "1.1.497",
-  "release_notes": "개인 보관함 2등급 이상 경로석 툴팁 인식·가림 캐시 보존 및 보관함·도리아니 상점 조기 닫기 감점을 적용했습니다. _tooltip_level과 item_tier가 EasyOCR '몬스터 레별' 오인식 및 2x 숫자 뭉개짐을 안정적으로 보정하고, 툴팁이 상단 등급 칸을 가려도 단일 등급 수량·선택 탭 캐시와 <=7px 커서 판정을 유지합니다. 또한 도리아니 상점 로딩 대기(supply_shop_pending)와 품절(supply_empty_tier) 신호를 구분하고, 재고·구매 가능 아이템이 남아 있는데 창을 닫아 이탈하면 결과 기반으로 setup_lost(-2.25)와 interface_waste(-1.85) 감점 및 reward_net 양수 억제를 적용합니다.",
-  "notes": "v1.1.497 보관함 2등급 경로석 툴팁·가림 캐시 보완 + 도리아니 상점 로딩 구분 + 조기 닫기 감점"
+  "version": "1.1.498",
+  "release_notes": "보관함 창 목록 툴팁이 닫기 버튼을 가릴 때 채팅창 오탐으로 AI 판단이 멈추던 결함과 2등급 경로석 툴팁 배경 숫자 비침 미인식을 수정했습니다. _score_frame_safety와 Reader.stash가 개인 보관함 제목·테두리·소지품창 그리드로 가려진 닫기 버튼을 안전하게 구분해 predictions 정지를 막고, _tooltip_level과 item_tier가 '1 -몬스터 레벨: 66' 배경 비침 및 2x 숫자 뭉개짐을 정상 판독해 Target('stone')으로 즉시 추출할 수 있도록 보완했습니다.",
+  "notes": "v1.1.498 보관함 닫기 가림 채팅 오탐(predictions 멈춤) 해소 + 2등급 툴팁 배경 비침 판독 보완"
 }

@@ -1650,4 +1650,83 @@ def test_v11497_t2_tooltip_level_ocr_stash_occlusion_and_vendor_signals(tmp_path
     assert "supply_empty_tier" in sold.signals and "supply_empty_t1" in sold.signals
 
 
+def test_v11498_occluded_stash_close_dropdown_and_bleedthrough_level(tmp_path, monkeypatch):
+    import numpy as np
+    from play_runtime import panels as pl
+    from play_runtime import vision_score_scene as sc
+    from play_runtime import vision_session as vs
+    from tests.test_vision_score_stash import stash_frame
+
+    assert sc._tooltip_level("1 -몬스터 레벨: 66") == 66
+    assert sc._tooltip_level("0 몬스터 레벨: 66") == 66
+    assert sc._tooltip_level("II -몬스터 레별: 66") == 66
+    assert sc._tooltip_level("요구 레벨: 65") is None
+    assert sc._tooltip_level("아이템 레벨: 66") is None
+
+    f = stash_frame()
+    f[66, 12:265] = 108
+    f[72:82, 98:155:2] = 157
+    r = sc.Reader()
+    r.desired_tier = 2
+    r.bind(f, np.zeros((1351, 2560, 3), np.uint8))
+    monkeypatch.setattr(
+        r,
+        "region",
+        lambda _f, _b, _s: [
+            {"text": "경로석 (2등급) - 회피", "x": 64, "y": 6, "w": 81, "h": 11},
+            {"text": "1 -몬스터 레벨: 66", "x": 62, "y": 27, "w": 69, "h": 9},
+        ],
+    )
+    assert r.item_tier(f, (31, 195)) == 2
+
+    def fallback_region(_frame, box, scale):
+        if scale == 4.0:
+            return [
+                {"text": "경로석 (2등급) - 회피", "x": 64, "y": 6, "w": 81, "h": 11},
+                {"text": ": -몬스터 레별:66", "x": 62, "y": 27, "w": 69, "h": 9},
+            ]
+        return [
+            {"text": "경로석 (2등급) - 회피", "x": 64, "y": 6, "w": 81, "h": 11},
+            {"text": "_몬스터 레별구6", "x": 62, "y": 27, "w": 69, "h": 9},
+        ]
+
+    monkeypatch.setattr(r, "region", fallback_region)
+    monkeypatch.setattr(r, "read_text", lambda _crop, _scale: [{"text": ": -몬스터 레별:66"}])
+    assert r.item_tier(f, (31, 195)) == 2
+    assert r.item_tier(f.copy(), (31, 195)) == 0
+
+    sf = np.zeros((576, 960, 3), np.uint8)
+    sf[29:42, 937:950] = (14, 26, 175)
+    sf[26:44, 739:864] = (30, 95, 115)
+    sf[26:44, 739:864:2] = (60, 145, 165)
+    sf[285:472, 16:348] = 42
+    sf[406:408, 16:306] = 95
+    sf[50:465, 318:435] = (16, 66, 61)
+    sf[406:408, 318:348] = 92
+    assert sc._stash_close(sf) is None
+
+    monkeypatch.setattr(vs.demo, "_pause_menu_info", lambda *a, **kw: (False, None))
+    monkeypatch.setattr(vs.demo, "_chat", lambda *a: True)
+    monkeypatch.setattr(vs.demo, "_stash_grid_chat_override", lambda *a: False)
+    monkeypatch.setattr(pl, "passive_text", lambda *a, **kw: [])
+    assert vs._score_frame_safety(sf) == "채팅 입력창"
+    monkeypatch.setattr(pl, "passive_text", lambda *a, **kw: [{"text": "길드 보관함"}])
+    assert vs._score_frame_safety(sf) == "채팅 입력창"
+    monkeypatch.setattr(pl, "passive_text", lambda *a, **kw: [{"text": "보관함"}])
+    assert vs._score_frame_safety(sf) == ""
+
+    raw_sf = np.zeros((1351, 2560, 3), np.uint8)
+    r2 = sc.Reader()
+    r2.desired_tier = 2
+    r2.bind(sf, raw_sf, 10.0)
+    monkeypatch.setattr(sc, "has_map_stash_anchors", lambda *a: True)
+    monkeypatch.setattr(sc, "stock_cells", lambda *a: ((31, 195),))
+    monkeypatch.setattr(r2, "region", lambda _f, box, _s: [{"text": "보관함"}] if box[0] < 250 else [{"text": "소지품창"}] if box[0] > 690 else [])
+    seen = r2.read(sf, "hideout", "", (304, 51), False, False, private_hub=True)
+    assert seen is not None and seen.screen == "stash"
+    assert "personal" in seen.signals and "inventory_only" not in seen.signals
+    assert sc.Target("unread", (31, 195)) in seen.targets
+
+
+
 

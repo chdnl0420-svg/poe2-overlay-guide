@@ -754,7 +754,7 @@ def map_complete(lines):
 
 
 def _tooltip_level(text):
-    match = re.fullmatch(r"(?:[^\w\d]|_){0,3}(?:[가-힣]?스터레[벨별]|monsterlevel)[:：](\d{2})", "".join(text.lower().split()))
+    match = re.fullmatch(r"(?:[0-9ivx]{0,2}(?:[^\w\d]|_){0,3}|(?:[^\w\d]|_){0,3})(?:[가-힣]?스터레[벨별]|monsterlevel)[:：](\d{2})", "".join(text.lower().split()))
     return int(match[1]) if match else None
 
 
@@ -1745,7 +1745,8 @@ class Reader:
                     return Scene("stash", (Target("close", close),), signals=("non_personal_stash", "unknown_panel"),
                                  inventory_closed=not inv_open)
                 return None
-            if any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
+            if (any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True))
+                    or (_close_button(frame,(929,23,953,54)) is not None and _has_inventory_grid_frame(frame))):
                 if private_hub and kind in ("hideout", "unknown"):
                     if chat_open and not _stash_close(frame) and _detect_inventory_panel_header(frame, 576, 960, client_y=True):
                         covered = self.covered_stash(frame)
@@ -1889,16 +1890,34 @@ class Reader:
                     and _detect_inventory_panel_header(frame,576,960,client_y=True)):
                 inv_ok = True
                 break
+        titles_cache = None
+        def read_stash_title():
+            nonlocal titles_cache
+            if titles_cache is None:
+                rows = self.region(frame,(98,18,248,53),4.) or self.region(frame,(98,18,248,58),4.)
+                titles_cache = (len(rows) == 1 and "".join("".join(r["text"].split()) for r in rows) == "보관함")
+            return titles_cache
+        def is_occluded_personal():
+            return bool(
+                not close
+                and read_stash_title()
+                and (
+                    any(stash_border_only(frame, (cx, inventory_close[1])) for cx in (294, 327))
+                    or (self.frame is frame and self.original is not None
+                        and (has_map_stash_anchors(self.original) or bool(stock_cells(self.original))))
+                )
+            )
         if not inv_ok:
-            if not (close and stash_border_only(frame, close)
-                    and _detect_inventory_panel_header(frame, 576, 960, client_y=True)):
+            if not ((close and stash_border_only(frame, close)
+                     and _detect_inventory_panel_header(frame, 576, 960, client_y=True))
+                    or (_detect_inventory_panel_header(frame, 576, 960, client_y=True) and is_occluded_personal())):
                 return Scene("stash", (Target("close", close or inventory_close),),
                              signals=("non_personal_stash" if close else "inventory_only",))
         if not close:
-            return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
-        titles = self.region(frame,(98,18,248,53),4.)
-        title_text = "".join("".join(r["text"].split()) for r in titles)
-        if len(titles) != 1 or title_text != "보관함":
+            if not is_occluded_personal():
+                return Scene("stash",(Target("close",inventory_close),),signals=("inventory_only",))
+            close = inventory_close
+        if not read_stash_title():
             return Scene("stash", (Target("close", close),), signals=("non_personal_stash",))
         targets = [Target("close",close)]
         bag_known = True
@@ -2029,7 +2048,18 @@ class Reader:
             row_box = (header_box[0], max(header_box[1], row_y - 3), header_box[2],
                        min(header_box[3], row_y + level_rows[0]["h"] + 3))
             row = [r["text"] for r in self.region(frame, row_box, 2.)]
-            return tier if strict_waystone_level([native_titles[0]["text"], *row], tier) == level else 0
+            if strict_waystone_level([native_titles[0]["text"], *row], tier) == level:
+                return tier
+            if frame is self.frame and self.original is not None and self.original.shape[0] > frame.shape[0]:
+                raw = self.original
+                sx, sy = raw.shape[1] / 960., raw.shape[0] / 576.
+                crop = raw[round(row_box[1] * sy):round(row_box[3] * sy), round(row_box[0] * sx):round(row_box[2] * sx)]
+                if crop.size:
+                    mask = cv2.inRange(crop, (83, 83, 83), (255, 255, 255))
+                    masked_rows = [r["text"] for r in self.read_text(cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR), 2.)]
+                    if strict_waystone_level([native_titles[0]["text"], *masked_rows], tier) == level:
+                        return tier
+            return 0
         if tier or frame is not self.frame:
             return tier
         header=titles[0]

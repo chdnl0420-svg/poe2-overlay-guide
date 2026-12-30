@@ -4008,18 +4008,29 @@ def _score_frame_barrier(previous,now,completed):
 
 def _score_frame_safety(frame):
     from ui_header_detector import detect_ui_headers
+    from . import panels as _panels
     from .vision_atlas_mapping import _detect_inventory_panel_header
     from .vision_score_scene import _close_button, _stash_close, stash_border_only
     if demo._chat(frame):
         panels = set(detect_ui_headers(frame).visible_panels)
         if not demo._stash_grid_chat_override(frame, panels):
             close = _stash_close(frame)
-            if not (
-                close
-                and _close_button(frame, (929, 23, 953, 54))
-                and stash_border_only(frame, close)
+            inv_close = _close_button(frame, (929, 23, 953, 54))
+            occluded_title = False
+            if (
+                not close
+                and inv_close
                 and _detect_inventory_panel_header(frame, 576, 960, client_y=True)
+                and any(stash_border_only(frame, (cx, inv_close[1])) for cx in (294, 327))
             ):
+                t_rows = _panels.passive_text(frame[18:58, 98:248])
+                occluded_title = len(t_rows) == 1 and bool(re.fullmatch(r"보관[함합]", "".join(t_rows[0]["text"].split())))
+            stash_ok = bool(
+                inv_close
+                and _detect_inventory_panel_header(frame, 576, 960, client_y=True)
+                and ((close and stash_border_only(frame, close)) or occluded_title)
+            )
+            if not stash_ok:
                 return "채팅 입력창"
     return ""
 
