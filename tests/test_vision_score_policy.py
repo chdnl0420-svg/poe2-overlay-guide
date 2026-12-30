@@ -266,11 +266,11 @@ def test_movement_direction_follows_reward_and_reverses_when_reward_reverses(tmp
 
 
 def test_combat_sampler_always_receives_normalized_probabilities(tmp_path):
-    from play_runtime.vision_score_scene import ACTION_DIM,action_groups,Scene,features,options
+    from play_runtime.vision_score_scene import LEGACY_ACTION_DIM, action_groups, Scene, features, options
     scene=Scene("field",bars=((454,192,23),(510,250,60)))
     pool=options(scene,("move_up","move_down","move_left","move_right","skill_6","skill_8","mouse_right","flask","dodge"))
     x,a=features(np.zeros((576,960,3),np.uint8),scene,pool,[.06]*96,None)
-    policy=ScorePolicy(tmp_path,len(x),ACTION_DIM,group_by=action_groups,seed=17)
+    policy=ScorePolicy(tmp_path,len(x),LEGACY_ACTION_DIM,group_by=action_groups,seed=17)
     for _ in range(16):
         policy.weights[:]=policy.rng.normal(0,.3,policy.weights.shape)
         adv=policy.rng.uniform(-.25,.25,len(a)).astype(np.float32)
@@ -317,12 +317,11 @@ def test_multistep_outcome_updates_preceding_actions_without_crossing_a_gap_or_r
 
 
 def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_reverse_preference(tmp_path):
-    from types import SimpleNamespace
-    from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import (
-        ACTION_DIM,
+        LEGACY_ACTION_DIM as LEG_ACT,
+        LEGACY_STATE_DIM as LEG_ST,
         PRE_BAR_ACTION_DIM,
-        STATE_DIM,
+        PRE_MAP_STATE_DIM,
         TARGET_SLICE,
         Scene,
         Target,
@@ -332,8 +331,8 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     )
 
     assert PRE_BAR_ACTION_DIM == 42
-    assert STATE_DIM == 193
-    assert ACTION_DIM == 56
+    assert LEG_ST == 193
+    assert LEG_ACT == 56
 
     frame = np.zeros((576, 960, 3), np.uint8)
     hub = Scene(
@@ -379,23 +378,24 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     for legacy_dim in (42, 43, 49):
         root = tmp_path / f"legacy_{legacy_dim}"
         rl_dir = root / "score_rl"
-        legacy = ScorePolicy(rl_dir, STATE_DIM, legacy_dim, seed=21)
+        legacy = ScorePolicy(rl_dir, LEG_ST, legacy_dim, seed=21)
         legacy_actions = mat[:, :legacy_dim]
         legacy.update(state, legacy_actions[device_idx], .8, state, legacy_actions)
         legacy.save()
         expected_vals = legacy.values(state, legacy_actions)
 
-        resumed = ScoreRun(root, SimpleNamespace(), f"resume_{legacy_dim}")
-        try:
-            assert resumed.policy.updates == legacy.updates
-            assert not resumed.policy.weights[:, legacy_dim:ACTION_DIM].any()
-            neutral_mat = mat.copy()
-            neutral_mat[:, legacy_dim:ACTION_DIM] = 0.
-            np.testing.assert_allclose(resumed.policy.values(state, neutral_mat), expected_vals, atol=1e-6)
-            assert resumed.policy.replay[-1][1].shape == (ACTION_DIM,)
-            assert resumed.policy.replay[-1][4].shape == (len(hub_opts), ACTION_DIM)
-        finally:
-            resumed.close()
+        resumed = ScorePolicy(
+            rl_dir, LEG_ST, LEG_ACT, group_by=action_groups, targets=TARGET_SLICE,
+            previous_dim=(PRE_MAP_STATE_DIM, PRE_MAP_STATE_DIM + 19, 191),
+            previous_action_dim=(PRE_BAR_ACTION_DIM, PRE_BAR_ACTION_DIM + 1, 49, 50),
+        )
+        assert resumed.updates == legacy.updates
+        assert not resumed.weights[:, legacy_dim:LEG_ACT].any()
+        neutral_mat = mat.copy()
+        neutral_mat[:, legacy_dim:LEG_ACT] = 0.
+        np.testing.assert_allclose(resumed.values(state, neutral_mat), expected_vals, atol=1e-6)
+        assert resumed.replay[-1][1].shape == (LEG_ACT,)
+        assert resumed.replay[-1][4].shape == (len(hub_opts), LEG_ACT)
 
     strict_dir = tmp_path / "strict_prev_dim"
     old_five = ScorePolicy(strict_dir, 3, 5, seed=3)
@@ -409,7 +409,7 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
     assert explicit_five.updates == 1
 
     for sign in (1., -1.):
-        pol = ScorePolicy(tmp_path / f"sign_{sign}", STATE_DIM, ACTION_DIM, seed=15,
+        pol = ScorePolicy(tmp_path / f"sign_{sign}", LEG_ST, LEG_ACT, seed=15,
                           group_by=action_groups, targets=TARGET_SLICE)
         before_hub = pol.probabilities(state, mat)
         before_device_val = float(pol.values(state, mat)[device_idx])
@@ -428,11 +428,11 @@ def test_dedicated_panel_and_supply_columns_restore_legacy_checkpoints_and_rever
 def test_direct_and_projected_aim_and_flask_context_and_186_upgrade_compatibility(tmp_path):
     from play_runtime.vision_score_policy import CombatValue, InterfaceValue
     from play_runtime.vision_score_scene import (
-        ACTION_DIM,
+        LEGACY_ACTION_DIM as ACTION_DIM,
         EXTRA_ACTION_START,
         PRE_BAR_ACTION_DIM,
         PRE_MAP_STATE_DIM,
-        STATE_DIM,
+        LEGACY_STATE_DIM as STATE_DIM,
         Scene,
         action_groups,
         aim_relation,

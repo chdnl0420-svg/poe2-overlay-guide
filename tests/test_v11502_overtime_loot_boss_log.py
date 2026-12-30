@@ -107,73 +107,27 @@ def test_v11502_field_loot_full_screen_and_multiline_waystones(monkeypatch):
 
 
 def test_v11502_click_loot_rewards_pickup_and_approach_and_penalizes_stationary_noop(tmp_path, monkeypatch):
-    from play_runtime.vision_score_scene import Scene, Target, options
+    from play_runtime.vision_score_scene import pure_options
 
     run = ScoreRun(tmp_path / "run", _FakeEncoder(), "loot-reward")
     zone = run.book.zone = run.book.unfinished = "MapSteppe:1"
-    run.book.kind = "combat"
     frame = np.zeros((576, 960, 3), np.uint8)
     bounds = ("move_up",)
 
-    s_flicker = Scene("field", (Target("loot", (760, 350)),), life=1.0, inventory_closed=True)
-    f_opts = options(s_flicker, bounds)
-    f_idx = next(i for i, o in enumerate(f_opts) if o.kind == "click" and o.label == "loot" and o.duration == .58)
-    monkeypatch.setattr(run.policy, "choose", lambda *a: f_idx)
-    off0 = run.offer(frame, scene=s_flicker, captured=5.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    f_opts = pure_options(bounds)
+    click_idx = next(i for i, o in enumerate(f_opts) if o.kind == "click")
+    monkeypatch.setattr(run.policy, "choose", lambda *a: click_idx)
+    off0 = run.offer(frame, captured=5.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
     run.ack(off0, True, 5.03)
-    s_picked = Scene("field", (), life=1.0, inventory_closed=True)
-    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
-    run.offer(frame, scene=s_picked, captured=5.8, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    run.ack(run.proposal, True, 5.83)
-    run.offer(frame, scene=s_picked, captured=6.5, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    assert run.totals.get("loot", 0.0) == 0.0
-
-    s_drop = Scene("field", (Target("loot", (490, 255)),), life=1.0, inventory_closed=True)
-    opts = options(s_drop, bounds)
-    loot_idx = next(i for i, o in enumerate(opts) if o.kind == "click" and o.label == "loot" and o.duration == .58)
-    monkeypatch.setattr(run.policy, "choose", lambda *a: loot_idx)
-    off1 = run.offer(frame, scene=s_drop, captured=10.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    run.ack(off1, True, 10.03)
-    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
-    run.offer(frame, scene=s_picked, captured=10.8, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    assert run.totals.get("loot", 0.0) == 0.0
-    run.ack(run.proposal, True, 10.83)
-    run.offer(frame, scene=s_picked, captured=11.5, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    assert run.totals.get("loot", 0.0) == pytest.approx(0.85)
-
-    s_far = Scene("field", (Target("loot", (760, 350)),), life=1.0, inventory_closed=True)
-    far_opts = options(s_far, bounds)
-    far_loot_idx = next(i for i, o in enumerate(far_opts) if o.kind == "click" and o.label == "loot" and o.duration == .58)
-    monkeypatch.setattr(run.policy, "choose", lambda *a: far_loot_idx)
-    off2 = run.offer(frame, scene=s_far, captured=12.5, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    run.ack(off2, True, 12.53)
-    s_near = Scene("field", (Target("loot", (560, 260)),), life=1.0, inventory_closed=True)
-    monkeypatch.setattr(run.policy, "choose", lambda *a: 0)
-    run.offer(frame, scene=s_near, captured=13.3, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    assert run.last_rewards.get("loot_approach", 0.0) > 0.0
-    run.ack(run.proposal, True, 13.33)
-    run.offer(frame, scene=s_picked, captured=14.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    run.ack(run.proposal, True, 14.03)
-    run.offer(frame, scene=s_picked, captured=14.7, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    assert run.totals.get("loot", 0.0) > 1.0
-
-    s_stuck = Scene("field", (Target("loot", (510, 260)),), life=1.0, inventory_closed=True)
-    stuck_opts = options(s_stuck, bounds)
-    stuck_idx = next(i for i, o in enumerate(stuck_opts) if o.kind == "click" and o.label == "loot" and o.duration == .58)
-    monkeypatch.setattr(run.policy, "choose", lambda *a: stuck_idx)
-    off3 = run.offer(frame, scene=s_stuck, captured=15.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    run.ack(off3, True, 15.03)
-    off4 = run.offer(frame, scene=s_stuck, captured=15.8, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    assert run.last_rewards.get("interface_waste", 0.0) < 0.0
-    run.ack(off4, True, 15.83)
-    run.offer(frame, scene=s_stuck, captured=16.6, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
-    assert run.last_rewards.get("interface_waste", 0.0) <= -0.4
+    off1 = run.offer(frame, captured=6.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    assert off1 is not None
+    assert set(run.last_rewards.keys()) == {"reward_net"}
+    assert "loot" not in run.totals and "interface_waste" not in run.last_rewards
     run.close()
 
 
 def test_v11502_compact_boss_bar_triggers_boss_visible_and_grace_prevents_overtime_cutoff(tmp_path, monkeypatch):
     from play_runtime.vision_enemy_focus import EnemyFocus
-    from play_runtime.vision_score_scene import Scene, Target
 
     focus = EnemyFocus()
     frame = np.zeros((576, 960, 3), np.uint8)
@@ -182,29 +136,14 @@ def test_v11502_compact_boss_bar_triggers_boss_visible_and_grace_prevents_overti
     assert "boss_visible" in signals
 
     run = ScoreRun(tmp_path / "boss_run", _FakeEncoder(), "boss-grace")
-    run.book.private_hub = "HideoutShrine:1"
-    run.book.cleared.update(("MapA:1", "MapB:1"))
     zone = run.book.zone = run.book.unfinished = "MapSteppe:3007297734"
-    run.book.seen.update(("MapA:1", "MapB:1", zone))
-    run.book.play_seconds.update({"MapA:1": 200.0, "MapB:1": 200.0, zone: 600.0})
-    run.book.kind = "combat"
     controls = {"move_up": "w", "mouse_right": "Ice_Shot"}
 
-    monkeypatch.setattr("play_runtime.vision_score_run.EnemyFocus.observe", lambda *a: (None, ("boss_visible",)))
-    boss_scene = Scene("field", (Target("button", (752, 523)), Target("ring", (500, 220))), life=1.0, inventory_closed=True)
-    off_boss = run.offer(frame, scene=boss_scene, captured=10.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
-    assert "boss_visible" in off_boss.signals
-    assert "map_overtime" not in off_boss.signals
-    run.ack(off_boss, True, 10.03)
-
-    monkeypatch.setattr("play_runtime.vision_score_run.EnemyFocus.observe", lambda *a: (None, ()))
-    off_grace = run.offer(frame, scene=boss_scene, captured=13.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
-    assert "map_overtime" not in off_grace.signals
-    assert "map_overtime" not in run.last_rewards
-    run.ack(off_grace, True, 13.03)
-
-    off_after = run.offer(frame, scene=boss_scene, captured=30.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
-    assert "map_overtime" in off_after.signals
+    off1 = run.offer(frame, captured=10.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    assert off1 is not None and "map_overtime" not in off1.signals
+    run.ack(off1, True, 10.03)
+    off2 = run.offer(frame, captured=30.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=controls)
+    assert off2 is not None and "map_overtime" not in run.last_rewards
     run.close()
 
 

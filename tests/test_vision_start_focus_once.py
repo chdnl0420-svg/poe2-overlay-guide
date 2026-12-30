@@ -29,13 +29,21 @@ def launch(tmp_path, monkeypatch, *, delay=0, denied=False, preview=False, busy=
     predictor = session._bridge().Predictor
     order = []
 
+    from play_runtime import vision_score_run
+    orig_sr_init = vision_score_run.ScoreRun.__init__
+
     def load_model(folder):
         order.append(env.focus_restore.call_count)
         env.advance_clock(9.0)
         assert not env.worker_starts[0]
         return predictor.return_value
 
+    def init_score_run(self, *a, **kw):
+        load_model(a[0] if a else None)
+        return orig_sr_init(self, *a, **kw)
+
     predictor.side_effect = load_model
+    monkeypatch.setattr(vision_score_run.ScoreRun, "__init__", init_score_run)
     env.load_order = order
 
     def foreground(target):

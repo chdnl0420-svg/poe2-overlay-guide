@@ -273,10 +273,10 @@ def test_v11486_real_score_run_without_torch_and_snapshot_guards(tmp_path, monke
     assert len(emb) == 96 and all(np.isfinite(emb))
     sr = ScoreRun(root, None, "no-torch-run")
     try:
+        from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
         assert isinstance(sr.reward_net, VisionRewardNet)
-        assert (sr.policy.state_dim, sr.policy.action_dim) == (193, 56)
-        sc = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
-        off = sr.offer(frame, scene=sc, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=())
+        assert (sr.policy.state_dim, sr.policy.action_dim) == (STATE_DIM, ACTION_DIM)
+        off = sr.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=())
         assert off is not None
     finally:
         sr.close()

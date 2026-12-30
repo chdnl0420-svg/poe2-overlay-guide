@@ -642,7 +642,7 @@ EXTRA_ACTION_START = PRE_BAR_ACTION_DIM + 1
 EXTRA_TARGETS_END = EXTRA_ACTION_START + len(_EXTRA_TARGETS)
 ROLE_ACTION_START = EXTRA_TARGETS_END + 1
 ROLE_ACTION_END = ROLE_ACTION_START + 4
-ACTION_DIM = ROLE_ACTION_END + 2
+LEGACY_ACTION_DIM = ROLE_ACTION_END + 2
 TARGET_SLICE = np.r_[
     len(_TYPES)+len(_KEYS):len(_TYPES)+len(_KEYS)+len(_TARGETS),
     EXTRA_ACTION_START:EXTRA_TARGETS_END,
@@ -653,17 +653,227 @@ _SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied"
 _HUB_SIGNALS = ("atlas_check_available", "atlas_checked")
 _FLASK_SIGNALS = ("flask_liquid", "flask_empty")
 _FIELD_STATE_SIGNALS = ("incomplete_map", "early_exit_pending")
-STATE_DIM = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS)
-             + len(_HUB_SIGNALS) + len(_FLASK_SIGNALS) + len(_FIELD_STATE_SIGNALS) + 1 + 3)
+LEGACY_STATE_DIM = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNALS)
+                    + len(_HUB_SIGNALS) + len(_FLASK_SIGNALS) + len(_FIELD_STATE_SIGNALS) + 1 + 3)
+
+PURE_TYPES = ("wait", "play", "click", "transfer", "panel", "market_text")
+_PURE_ZONE_KINDS = ("hideout", "field", "stash", "atlas", "vendor", "atlas_tree", "death", "other")
+_PURE_ZONE_ALIASES = {"combat": "field", "vendor_dialog": "vendor", "town": "hideout", "town_move": "hideout", "hub": "hideout", "exchange": "hideout", "market": "hideout", "map": "field"}
+STATE_DIM = 384
+ACTION_DIM = 48
+_SPATIAL_4X4_CENTERS = np.array(
+    [((c + 0.5) / 4.0, (r + 0.5) / 4.0) for r in range(4) for c in range(4)],
+    dtype=np.float32,
+)
+
+
+def normalize_zone_kind(zone_kind):
+    text = str(zone_kind or "").strip().lower()
+    mapped = _PURE_ZONE_ALIASES.get(text, text)
+    return mapped if mapped in _PURE_ZONE_KINDS else "other"
+
+
+def is_safe_grid_point(x, y):
+    px, py = int(x), int(y)
+    if not (16 <= px <= 944 and 12 <= py <= 558):
+        return False
+    if px < 85 and py < 48:
+        return False
+    if px < 350 and 385 <= py <= 490:
+        return False
+    if px < 55 and py >= 490:
+        return False
+    return True
+
+
+_AIM_5X3_POINTS = tuple(
+    (x, y) for y in (144, 288, 432) for x in (160, 320, 480, 640, 800) if is_safe_grid_point(x, y)
+)
+_DODGE_POINTS = tuple(
+    pt for pt in (
+        (480, 150), (580, 175), (610, 244), (580, 325),
+        (480, 355), (380, 325), (350, 244), (380, 175),
+    )
+    if is_safe_grid_point(*pt)
+)
+
+
+_GRID_16X9_POINTS = tuple(
+    (round((c + 0.5) * 960 / 16), round((r + 0.5) * 576 / 9))
+    for r in range(9)
+    for c in range(16)
+    if is_safe_grid_point(round((c + 0.5) * 960 / 16), round((r + 0.5) * 576 / 9))
+)
+
+
+def pure_options(bound, *, atlas_bound=False, zone_kind="other"):
+    choices = [Option("wait", duration=0.5)]
+    for pt in _GRID_16X9_POINTS:
+        choices.append(Option("click", point=pt, duration=0.45))
+    for pt in _GRID_16X9_POINTS:
+        choices.append(Option("transfer", point=pt, duration=0.45))
+    moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
+    choices.extend(Option("play", m, duration=0.58) for m in moves if m)
+    choices.extend(Option("play", m, duration=1.45) for m in moves if m)
+    if "dodge" in bound:
+        choices.extend(Option("play", ("dodge",), pt, duration=0.45) for pt in _DODGE_POINTS)
+    if "flask" in bound and (not isinstance(bound, dict) or bound.get("flask") != ""):
+        choices.append(Option("play", ("flask",), duration=0.25))
+    for key in _KEYS[4:]:
+        if key in ("dodge", "flask") or key not in bound:
+            continue
+        if isinstance(bound, dict) and bound.get(key) == "":
+            continue
+        choices.extend(Option("play", (key,), pt, duration=0.58) for pt in _AIM_5X3_POINTS)
+    choices.append(Option("panel", label="open_tab_map", duration=0.3))
+    if normalize_zone_kind(zone_kind) != "field":
+        choices.append(Option("panel", label="open_market", duration=0.4))
+        choices.append(Option("market_text", label="waystone_search", duration=0.4))
+        if atlas_bound:
+            choices.append(Option("panel", label="open_atlas_tree", duration=0.4))
+    return choices
+
+
+def _frame_edge_diff_maps(frame, prev_frame=None):
+    small = cv2.resize(frame, (12, 6), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
+    gray48 = cv2.cvtColor(cv2.resize(frame, (48, 24), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(gray48, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray48, cv2.CV_32F, 0, 1, ksize=3)
+    edge_mag = np.minimum(1.0, (np.abs(gx) + np.abs(gy)) * (1.0 / 510.0))
+    edge_12x6 = cv2.resize(edge_mag, (12, 6), interpolation=cv2.INTER_AREA)
+    if (prev_frame is not None and isinstance(prev_frame, np.ndarray)
+            and prev_frame.ndim == 3 and prev_frame.shape[:2] == frame.shape[:2]):
+        prev_small = cv2.resize(prev_frame, (12, 6), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
+        diff_12x6 = np.abs(small - prev_small).mean(axis=2)
+    else:
+        diff_12x6 = np.zeros((6, 12), dtype=np.float32)
+    return small, edge_12x6, diff_12x6
+
+
+def encode_visual_state(frame, prev_frame=None, *, zone_kind="other", prev_cursor=None, prev_action_vec=None):
+    small, edge_12x6, diff_12x6 = _frame_edge_diff_maps(frame, prev_frame)
+    zk = normalize_zone_kind(zone_kind)
+    z_idx = _PURE_ZONE_KINDS.index(zk)
+    zone_onehot = np.zeros(len(_PURE_ZONE_KINDS), dtype=np.float32)
+    zone_onehot[z_idx] = 1.0
+    if prev_cursor is not None and len(prev_cursor) >= 2:
+        pc = np.array([(float(prev_cursor[0]) - 480.0) / 480.0, (float(prev_cursor[1]) - 288.0) / 288.0], dtype=np.float32)
+    else:
+        pc = np.zeros(2, dtype=np.float32)
+    act_sum = np.zeros(14, dtype=np.float32)
+    if prev_action_vec is not None and len(prev_action_vec) >= ACTION_DIM:
+        pv = np.asarray(prev_action_vec, dtype=np.float32)
+        act_sum[:6] = pv[:6]
+        act_sum[6] = pv[9] - pv[8]
+        act_sum[7] = pv[7] - pv[6]
+        act_sum[8] = float(pv[2] > 0.5 or pv[3] > 0.5 or abs(pv[21]) > 1e-4 or abs(pv[22]) > 1e-4)
+        act_sum[9] = float(pv[10] > 0.5 or pv[13:21].any())
+        act_sum[10] = pv[11]
+        act_sum[11] = pv[12]
+        act_sum[12] = float(pv[5] > 0.5 or pv[45] > 0.5)
+        act_sum[13] = pv[44]
+    return np.concatenate([
+        (small - 0.5).ravel(),
+        edge_12x6.ravel(),
+        diff_12x6.ravel(),
+        zone_onehot,
+        pc,
+        act_sum,
+    ]).astype(np.float32)
+
+
+def pure_features(frame, choices, prev_frame=None):
+    small, edge_12x6, diff_12x6 = _frame_edge_diff_maps(frame, prev_frame)
+    out = np.zeros((len(choices), ACTION_DIM), dtype=np.float32)
+    for idx, opt in enumerate(choices):
+        if opt.kind in PURE_TYPES:
+            out[idx, PURE_TYPES.index(opt.kind)] = 1.0
+        for key in opt.keys:
+            if key in _KEYS:
+                out[idx, 6 + _KEYS.index(key)] = 1.0
+        if opt.point:
+            px, py = float(opt.point[0]), float(opt.point[1])
+            u = float(np.clip(px / 960.0, 0.0, 1.0))
+            v = float(np.clip(py / 576.0, 0.0, 1.0))
+            out[idx, 21] = (px - 480.0) / 480.0
+            out[idx, 22] = (py - 288.0) / 288.0
+            d2 = ((_SPATIAL_4X4_CENTERS[:, 0] - u) ** 2 + (_SPATIAL_4X4_CENTERS[:, 1] - v) ** 2) / (2.0 * 0.22 * 0.22)
+            out[idx, 23:39] = np.exp(-d2)
+            gx = min(11, max(0, int(u * 12.0)))
+            gy = min(5, max(0, int(v * 6.0)))
+            out[idx, 39:42] = small[gy, gx] - 0.5
+            out[idx, 42] = edge_12x6[gy, gx]
+            out[idx, 43] = diff_12x6[gy, gx]
+        out[idx, 44] = float(opt.label == "open_tab_map")
+        out[idx, 45] = float(opt.label == "open_market")
+        out[idx, 46] = float(opt.label == "open_atlas_tree")
+        out[idx, 47] = float(opt.duration) / 2.0
+    return out
+
+
+def pure_action_groups(vectors):
+    arr = np.asarray(vectors, dtype=np.float32)
+    out = np.zeros((len(arr), 26), dtype=np.int32)
+    out[:, :6] = (arr[:, :6] > 0.5).astype(np.int32)
+    out[:, 6:21] = (arr[:, 6:21] > 0.5).astype(np.int32)
+    out[:, 21:24] = (arr[:, 44:47] > 0.5).astype(np.int32)
+    click_mask = (arr[:, 2] > 0.5) | (arr[:, 3] > 0.5)
+    if click_mask.any():
+        out[click_mask, 24] = np.clip(np.rint((arr[click_mask, 21] + 1.0) * 1.5), 0, 3).astype(np.int32)
+        out[click_mask, 25] = np.clip(np.rint((arr[click_mask, 22] + 1.0) * 1.0), 0, 2).astype(np.int32)
+    return out
+
+
+def reward_net_action_vec(frame, opt):
+    vec = np.zeros(56, dtype=np.float32)
+    if opt.kind == "wait":
+        vec[0] = 1.0
+    elif opt.kind == "click":
+        vec[2] = 1.0
+    elif opt.kind == "hover":
+        vec[3] = 1.0
+    elif opt.kind == "transfer":
+        vec[4] = 1.0
+        vec[len(_TYPES) + len(_KEYS) + _TARGETS.index("stone")] = 1.0
+    elif opt.kind == "panel":
+        vec[5] = 1.0
+    elif opt.kind == "market_text":
+        vec[5] = 1.0
+        vec[EXTRA_ACTION_START + _EXTRA_TARGETS.index("supply_shop")] = 1.0
+    else:
+        vec[1] = 1.0
+    if opt.label == "open_tab_map":
+        vec[PRE_BAR_ACTION_DIM] = 1.0
+    elif opt.label == "open_atlas_tree":
+        vec[EXTRA_ACTION_START] = 1.0
+    elif opt.label == "open_market":
+        vec[EXTRA_ACTION_START + _EXTRA_TARGETS.index("supply_vendor")] = 1.0
+    for key in opt.keys:
+        if key in _KEYS:
+            vec[len(_TYPES) + _KEYS.index(key)] = 1.0
+    base = len(_TYPES) + len(_KEYS) + len(_TARGETS)
+    if opt.point:
+        px, py = int(opt.point[0]), int(opt.point[1])
+        vec[base] = (px - 480.0) / 480.0
+        vec[base + 1] = (py - 264.0) / 312.0
+        if isinstance(frame, np.ndarray) and frame.ndim == 3:
+            bh, bw = frame.shape[:2]
+            cx = int(np.clip(round(px * bw / 960.0), 0, bw - 1))
+            cy = int(np.clip(round(py * bh / 576.0), 0, bh - 1))
+            patch = frame[max(0, cy - 9):min(bh, cy + 10), max(0, cx - 10):min(bw, cx + 11)]
+            if patch.size:
+                vec[base + 3:base + 6] = patch.mean(axis=(0, 1)) / 510.0
+    vec[base + 2] = float(opt.duration) / 2.0
+    return vec
 
 
 def action_groups(vectors, state=None, *, collapse_move=None):
     base = len(_TYPES) + len(_KEYS) + len(_TARGETS)
     categorical = vectors[:, :base].copy()
-    if collapse_move is None and state is not None and len(state) >= STATE_DIM - 3:
+    if collapse_move is None and state is not None and len(state) >= LEGACY_STATE_DIM - 3:
         hideout_bit = 96 + _SCREENS.index("hideout")
         field_bit = 96 + _SCREENS.index("field")
-        incomplete_bit = STATE_DIM - 6
+        incomplete_bit = LEGACY_STATE_DIM - 6
         target_start = len(_TYPES) + len(_KEYS)
         if float(state[hideout_bit]) > .5:
             bag_unmarked_bit = PRE_MAP_STATE_DIM + _SUPPLY_SIGNALS.index("bag_unmarked")
@@ -690,7 +900,7 @@ def action_groups(vectors, state=None, *, collapse_move=None):
         categorical[play_mask, key_start:key_start + 4] = 0.
     if vectors.shape[1] >= ROLE_ACTION_END:
         extra = vectors[:, EXTRA_ACTION_START:EXTRA_TARGETS_END].copy()
-        if state is not None and len(state) >= STATE_DIM - 3:
+        if state is not None and len(state) >= LEGACY_STATE_DIM - 3:
             hideout_bit = 96 + _SCREENS.index("hideout")
             atlas_checked_bit = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS)
                                  + len(COMBAT_SIGNALS) + _HUB_SIGNALS.index("atlas_checked"))

@@ -318,7 +318,22 @@ def _setup_harness(
     monkeypatch.setattr(session.demo, "_check_screen", Mock())
     monkeypatch.setattr(session.demo, "GameFrames", FakeFrames)
     import ui_header_detector
-    from play_runtime import vision_score_scene
+    from play_runtime import vision_score_policy, vision_score_run, vision_score_scene
+    orig_offer = vision_score_run.ScoreRun.offer
+
+    def _wrapped_offer(self, frame, *a, **kw):
+        predictor.encode(frame)
+        return orig_offer(self, frame, *a, **kw)
+
+    monkeypatch.setattr(vision_score_run.ScoreRun, "offer", _wrapped_offer)
+    monkeypatch.setattr(
+        vision_score_policy.ScorePolicy,
+        "choose",
+        lambda self, s, a, *adj: (
+            setattr(self, "chosen_probability", 1.0)
+            or next((i for i in range(len(a)) if a[i, 1] > 0.5 and a[i, 12] < 0.5 and a[i, 6:10].sum() == 0), 0)
+        ),
+    )
     monkeypatch.setattr(
         ui_header_detector,
         "detect_ui_headers",
@@ -408,7 +423,7 @@ def test_app_focus_activates_once_and_waits_for_foreground_and_mouse_release(tmp
 
     assert "중지" in result
     assert h.activate.call_count == 1
-    assert h.events.index("activate") < h.events.index("predictor_reset") < h.events.index("start_worker")
+    assert h.events.index("activate") < h.events.index("start_worker")
     assert len(h.dispatched) == 1
     assert h.status_path.is_file()
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))

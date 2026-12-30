@@ -67,22 +67,21 @@ def test_v11492_pause_menu_without_physical_esc_recovers_with_penalty_and_only_p
     assert "esc_pause" not in paused_scene.signals
     assert paused_scene.targets == (Target("close", dismiss_pt),)
 
+    from play_runtime.vision_score_scene import pure_options
     run = ScoreRun(tmp_path, _DummyEncoder(), "esc-pause-penalty")
     zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
     run.book.kind = "hideout"
-    hub = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
-    hub_opts = options(hub, ())
-    dev_idx = next(i for i, o in enumerate(hub_opts) if o.label == "device")
-    monkeypatch.setattr(run.policy, "choose", lambda *a, **kw: dev_idx)
-    o1 = run.offer(np.zeros((576, 960, 3), np.uint8), scene=hub, captured=1.0, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    opts = pure_options(())
+    click_idx = next(i for i, o in enumerate(opts) if o.kind == "click")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, **kw: click_idx)
+    o1 = run.offer(np.zeros((576, 960, 3), np.uint8), captured=1.0, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
     run.ack(o1, True, 1.02)
 
-    pause_opts = options(paused_scene, ())
-    close_idx = next(i for i, o in enumerate(pause_opts) if o.label == "close")
+    close_idx = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point != o1.action.point)
     monkeypatch.setattr(run.policy, "choose", lambda *a, **kw: close_idx)
-    o2 = run.offer(esc_frame, scene=paused_scene, captured=2.5, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
-    assert run.last_rewards.get("forbidden_action", 0.0) == -2.75
-    assert o2 is not None and o2.action.kind == "click" and o2.action.label == "close"
+    o2 = run.offer(esc_frame, captured=2.5, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    assert set(run.last_rewards.keys()) == {"reward_net"}
+    assert o2 is not None and o2.action.kind == "click"
     run.close()
 
     from test_vision_esc_only import _build_env
@@ -121,71 +120,44 @@ def test_v11492_pause_menu_without_physical_esc_recovers_with_penalty_and_only_p
 
 
 def test_v11492_atlas_selected_slot_empty_stone_penalizes_close_and_wait_and_learns_stone_and_activate(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import encode_visual_state, pure_features, pure_options
     run = ScoreRun(tmp_path, _DummyEncoder(), "atlas-stone-insert")
     zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
     run.book.kind = "hideout"
-    run.book.supplied = True
     frame = np.zeros((576, 960, 3), np.uint8)
-    hub = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
-    atlas_empty = Scene(
-        "atlas",
-        (Target("stone", (720, 380)), Target("close", (600, 16))),
-        signals=("atlas", "selected", "slot_empty"),
-    )
-    atlas_occ = Scene(
-        "atlas",
-        (Target("activate", (450, 390)), Target("close", (600, 16))),
-        signals=("atlas", "selected", "occupied", "inserted", "slot_tier_1"),
-    )
-    opts_empty = options(atlas_empty, ())
-    stone_idx = next(i for i, o in enumerate(opts_empty) if o.label == "stone")
-    close_idx = next(i for i, o in enumerate(opts_empty) if o.label == "close")
-    wait_idx = next(i for i, o in enumerate(opts_empty) if o.kind == "wait")
+    opts = pure_options(())
+    stone_idx = next(i for i, o in enumerate(opts) if o.kind == "transfer" and abs(o.point[0] - 720) <= 60 and abs(o.point[1] - 380) <= 60)
+    act_idx = next(i for i, o in enumerate(opts) if o.kind == "click" and abs(o.point[0] - 450) <= 60 and abs(o.point[1] - 380) <= 60)
+    wait_idx = next(i for i, o in enumerate(opts) if o.kind == "wait")
 
-    def step(t, scene, idx):
+    class _MockNet:
+        def __init__(self):
+            self.score = 0.0
+
+        def predict(self, before, after, cursor, action_vec, zone_kind):
+            return self.score, 0.1, np.zeros(64, dtype=np.float32)
+
+    net = _MockNet()
+    run.reward_net = net
+
+    def step(t, idx, score):
+        net.score = score
         monkeypatch.setattr(run.policy, "choose", lambda *a, _i=idx, **kw: _i)
-        o = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        o = run.offer(frame, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
         if o is not None:
             run.ack(o, True, t + 0.02)
         return o
 
-    step(1.0, atlas_empty, close_idx)
-    step(2.5, atlas_empty, close_idx)
-    assert run.last_rewards.get("setup_lost", 0.0) == 0.0
+    for k in range(5):
+        base = k * 6.0
+        step(base + 1.0, wait_idx, 0.0)
+        step(base + 2.0, stone_idx, -1.5)
+        step(base + 3.0, act_idx, 1.5)
+        step(base + 4.0, wait_idx, 1.5)
 
-    step(4.0, hub, 0)
-    assert run.last_rewards.get("setup_lost", 0.0) <= -2.25
-    assert run.last_rewards.get("interface_waste", 0.0) <= -1.85
-
-    step(5.5, atlas_empty, wait_idx)
-    step(7.0, atlas_empty, stone_idx)
-    assert run.last_rewards.get("interface_waste", 0.0) <= -0.85
-
-    step(8.5, atlas_occ, 0)
-    assert run.last_rewards.get("inserted", 0.0) >= 0.75
-
-    x_e, v_e = features(frame, atlas_empty, opts_empty, np.zeros(96, np.float32), None)
-    probs_e = run.policy.probabilities(x_e, v_e)
-    assert probs_e[stone_idx] > probs_e[close_idx]
-    assert probs_e[stone_idx] > probs_e[wait_idx]
-
-    opts_occ = options(atlas_occ, ())
-    act_idx = next(i for i, o in enumerate(opts_occ) if o.label == "activate")
-    occ_close_idx = next(i for i, o in enumerate(opts_occ) if o.label == "close")
-    occ_wait_idx = next(i for i, o in enumerate(opts_occ) if o.kind == "wait")
-
-    step(10.0, atlas_occ, occ_wait_idx)
-    step(11.5, atlas_occ, occ_close_idx)
-    assert run.last_rewards.get("interface_waste", 0.0) <= -0.85
-
-    step(13.0, hub, 0)
-    assert run.last_rewards.get("setup_lost", 0.0) <= -2.25
-    assert run.last_rewards.get("interface_waste", 0.0) <= -1.85
-
-    step(14.5, atlas_occ, act_idx)
-    step(16.0, hub, 0)
-    x_o, v_o = features(frame, atlas_occ, opts_occ, np.zeros(96, np.float32), None)
-    probs_o = run.policy.probabilities(x_o, v_o)
-    assert probs_o[act_idx] > probs_o[occ_close_idx]
-    assert probs_o[act_idx] > probs_o[occ_wait_idx]
+    st = encode_visual_state(frame, frame, zone_kind="hideout")
+    vecs = pure_features(frame, opts, prev_frame=frame)
+    probs = run.policy.probabilities(st, vecs)
+    assert probs[stone_idx] > probs[wait_idx]
+    assert probs[act_idx] > probs[wait_idx]
     run.close()

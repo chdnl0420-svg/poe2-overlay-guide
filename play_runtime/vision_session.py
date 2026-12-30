@@ -145,7 +145,7 @@ _ISO_TS_RE = re.compile(
 _VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z._-]{1,16})?$")
 _HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{8,64}$")
 _TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-_DISPATCH_ACTIONS = frozenset({"mouse_curve", "press_key", "walk_pulse", "click", "vision_hold", "vision_release"})
+_DISPATCH_ACTIONS = frozenset({"mouse_curve", "press_key", "walk_pulse", "click", "vision_hold", "vision_release", "game_panel", "market_text"})
 _CANONICAL_DIRECTIONS = frozenset({
     "",
     "up",
@@ -4170,9 +4170,20 @@ def _score_chat_action_allowed(detail, choice, command=None, point=None, *, cove
 
 def _score_aim_safe(bot,frame,point,right=False,panel_veto=None,*,pool=None,check=None):
     from ui_header_detector import frame_headers
+    from .vision_score_scene import is_safe_grid_point
     if check:
         with frame_headers(frame):
             check(frame)
+    if (not isinstance(point, (tuple, list)) or len(point) < 2
+            or not (isinstance(point[0], (int, float)) and isinstance(point[1], (int, float)))
+            or not (math.isfinite(point[0]) and math.isfinite(point[1]))
+            or not is_safe_grid_point(point[0], point[1])):
+        _require(
+            False,
+            "조준 좌표가 안전 영역 경계에 있어 보류했습니다.",
+            code="aim_out_of_bounds",
+            category="guard",
+        )
     _clear_aim(bot,frame,point)
     return True,""
 
@@ -4208,10 +4219,12 @@ def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto=None
 
 
 def _score_ui(offer, shot, view, send, *, frames=None):
-    from .vision_score_scene import options, tracked_point
+    from .vision_score_scene import is_safe_grid_point, options, tracked_point
     action = offer.action
     point = action.point
     if action.kind not in ("click", "hover", "transfer") or not point:
+        return False
+    if not action.label and not is_safe_grid_point(point[0], point[1]):
         return False
     if frames is not None and action.kind == "click" and action.label in ("device", "waypoint", "stash", "supply_vendor"):
         pair = frames()
@@ -5037,7 +5050,6 @@ def _play(
             from .vision_score_run import ScoreRun
             score_run = ScoreRun(root_path, predictor, diag.session_id)
             stack.callback(score_run.close)
-            score_run.reader.warmup()
             diag.pure_vision_ai = True
             diag.score_snapshot = score_run.snapshot()
         last_hud_diag_refresh_mono = -999.0
@@ -5484,9 +5496,6 @@ def _play(
                 if score_run is not None:
                     score_run.auto_upload_audits = True
                 cleanup = _movement_cleanup(score_run,zone_tracker.instance_key,bindings,created)
-                if score_run is not None and not had_recovery:
-                    score_run.restore_arrival(zone_tracker.instance_key, zone_tracker.instance_started_at)
-                    score_run.restore_insertion(zone_tracker.instance_key, zone_tracker.instance_started_at)
 
                 def foreground():
                     if not cancel.is_set() and not lost.is_set():
@@ -5512,90 +5521,30 @@ def _play(
 
                 def _play_score_frame():
                     nonlocal after, perf_hideout_portal_acked
-                    prior = zone_tracker.last_atlas
-                    score_run.reader.return_label = prior[1] if prior and prior[0]==score_run.book.unfinished else ""
-                    raw_detail = _score_frame_safety(frame)
-                    resolved_zone = zone_tracker.instance_key
-                    resolved_kind = pre_kind
-                    def read_scene(pixels, meta, detail, banner=False):
-                        nonlocal resolved_zone, resolved_kind
-                        from .vision_atlas_progress import atlas_binding
-                        from dataclasses import replace
-                        cursor = (
-                            round((meta.get("cursorX", rect[0] + rect[2] // 2) - rect[0]) * 960 / rect[2]),
-                            round((meta.get("cursorY", rect[1] + rect[3] // 2) - rect[1]) * 576 / rect[3]),
-                        )
-                        hub_zone = zone_tracker.instance_key
-                        effective_kind = pre_kind
-                        private = score_run.private_hub(hub_zone, after)
-                        observed = score_run.reader.read(
-                            pixels, effective_kind, detail, cursor, zone_tracker.is_atlas_map, banner,
-                            private_hub=private or (effective_kind == "unknown" and not hub_zone and bool(score_run.book.private_hub)),
-                            map_pool=score_run.encode_pool if pixels is frame else None,
-                        )
-                        if (observed is not None and effective_kind == "unknown" and not hub_zone
-                                and score_run.book.private_hub
-                                and (observed.screen in ("stash", "atlas", "vendor", "atlas_tree")
-                                     or (observed.screen == "hideout"
-                                         and bool(observed.targets or "workbench_modal" in observed.signals)))):
-                            hub_zone = score_run.book.private_hub
-                            effective_kind = "hideout"
-                            private = True
-                        resolved_zone = hub_zone
-                        resolved_kind = effective_kind
-                        if private and effective_kind=="hideout":
-                            progress = score_run.atlas_progress
-                            if progress.requested:
-                                return progress.panel(score_run.reader,pixels,observed,cursor,detail)
-                            if (observed and observed.screen=="hideout" and observed.inventory_closed
-                                    and "workbench_modal" not in observed.signals
-                                    and not detail and not score_run.supply.pending
-                                    and score_run.activation is None and atlas_binding(config_text)):
-                                progress.panel(score_run.reader,pixels,observed,cursor,detail)
-                                observed = _attach_hideout_atlas_check(observed, progress)
-                        if private and effective_kind=="hideout":
-                            from .vision_waystone_supply import observe_supply_scene
-                            score_run.supply.portal_available = score_run.has_portal_available(observed, hub_zone, after)
-                            observed = observe_supply_scene(score_run.supply, score_run.reader, pixels, observed,
-                                                            cursor, detail, private, hub_zone,
-                                                            score_run.reader.captured,
-                                                            device_confirmed=score_run.supply_device_confirmed(),
-                                                            need_supply=score_run.needs_supply)
-                        return _score_map_scene(observed,pixels,score_run.raw_frame,tab_map_guard,bot,
-                                                score_run.reader.captured,detail,fresh=pixels is not frame)
-
-                    banner = after >= score_run.next_banner
-                    if banner:
-                        score_run.next_banner = after + .45
+                    from .vision_atlas_progress import atlas_binding
                     reading = time.monotonic()
-                    encoded = None
-                    if pre_kind in ("combat","field") and not raw_detail:
-                        scene,encoded=score_run.read_parallel(
-                            frame,after,lambda:read_scene(frame,shot,raw_detail,banner))
-                    elif pre_kind == "hideout" and not raw_detail:
-                        scene,encoded=score_run.read_parallel(
-                            frame,after,lambda:read_scene(frame,shot,raw_detail,banner),field=False)
-                    else:
-                        scene = read_scene(frame, shot, raw_detail, banner)
-                    if scene is None:
-                        release_held_inputs()
-                        return
-                    scene = score_run.verify_insertion(scene, resolved_zone, after)
-                    skill_frame = _score_skill_frame(frame,score_run.raw_frame) if scene.screen=="field" else frame
+                    cursor = (
+                        round((shot.get("cursorX", rect[0] + rect[2] // 2) - rect[0]) * 960 / rect[2]),
+                        round((shot.get("cursorY", rect[1] + rect[3] // 2) - rect[1]) * 576 / rect[3]),
+                    )
+                    zone_id = zone_tracker.instance_key
+                    resolved_kind = pre_kind
+                    skill_frame = frame
                     def available_controls():
-                        bound = set(bindings.values())
-                        if scene.screen == "field":
+                        if resolved_kind in ("field", "combat"):
                             bound = _score_controls(skill_frame,bindings,slots)
                             if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
                                 bound["flask"] = ""
+                            return bound
+                        bound = {v: v for v in bindings.values()}
+                        bound.setdefault("flask", "1")
                         return bound
-                    zone_id = resolved_zone
                     had_clear = zone_id in score_run.book.cleared
                     planning = time.monotonic()
                     decision = _score_decision(score_run,
-                        frame, scene=scene, captured=after, zone=zone_id, kind=resolved_kind,
+                        frame, captured=after, zone=zone_id, kind=resolved_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
-                        encoded=encoded,
+                        atlas_bound=bool(atlas_binding(config_text)), cursor=cursor,
                     )
                     stages = dict(capture=round((reading-after)*1000),observe=round((planning-reading)*1000),
                                   policy=round((time.monotonic()-planning)*1000),worker=0)
@@ -5606,7 +5555,7 @@ def _play(
                             map_clear_verified=new_clear, clear_event_key=zone_id if new_clear else None,
                         )
                         count, bar_count, perf_target_xy = _build_combat_exam_observation(
-                            scene, score_run, decision
+                            None, score_run, decision
                         )
                         perf_events.observe_combat_state(
                             zone_key=_perf_z_name, zone_kind=pre_kind, deaths_delta=_perf_deaths_delta,
@@ -5634,8 +5583,6 @@ def _play(
                     completed_command = start
                     sent = []
                     wire = getattr(diag, "_walk_wire", None)
-                    covered_stash = "covered" in scene.signals
-                    dismissing_pause = choice is not None and choice.kind == "click" and choice.label == "close" and "pause_dismiss" in scene.signals
                     def fresh():
                         nonlocal after, last_frame, rejection
                         guard()
@@ -5650,29 +5597,15 @@ def _play(
                         _capture_ok(current, hwnd, barrier)
                         after = current["captureStart"]
                         last_frame, _ = demo._crop(current, pixels, rect, native=True)
-                        score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect), current["captureStart"])
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
                         if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
                             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
-                        if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
-                            rejection = "unsafe_screen"
-                            return None
-                        safety_detail = _score_frame_safety(last_frame)
-                        if safety_detail and not _score_chat_action_allowed(
-                            safety_detail, choice, None, choice.point, covered=covered_stash
-                        ):
-                            rejection = "unsafe_screen"
-                            return None
                         return current
 
                     def view():
-                        current = fresh()
-                        if current is None:
-                            return None
-                        detail = _score_frame_safety(last_frame)
-                        return read_scene(last_frame, current, detail)
+                        return None
 
                     def allow():
                         nonlocal rejection
@@ -5687,16 +5620,6 @@ def _play(
                         if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
                             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
-                        if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
-                            rejection = "unsafe_screen"
-                            return False
-                        detail = _score_frame_safety(last_frame)
-                        if detail and (
-                            detail != "채팅 입력창"
-                            or not _score_chat_action_allowed(detail, choice, point=choice.point, covered=covered_stash)
-                        ):
-                            rejection = "unsafe_screen"
-                            return False
                         if not choice.point:
                             return True
                         ok, why = _score_aim_safe(bot, last_frame, choice.point)
@@ -5718,34 +5641,12 @@ def _play(
                         if esc_latch.triggered or demo.physical_esc_triggered():
                             trigger_physical_esc()
                             raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
-                        if last_frame is not frame and demo._pause_menu(last_frame, score_run.reader) and not dismissing_pause:
-                            rejection = "unsafe_screen"
-                            return {"ok": False, "vetoed": "unsafe_screen"}
-                        safety_detail = _score_frame_safety(last_frame)
-                        if safety_detail and not _score_chat_action_allowed(
-                            safety_detail, choice, command, choice.point, covered=covered_stash
-                        ):
-                            rejection = "unsafe_screen"
-                            return {"ok": False, "vetoed": "unsafe_screen"}
                         m4 = command == "click" and params.get("button") == "x1"
                         begin = time.monotonic()
                         if command != "mouse_curve":
                             stages.setdefault("input",round((begin-start)*1000))
-                        reservation = None
-                        if command == "click" and choice.label == "buy_t1":
-                            if (scene.screen != "vendor" or not params.get("ctrl") or
-                                    not score_run.supply.begin_purchase(zone_id,begin,choice.point)):
-                                rejection = "unverified_purchase"
-                                return {"ok":False,"vetoed":rejection}
-                            reservation = score_run.supply
-                        if command == "click" and choice.label == "atlas_allocate":
-                            if scene.screen != "atlas_tree" or not score_run.atlas_progress.accepted(choice.point):
-                                rejection = "unverified_atlas_point"
-                                return {"ok":False,"vetoed":rejection}
-                            reservation = score_run.atlas_progress
                         result = _dispatch(bot.call_worker, lost, command, params,
-                                           allow_own_right=_actions_holding_right(actions),allow_m4=m4,
-                                           reservation=reservation)
+                                           allow_own_right=_actions_holding_right(actions),allow_m4=m4)
                         at = time.monotonic()
                         completed_command = at
                         stages["worker"] += round((at-begin)*1000)
@@ -5758,7 +5659,8 @@ def _play(
                             return {"ok": False, "vetoed": "worker_rejected"}
                         labels = (_vision_hold_labels(params, bindings) if command == "vision_hold" else
                                   ["skill_2"] if m4 else ["mouse_left"] if command == "click" else
-                                  list(choice.keys) if command == "press_key" else [])
+                                  list(choice.keys) if command == "press_key" else
+                                  [choice.label or command] if command in ("game_panel", "market_text") else [])
                         if command != "mouse_curve":
                             sent.extend(labels)
                         diag.record_input(command, labels=labels, duration_ms=(at - begin) * 1000.)
@@ -5771,19 +5673,24 @@ def _play(
                             if acked:
                                 tab_map_guard.record_toggle(bot.count_tab_overlay_wall_pixels_bgr(last_frame),after)
                                 diag.record_gate("tab_overlay_map_open")
+                        elif choice.kind == "panel" and choice.label == "open_market":
+                            release_held_inputs()
+                            acked = send("game_panel", dict(panel="market")).get("ok") is True
+                        elif choice.kind == "market_text":
+                            release_held_inputs()
+                            text = "경로석" if choice.label == "waystone_search" else ""
+                            if text:
+                                acked = send("market_text", dict(text=text)).get("ok") is True
                         elif choice.kind == "panel" and choice.label in ("open_atlas_tree","close_atlas_tree"):
                             release_held_inputs()
-                            from .vision_atlas_progress import atlas_binding
-                            if atlas_binding(config_text) and score_run.private_hub(zone_id,after):
+                            if atlas_binding(config_text):
                                 acked = send("press_key",dict(keys="Ctrl+U",holdMs=45)).get("ok") is True
                         elif choice.kind != "play":
                             release_held_inputs()
                             if choice.kind == "wait":
                                 acked = not _actions_holding(actions)
                             else:
-                                acked = _score_ui(selected, shot, view, send, frames=lambda: (frame, last_frame) if fresh() is not None else None)
-                                if acked and choice.label == "ring" and scene.screen == "hideout":
-                                    perf_hideout_portal_acked = True
+                                acked = _score_ui(selected, shot, view, send)
                         elif choice.keys == ("flask",):
                             release_held_inputs()
                             if allow():
@@ -5809,7 +5716,7 @@ def _play(
                                 rejection = actions.last_drop_reason or "ack_mismatch"
                             if wire is not None:
                                 wire.finish(actions, prediction, None, acked)
-                            if acked and sent and decision and scene.screen == "field" and pre_kind in ("field", "combat"):
+                            if acked and sent and decision and pre_kind in ("field", "combat"):
                                 feedback.offer(frame, start, time.monotonic(), sent, prediction["cursor"])
                     except demo._End as exc:
                         if str(exc) != "unsafe_screen":
@@ -5823,13 +5730,6 @@ def _play(
                     finally:
                         if decision is not None:
                             score_run.ack(decision, acked, time.monotonic(), reason=rejection, stages_ms=stages)
-                            if acked and score_run.enemy and choice.point and score_run.shot is decision and perf_events is not None:
-                                _, had_hb, ack_enemy_count = _build_combat_exam_ack_metrics(scene)
-                                perf_events.note_combat_action_acked(
-                                    action="attack_burst", zone_key=_perf_z_name, zone_kind=pre_kind,
-                                    target_xy=tuple(prediction["cursor"]), had_target=True, had_healthbar=had_hb,
-                                    enemy_count=ack_enemy_count, hp_ratio=scene.life, xp_fill=score_run.xp,
-                                )
                         if not acked:
                             release_held_inputs()
                             if not decision:
@@ -5945,8 +5845,6 @@ def _play(
                     if esc_latch.triggered or demo.physical_esc_triggered():
                         trigger_physical_esc()
                         raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
-                    if score_run is not None:
-                        score_run.reader.bind(frame, demo.client_view(shot, image, rect), shot["captureStart"])
                     _require(
                         frame.shape == (576, 960, 3) and frame.dtype == "uint8",
                         "게임 화면 프레임 형식이 올바르지 않습니다.",
@@ -5968,7 +5866,7 @@ def _play(
                             frame=frame,
                             zone=str(getattr(zone_tracker, "instance_key", "") or ""),
                             now=float(after or 0.0),
-                            raw=score_run.raw_frame if score_run is not None else None,
+                            raw=None,
                         )
                         if in_static_score_hub_ui:
                             release_held_inputs()
@@ -6043,9 +5941,6 @@ def _play(
                         if _dead_portal_now > perf_prev_dead_portals:
                             perf_prev_dead_portals = _dead_portal_now
                             score_run.mark_dead_portal_from_log(zone_tracker.instance_key)
-                        score_run.reader.log_atlas_open = zone_tracker.log_atlas_open
-                        score_run.reader.log_loading = zone_tracker.log_loading
-                        score_run.reader.log_area_tier = zone_tracker.area_tier
                         _perf_z_name = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
                         _trusted_pre_changed = bool(pre_changed and _perf_z_name and pre_kind != "unknown")
                         if _trusted_pre_changed and tab_map_guard is not None:

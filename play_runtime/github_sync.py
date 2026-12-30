@@ -609,13 +609,14 @@ def _read_policy_updates(path: Path) -> int:
 
 def _validate_policy_npz(path: Path) -> None:
     from .vision_score_policy import ScorePolicy
+    from .vision_score_scene import ACTION_DIM, STATE_DIM
     with np.load(path, allow_pickle=False) as data:
         required = ("arr_0", "arr_1", "arr_2", "arr_3")
         if any(k not in data.files for k in required):
             raise ValueError("policy npz missing weights")
-        if data["arr_0"].shape != (193, 64) or data["arr_2"].shape != (193, 64):
+        if data["arr_0"].shape != (STATE_DIM, 64) or data["arr_2"].shape != (STATE_DIM, 64):
             raise ValueError(f"incompatible policy encoder shape: {data['arr_0'].shape}")
-        if data["arr_1"].shape != (65, 56) or data["arr_3"].shape != (65, 56):
+        if data["arr_1"].shape != (65, ACTION_DIM) or data["arr_3"].shape != (65, ACTION_DIM):
             raise ValueError(f"incompatible policy weights shape: {data['arr_1'].shape}")
         for k in required:
             if not np.isfinite(data[k]).all():
@@ -625,7 +626,7 @@ def _validate_policy_npz(path: Path) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp_dir = Path(tmp_str)
             (tmp_dir / "score_policy_v1.npz").write_bytes(path.read_bytes())
-            ScorePolicy(tmp_dir, 193, 56)
+            ScorePolicy(tmp_dir, STATE_DIM, ACTION_DIM)
 
 
 def _validate_reward_npz(path: Path) -> None:

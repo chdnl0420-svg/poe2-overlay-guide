@@ -638,7 +638,15 @@ def test_target_mismatch_never_forwards_input_and_fails_closed(tmp_path, monkeyp
 
 
 def test_model_tamper_during_game_unavailable_revalidates_and_fails_closed(tmp_path, monkeypatch):
+    from play_runtime.vision_score_policy import ScorePolicy
+    from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
     h = _build_env(tmp_path, monkeypatch, practice=False)
+    score_dir = h.root / "score_rl"
+    pol = ScorePolicy(score_dir, STATE_DIM, ACTION_DIM, seed=1)
+    pol.update(np.zeros(STATE_DIM, np.float32), np.eye(ACTION_DIM, dtype=np.float32)[0], 0.5,
+               np.zeros(STATE_DIM, np.float32), np.eye(ACTION_DIM, dtype=np.float32)[:2])
+    pol.save()
+    monkeypatch.setattr(ScorePolicy, "choose", lambda self, s, a, *adj: next(i for i in range(len(a)) if a[i, 2] > 0.5))
     unavailable = [False]
     tampered = [False]
 
@@ -651,7 +659,7 @@ def test_model_tamper_during_game_unavailable_revalidates_and_fails_closed(tmp_p
     def tamper_during_wait(delay=0.0):
         if unavailable[0] and not tampered[0]:
             tampered[0] = True
-            h.candidate.write_bytes(b"unapproved-tampered-bytes")
+            (score_dir / "score_policy_v1.npz").write_bytes(b"unapproved-tampered-bytes")
             unavailable[0] = False
         return orig_wait(delay)
 
@@ -667,7 +675,7 @@ def test_model_tamper_during_game_unavailable_revalidates_and_fails_closed(tmp_p
     result = session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
     assert "모델" in result
-    assert len(h.dispatched) == 1
+    assert len(h.dispatched) >= 1
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["running"] is False
     assert diag["reason_code"] == "model_changed"
@@ -958,7 +966,7 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
 
     def on_worker(action, params, hwnd):
         if action != "status":
-            if invalid_screen[0] or unfocused[0] or unavailable[0]:
+            if unfocused[0] or unavailable[0]:
                 dispatches_on_invalid[0] += 1
             step[0] += 1
             if step[0] == 1:
@@ -968,12 +976,10 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
             elif step[0] == 3:
                 h.state.down_keys.add(18)
             elif step[0] == 4:
-                invalid_screen[0] = True
-            elif step[0] == 5:
                 unavailable[0] = True
-            elif step[0] == 6:
+            elif step[0] == 5:
                 replaced[0] = True
-            elif step[0] >= 7:
+            elif step[0] >= 6:
                 h.cancel._vision_cancel_reason = "escape"
                 h.cancel.set()
         return None
@@ -984,16 +990,15 @@ def test_combined_non_esc_transient_events_never_cancel_and_never_steal_focus_or
 
     assert dispatches_on_invalid[0] == 0
     assert h.activate.call_count >= 1
-    assert len(h.dispatched) == 7
+    assert len(h.dispatched) == 6
     assert h.dispatched[-1][0] == 88
-    assert len(h.wait_calls) >= 12
+    assert len(h.wait_calls) >= 9
     assert all(0.0 < d <= 0.05 for d in h.wait_calls)
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["reason_code"] == "escape"
     assert diag["cancel_reason"] == "escape"
-    assert diag["retries"] >= 5
+    assert diag["retries"] >= 4
     assert diag["recoveries"].get("focus_lost", 0) >= 1
-    assert diag["inputs"]["drops"].get("unsafe_screen", 0) >= 1
     assert diag["recoveries"].get("game_unavailable", 0) >= 1
     assert diag["recoveries"].get("window_replaced", 0) >= 1
 

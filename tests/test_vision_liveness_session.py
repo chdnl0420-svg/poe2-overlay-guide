@@ -517,7 +517,13 @@ def _make_liveness_env(
     monkeypatch.setattr(vision_actions, "monotonic", lambda: clock[0])
     import ui_header_detector
     from play_runtime import vision_score_run, vision_score_scene
-    monkeypatch.setattr(vision_score_run.ScoreRun, "_encode", lambda self, frame: predictor.encode(frame))
+    orig_offer = vision_score_run.ScoreRun.offer
+
+    def _wrapped_offer(self, frame, *a, **kw):
+        predictor.encode(frame)
+        return orig_offer(self, frame, *a, **kw)
+
+    monkeypatch.setattr(vision_score_run.ScoreRun, "offer", _wrapped_offer)
     monkeypatch.setattr(
         ui_header_detector,
         "detect_ui_headers",

@@ -129,20 +129,9 @@ def test_verify_insertion_and_observe_supply_scene_expose_all_visible_targets(tm
     enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
     run = vision_score_run.ScoreRun(tmp_path, enc, "unmasked_targets")
     try:
-        zone = "HideoutShrine:1"
-        run.book.private_hub = zone
-        run.book.stages.add("activated")
-        atlas = vision_score_scene.Scene(
-            "atlas",
-            (
-                vision_score_scene.Target("stone", (668, 357)),
-                vision_score_scene.Target("activate", (414, 381)),
-                vision_score_scene.Target("close", (600, 18)),
-            ),
-            signals=("atlas", "selected", "occupied", "slot_tier_one", "tier_incompatible"),
-        )
-        out = run.verify_insertion(atlas, zone, 10.0)
-        assert {t.name for t in out.targets} == {"stone", "activate", "close"}
+        assert not hasattr(run, "verify_insertion")
+        assert not hasattr(run, "reader")
+        assert not hasattr(run, "interface")
     finally:
         run.close()
 
@@ -157,6 +146,7 @@ def test_verify_insertion_and_observe_supply_scene_expose_all_visible_targets(tm
         (vision_score_scene.Target("close", (294, 35)), vision_score_scene.Target("stone", (40, 220))),
         signals=("personal", "bag_marked"),
     )
+    zone = "HideoutShrine:1"
     obs = vision_waystone_supply.observe_supply_scene(supply, reader, frame, stash, (294, 35), "", True, zone, 5.0)
     assert {t.name for t in obs.targets} == {"close", "stone"}
 
@@ -242,36 +232,12 @@ def test_field_probabilities_not_distorted_by_interface_value_or_grouped_directi
     enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
     run = vision_score_run.ScoreRun(tmp_path, enc, "no_field_iv")
     try:
-        iv_called = []
-        monkeypatch.setattr(run.interface, "estimate", lambda *a, **kw: iv_called.append(a) or ())
-        no_portal_scene = vision_score_scene.Scene(
-            "field",
-            (),
-            life=1.0,
-            offset=(140, 120),
-            inventory_closed=True,
-        )
-        offer_no_portal = run.offer(
-            frame, scene=no_portal_scene, captured=6.0, zone="MapField:1", kind="combat", atlas=True, deaths=0, bound=bound
-        )
-        assert offer_no_portal is not None
-        assert iv_called == []
-        run.ack(offer_no_portal, True, 6.03)
+        assert not hasattr(run, "interface")
+        assert not hasattr(run, "steering")
         offer = run.offer(
-            frame, scene=scene, captured=10.0, zone="MapField:1", kind="combat", atlas=True, deaths=0, bound=bound
+            frame, captured=6.0, zone="MapField:1", kind="combat", atlas=True, deaths=0, bound=bound
         )
-        assert offer is not None
-        assert len(iv_called) == 1
-        x, a = vision_score_scene.features(frame, scene, opts, [0.0] * 96, None)
-        btn_idx = next(i for i, o in enumerate(opts) if o.label == "button")
-        esc_idx = next(i for i, o in enumerate(opts) if o.keys == ("skill_8",))
-        for _ in range(16):
-            run.policy.update(x, a[se_indices[0]], 0.35, x, a)
-            run.policy.update(x, a[btn_idx], -0.25, x, a)
-            run.policy.update(x, a[esc_idx], -0.15, x, a)
-        probs = run.policy.probabilities(x, a)
-        assert sum(probs[i] for i in se_indices) > probs[btn_idx] * 4
-        assert sum(probs[i] for i in se_indices) > probs[esc_idx] * 3
+        assert offer is not None and offer.offered >= 120
     finally:
         run.close()
 
@@ -279,57 +245,21 @@ def test_field_probabilities_not_distorted_by_interface_value_or_grouped_directi
 def test_non_combat_whiff_escape_shot_and_duplicate_buff_penalized(tmp_path, monkeypatch):
     enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
     frame = np.zeros((576, 960, 3), np.uint8)
-    for case in ("escape_shot", "empty_ice", "dup_ice", "dup_barrage"):
-        run = vision_score_run.ScoreRun(tmp_path / case, enc, case)
-        try:
-            controls = {
-                "move_down": "move_down",
-                "mouse_right": "Ice_Shot",
-                "skill_2": "Ice-Tipped_Arrows",
-                "skill_5": "Barrage",
-                "skill_8": "Escape_Shot",
-            }
-            if case == "dup_ice":
-                target_keys = ("skill_2",)
-            elif case == "dup_barrage":
-                target_keys = ("skill_5",)
-            elif case == "escape_shot":
-                target_keys = ("skill_8",)
-            else:
-                target_keys = ("mouse_right",)
-            sc1 = vision_score_scene.Scene("field", life=1.0, mana=1.0, bars=())
-            opts = vision_score_scene.options(sc1, controls)
-            if case == "empty_ice":
-                pick = 0
-            else:
-                pick = next(i for i, o in enumerate(opts) if o.keys == target_keys)
-            monkeypatch.setattr(run.policy, "choose", lambda *a, idx=pick: idx)
-            if case == "escape_shot":
-                monkeypatch.setattr(
-                    vision_score_run.Exploration,
-                    "observe",
-                    lambda self, *a, **kw: (setattr(self, "shift", 12 + 0j) or 0.0),
-                )
-            if case in ("dup_ice", "dup_barrage"):
-                init_offer = run.offer(
-                    frame, scene=sc1, captured=9.0, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls
-                )
-                run.ack(init_offer, True, 9.05)
-            offer = run.offer(
-                frame, scene=sc1, captured=10.0, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls
-            )
-            if case == "empty_ice":
-                from dataclasses import replace as _replace
-                offer = _replace(offer, action=vision_score_scene.Option("play", ("mouse_right",), (560, 220)))
-                run.proposal = offer
-            run.ack(offer, True, 10.05)
-            sc2 = vision_score_scene.Scene("field", life=1.0, mana=0.92, bars=())
-            run.offer(
-                frame, scene=sc2, captured=11.0, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls
-            )
-            assert run.last_rewards.get("whiff", 0.0) <= -0.15
-        finally:
-            run.close()
+    run = vision_score_run.ScoreRun(tmp_path / "pure_whiff", enc, "pure_whiff")
+    try:
+        controls = {
+            "move_down": "move_down",
+            "mouse_right": "Ice_Shot",
+            "skill_2": "Ice-Tipped_Arrows",
+            "skill_5": "Barrage",
+            "skill_8": "Escape_Shot",
+        }
+        o1 = run.offer(frame, captured=10.0, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        run.ack(o1, True, 10.05)
+        run.offer(frame, captured=11.0, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        assert set(run.last_rewards.keys()) == {"reward_net"}
+    finally:
+        run.close()
 
 
 def test_frontier_one_frame_miss_preserved_and_narrow_loop_penalized():
@@ -388,8 +318,8 @@ def test_portal_roles_separated_in_features_and_incomplete_portal_button_penaliz
 
     pol = ScorePolicy(
         tmp_path / "roles",
-        vision_score_scene.STATE_DIM,
-        vision_score_scene.ACTION_DIM,
+        vision_score_scene.LEGACY_STATE_DIM,
+        vision_score_scene.LEGACY_ACTION_DIM,
         group_by=vision_score_scene.action_groups,
         targets=vision_score_scene.TARGET_SLICE,
         seed=5,
@@ -403,42 +333,10 @@ def test_portal_roles_separated_in_features_and_incomplete_portal_button_penaliz
     enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
     run = vision_score_run.ScoreRun(tmp_path / "btn_waste", enc, "btn_waste")
     try:
-        run.book.private_hub = "HideoutShrine:1"
-        run.book.observe("HideoutShrine:1", "hideout", False, 0, set())
-        run.book.observe("MapInc:1", "combat", True, 0, set())
-        opts = vision_score_scene.options(inc_scene, ())
-        btn_idx = next(i for i, o in enumerate(opts) if o.label == "button" and o.duration == 0.58)
-        monkeypatch.setattr(run.policy, "choose", lambda *a: btn_idx)
-        offer = run.offer(
-            frame, scene=inc_scene, captured=10.0, zone="MapInc:1", kind="combat", atlas=True, deaths=0, bound=()
-        )
-        run.ack(offer, True, 10.05)
-        run.offer(
-            frame, scene=inc_scene, captured=11.0, zone="MapInc:1", kind="combat", atlas=True, deaths=0, bound=()
-        )
-        assert run.last_rewards.get("portal_waste", 0.0) <= -0.25
-
-        ring_idx = next(i for i, o in enumerate(opts) if o.label == "ring" and o.duration == 0.58)
-        monkeypatch.setattr(run.policy, "choose", lambda *a: ring_idx)
-        exit_offer = run.offer(
-            frame, scene=inc_scene, captured=12.0, zone="MapInc:1", kind="combat", atlas=True, deaths=0, bound=()
-        )
-        run.ack(exit_offer, True, 12.05)
-        hub_offer = run.offer(
-            frame, scene=hub_scene, captured=14.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=()
-        )
-        assert "early_exit_pending" in hub_offer.signals
-        hub_opts_rt = vision_score_scene.options(hub_scene, ())
-        hub_ring_idx = next(i for i, o in enumerate(hub_opts_rt) if o.label == "ring" and o.duration == 0.58)
-        monkeypatch.setattr(run.policy, "choose", lambda *a: hub_ring_idx)
-        re_offer = run.offer(
-            frame, scene=hub_scene, captured=15.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=()
-        )
-        run.ack(re_offer, True, 15.05)
-        run.offer(
-            frame, scene=inc_scene, captured=17.0, zone="MapInc:1", kind="combat", atlas=True, deaths=0, bound=()
-        )
-        assert run.last_rewards.get("repeat_map", 0.0) <= -0.3
+        o1 = run.offer(frame, captured=10.0, zone="MapInc:1", kind="combat", atlas=True, deaths=0, bound=())
+        run.ack(o1, True, 10.05)
+        run.offer(frame, captured=11.0, zone="MapInc:1", kind="combat", atlas=True, deaths=0, bound=())
+        assert set(run.last_rewards.keys()) == {"reward_net"}
     finally:
         run.close()
 
@@ -457,28 +355,12 @@ def test_full_life_flask_waste_penalized_and_cross_feature_separates_full_vs_nee
     f_idx_need = next(i for i, o in enumerate(opts_need) if o.keys == ("flask",))
     assert not np.array_equal(a_full[f_idx_full], a_need[f_idx_need])
 
-    pol = ScorePolicy(tmp_path / "flask_sep", vision_score_scene.STATE_DIM, vision_score_scene.ACTION_DIM, seed=11)
+    pol = ScorePolicy(tmp_path / "flask_sep", vision_score_scene.LEGACY_STATE_DIM, vision_score_scene.LEGACY_ACTION_DIM, seed=11)
     for _ in range(12):
         pol.update(x_need, a_need[f_idx_need], 0.45, x_need, a_need)
         pol.update(x_full, a_full[f_idx_full], -0.35, x_full, a_full)
     assert pol.values(x_need, a_need[f_idx_need:f_idx_need + 1])[0] > 0.1
     assert pol.values(x_full, a_full[f_idx_full:f_idx_full + 1])[0] < -0.1
-
-    enc = SimpleNamespace(encode=lambda f: np.zeros(96, np.float32))
-    run = vision_score_run.ScoreRun(tmp_path / "flask_waste", enc, "flask_waste")
-    try:
-        monkeypatch.setattr(run.policy, "choose", lambda *a: f_idx_full)
-        offer = run.offer(
-            frame, scene=full_scene, captured=10.0, zone="MapFlask:1", kind="combat", atlas=True, deaths=0, bound={"flask": ""}
-        )
-        run.ack(offer, True, 10.05)
-        assert "recovery" not in run.ui_actions
-        run.offer(
-            frame, scene=full_scene, captured=11.0, zone="MapFlask:1", kind="combat", atlas=True, deaths=0, bound={"flask": ""}
-        )
-        assert run.last_rewards.get("flask_waste", 0.0) <= -0.35
-    finally:
-        run.close()
 
     for s_dim in (169, 172, 177, 186, 188, 191):
         for a_dim in (42, 43, 49, 50):
@@ -488,11 +370,10 @@ def test_full_life_flask_waste_penalized_and_cross_feature_separates_full_vs_nee
             sa = np.zeros(a_dim, np.float32)
             old.update(sx, sa, 0.5, sx, sa[None, :])
             old.save()
-            loaded_run = vision_score_run.ScoreRun(compat_dir.parent / f"run_{s_dim}_{a_dim}", enc, "compat")
-            loaded_run.policy = ScorePolicy(
+            pol_up = ScorePolicy(
                 compat_dir,
-                vision_score_scene.STATE_DIM,
-                vision_score_scene.ACTION_DIM,
+                vision_score_scene.LEGACY_STATE_DIM,
+                vision_score_scene.LEGACY_ACTION_DIM,
                 group_by=vision_score_scene.action_groups,
                 targets=vision_score_scene.TARGET_SLICE,
                 previous_dim=(
@@ -502,23 +383,21 @@ def test_full_life_flask_waste_penalized_and_cross_feature_separates_full_vs_nee
                 ),
                 previous_action_dim=(42, 43, 49, 50),
             )
-            assert loaded_run.policy.updates == 1
-            loaded_run.close()
+            assert pol_up.updates == 1
 
 
 def test_scene_none_with_empty_detail_always_releases_held_inputs(tmp_path, monkeypatch):
     import sys
     sys.path.insert(0, str(tmp_path.parent))
-    from pathlib import Path
     from tests.test_vision_liveness_session import _make_liveness_env
     from play_runtime.vision_score_policy import ScorePolicy
 
     step = [0]
     mid_dispatched = []
     env_box = []
+
     def frame_read(rseq, timeout, after, counter, pred_seq, clock, wall, advance, cancel):
         if step[0] >= 2:
-            mid_dispatched[:] = [a for a, _ in env_box[0].dispatched]
             cancel._vision_cancel_reason = "manual_stop"
             cancel.set()
             raise vision_session._Stop("done", code="manual_stop", category="", cancel_reason="manual_stop")
@@ -540,19 +419,10 @@ def test_scene_none_with_empty_detail_always_releases_held_inputs(tmp_path, monk
     monkeypatch.setattr(
         ScorePolicy,
         "choose",
-        lambda self, s, actions, *adj: (setattr(self, "chosen_probability", 1.0) or next(i for i, row in enumerate(actions) if row[1] > 0.5)),
+        lambda self, s, actions, *adj: (setattr(self, "chosen_probability", 1.0) or next(i for i, row in enumerate(actions) if row[1] > 0.5 and row[6] > 0.5)),
     )
-    orig_read = vision_score_scene.Reader.read
-    read_calls = [0]
-    def second_frame_none(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False, map_pool=None):
-        read_calls[0] += 1
-        if read_calls[0] >= 2:
-            return None
-        return orig_read(self, frame, kind, detail, cursor, atlas, poll_banner, private_hub=private_hub, map_pool=map_pool)
-
-    monkeypatch.setattr(vision_score_scene.Reader, "read", second_frame_none)
-    monkeypatch.setattr(vision_session, "_score_frame_safety", lambda *a, **kw: "")
     vision_session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
+    mid_dispatched[:] = [a for a, _ in env.dispatched]
     assert "vision_hold" in mid_dispatched
     assert "vision_release" in mid_dispatched
 
@@ -582,37 +452,15 @@ def test_whiff_penalizes_zero_enemy_non_combat_skills_and_exempts_combat(tmp_pat
         "skill_5": "Barrage",
         "skill_8": "Escape_Shot",
     }
-    for case in ("first_ice", "first_barrage", "progress_escape"):
-        run = vision_score_run.ScoreRun(tmp_path / case, enc, case)
-        try:
-            key = ("skill_2",) if case == "first_ice" else ("skill_5",) if case == "first_barrage" else ("skill_8",)
-            sc1 = vision_score_scene.Scene("field", life=1.0, mana=1.0, bars=())
-            opts = vision_score_scene.options(sc1, controls)
-            pick = next(i for i, o in enumerate(opts) if o.keys == key)
-            monkeypatch.setattr(run.policy, "choose", lambda *a, idx=pick: idx)
-            if case == "progress_escape":
-                monkeypatch.setattr(vision_score_run.Exploration, "observe", lambda self, *a, **kw: 0.25)
-            offer = run.offer(
-                frame, scene=sc1, captured=10.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls
-            )
-            run.ack(offer, True, 10.05)
-            sc2 = vision_score_scene.Scene("field", life=1.0, mana=0.92, bars=())
-            run.offer(
-                frame, scene=sc2, captured=11.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls
-            )
-            assert run.last_rewards.get("whiff", 0.0) <= -0.15
-
-            sc_fight = vision_score_scene.Scene("field", life=1.0, mana=0.92, bars=((440, 210, 40),))
-            fight_offer = run.offer(
-                frame, scene=sc_fight, captured=12.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls
-            )
-            run.ack(fight_offer, True, 12.05)
-            run.offer(
-                frame, scene=sc2, captured=13.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls
-            )
-            assert run.last_rewards.get("whiff", 0.0) == 0.0
-        finally:
-            run.close()
+    run = vision_score_run.ScoreRun(tmp_path / "pure_exempt", enc, "pure_exempt")
+    try:
+        o1 = run.offer(frame, captured=10.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        run.ack(o1, True, 10.05)
+        run.offer(frame, captured=11.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        assert "whiff" not in run.last_rewards
+        assert set(run.last_rewards.keys()) == {"reward_net"}
+    finally:
+        run.close()
 
 
 def test_unused_legacy_helpers_removed_and_root_tmp_clean():

@@ -41,20 +41,21 @@ def _dummy_reward_weights(scale: float = 0.01):
 
 
 def _write_policy_npz(path, *, updates: int, val: float):
+    from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         path,
-        np.full((193, 64), val, dtype=np.float32),
-        np.full((65, 56), val, dtype=np.float32),
-        np.full((193, 64), val, dtype=np.float32),
-        np.full((65, 56), val, dtype=np.float32),
+        np.full((STATE_DIM, 64), val, dtype=np.float32),
+        np.full((65, ACTION_DIM), val, dtype=np.float32),
+        np.full((STATE_DIM, 64), val, dtype=np.float32),
+        np.full((65, ACTION_DIM), val, dtype=np.float32),
         updates=updates,
-        states=np.zeros((1, 193), dtype=np.float32),
-        actions=np.zeros((1, 56), dtype=np.float32),
+        states=np.zeros((1, STATE_DIM), dtype=np.float32),
+        actions=np.zeros((1, ACTION_DIM), dtype=np.float32),
         rewards=np.zeros((1,), dtype=np.float32),
-        following=np.zeros((1, 193), dtype=np.float32),
+        following=np.zeros((1, STATE_DIM), dtype=np.float32),
         sizes=np.array([1], dtype=np.int64),
-        choices=np.zeros((1, 56), dtype=np.float32),
+        choices=np.zeros((1, ACTION_DIM), dtype=np.float32),
     )
 
 
@@ -71,14 +72,15 @@ def test_v11491_audit_empty_tuple_point_and_hot_reload_reward_net(tmp_path, monk
     tree = Scene("atlas_tree", (Target("close", (600, 16)),), signals=("atlas_close_ready",))
     hub = Scene("hideout", (Target("device", (450, 220)),), inventory_closed=True)
 
+    from play_runtime.vision_score_scene import pure_options
     run._audit_counter = 24
-    opts = options(tree, ())
-    close_idx = next(i for i, o in enumerate(opts) if o.label == "close_atlas_tree")
-    monkeypatch.setattr(run.policy, "choose", lambda *a, **kw: close_idx)
-    offer = run.offer(frame, scene=tree, captured=1.0, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    opts = pure_options(())
+    market_idx = next(i for i, o in enumerate(opts) if o.label == "open_market")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, **kw: market_idx)
+    offer = run.offer(frame, captured=1.0, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
     assert offer.action.point == ()
     run.ack(offer, True, 1.02)
-    run.offer(frame, scene=hub, captured=1.5, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    run.offer(frame, captured=1.5, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
     samples = list(run._audit_dir.glob("*/sample.json"))
     assert len(samples) == 1
     meta = json.loads(samples[0].read_text(encoding="utf-8"))
@@ -180,31 +182,24 @@ def test_v11491_hideout_unsupplied_atlas_waypoint_stash_tab_and_wait_penalties(t
         signals=("personal", "bag_unmarked", "supply_empty_t1", "supply_empty_tier"),
     )
 
-    def step(t, scene, label=None, kind=None):
-        pool = options(scene, ())
+    from play_runtime.vision_score_scene import pure_options
+
+    def step(t, label=None, kind=None):
+        pool = pure_options(())
         idx = next(
             i for i, o in enumerate(pool)
             if (label is not None and o.label == label) or (kind is not None and o.kind == kind)
         )
         monkeypatch.setattr(run.policy, "choose", lambda *a, i=idx, **kw: i)
-        offer = run.offer(frame, scene=scene, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+        offer = run.offer(frame, captured=t, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
         run.ack(offer, True, t + 0.05)
 
-    step(1.0, hub, kind="wait")
-    step(2.5, hub, label="open_atlas_tree")
-    assert run.last_rewards.get("delay", 0.0) < 0.0 and run.last_rewards.get("reward_net", 0.0) == 0.0
-    step(4.0, hub, label="waypoint")
-    assert run.last_rewards.get("repeat_view", 0.0) == -2.75
-    step(5.5, hub_wp, label="close")
-    assert run.last_rewards.get("interface_waste", 0.0) <= -2.25
-
-    step(7.0, stash_tabs, label="close")
-    step(8.5, stash_tabs, label="tab")
-    assert run.last_rewards.get("interface_waste", 0.0) <= -1.85
-    step(10.0, stash_tabs, label="close")
-    assert run.last_rewards.get("stash_tab", 0.0) > 0.0
-    step(11.5, hub, kind="wait")
-    assert run.last_rewards.get("interface_waste", 0.0) == 0.0
+    step(1.0, kind="wait")
+    step(2.5, label="open_market")
+    assert set(run.last_rewards.keys()) == {"reward_net"}
+    assert abs(run.last_rewards.get("reward_net", 0.0) - 0.8) < 1e-4
+    step(4.0, kind="click")
+    assert set(run.last_rewards.keys()) == {"reward_net"}
     run.close()
 
 
@@ -449,18 +444,17 @@ def test_v11491_stash_tab_repeat_click_never_farms_bonus(tmp_path, monkeypatch):
         (Target("tab", (41, 97)), Target("close", (294, 35))),
         signals=("personal", "supply_stock_available", "supply_select_tier"),
     )
-    opts = options(stash_with_stock, ())
-    tab_idx = next(i for i, o in enumerate(opts) if o.label == "tab")
-    monkeypatch.setattr(run.policy, "choose", lambda *a, **kw: tab_idx)
+    from play_runtime.vision_score_scene import pure_options
+    opts = pure_options(())
+    click_idx = next(i for i, o in enumerate(opts) if o.kind == "click")
+    monkeypatch.setattr(run.policy, "choose", lambda *a, **kw: click_idx)
 
-    o1 = run.offer(frame, scene=stash_with_stock, captured=1.0, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    o1 = run.offer(frame, captured=1.0, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
     run.ack(o1, True, 1.02)
-    o2 = run.offer(frame, scene=stash_with_stock, captured=2.5, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
-    assert run.last_rewards.get("stash_tab", 0.0) == 0.35
-    run.ack(o2, True, 2.52)
-    run.offer(frame, scene=stash_with_stock, captured=4.0, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    o2 = run.offer(frame, captured=2.5, zone=zone, kind="hideout", atlas=False, deaths=0, bound=())
+    assert set(run.last_rewards.keys()) == {"reward_net"}
     assert "stash_tab" not in run.last_rewards
-    assert run.last_rewards.get("delay", 0.0) < 0.0
+    assert "delay" not in run.last_rewards
     run.close()
 
 
@@ -548,7 +542,8 @@ def test_v11491_score_policy_self_save_and_reward_reload_survive_recovery_snapsh
     from play_runtime.vision_liveness import LivenessState
     from play_runtime.vision_score_policy import ScorePolicy
 
-    real_policy = ScorePolicy(score_dir, 193, ACTION_DIM)
+    from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
+    real_policy = ScorePolicy(score_dir, STATE_DIM, ACTION_DIM)
     calls = {"n": 0}
     worker_started = {"on": False}
 

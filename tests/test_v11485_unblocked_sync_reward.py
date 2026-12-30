@@ -308,13 +308,14 @@ def test_v11485_github_sync_dpapi_split_zip_model_and_audit_flow(tmp_path, monke
         np_buf = io.BytesIO()
         np.savez(np_buf, **_make_dummy_reward_weights())
         zf.writestr("reward_net_v1.npz", np_buf.getvalue())
+        from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
         sp_buf = io.BytesIO()
         np.savez(
             sp_buf,
-            np.zeros((193, 64), dtype=np.float32),
-            np.zeros((65, 56), dtype=np.float32),
-            np.zeros((193, 64), dtype=np.float32),
-            np.zeros((65, 56), dtype=np.float32),
+            np.zeros((STATE_DIM, 64), dtype=np.float32),
+            np.zeros((65, ACTION_DIM), dtype=np.float32),
+            np.zeros((STATE_DIM, 64), dtype=np.float32),
+            np.zeros((65, ACTION_DIM), dtype=np.float32),
         )
         zf.writestr("score_policy_v1.npz", sp_buf.getvalue())
     bundle_bytes = buf.getvalue()
