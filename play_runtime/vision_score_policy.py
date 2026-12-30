@@ -46,15 +46,18 @@ class InterfaceValue:
 
     @staticmethod
     def _state_key(screen, signals, labels):
+        label_set = frozenset(labels)
         if screen == "field":
             if "map_cleared" in signals:
-                return screen, frozenset(("map_cleared",)), frozenset(labels)
+                return screen, frozenset(("map_cleared",)), label_set
             if "map_overtime" in signals:
-                return screen, frozenset(("map_overtime",)), frozenset(labels)
+                return screen, frozenset(("map_overtime",)), label_set
+            portal_labels = label_set & frozenset(("button", "ring"))
+            return screen, frozenset(), portal_labels or label_set
         if screen == "hideout":
             allowed = _STALE_HIDEOUT_SIGNALS if "stale_portal" in signals else _HIDEOUT_INTERFACE_SIGNALS
-            return screen, frozenset(signals) & allowed, frozenset(labels)
-        return screen, frozenset(signals), frozenset(labels)
+            return screen, frozenset(signals) & allowed, label_set
+        return screen, frozenset(signals), label_set
 
     @staticmethod
     def _is_pure_move_action(action_name):
@@ -66,8 +69,9 @@ class InterfaceValue:
             return
         field=row.get("screen")=="field"
         signals = row.get("signals", ())
+        portal_click = row.get("action") in ("click/button", "click/ring")
         if field and ((not row.get("labels") and not ({"map_cleared", "map_overtime"} & set(signals)))
-                      or row.get("bars") or "boss_visible" in signals):
+                      or (not portal_click and (row.get("bars") or "boss_visible" in signals))):
             return
         if ((not field and row.get("screen") not in self.screens) or row.get("source")!="score_policy"
                 or row.get("ack") is not True):

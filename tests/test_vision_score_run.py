@@ -3634,7 +3634,7 @@ def test_overtime_map_isolates_early_exit_poison_and_converges_to_return_while_p
         run.policy.update(x_inc, a_inc[ring_idx], -2.25, x_inc, a_inc)
     run.ack(norm_offer, True, 1.03)
     run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=2., zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
-    assert run.last_rewards.get("early_exit") == -2.25
+    assert run.last_rewards.get("early_exit") == -2.75
 
     run.book.zone = run.book.unfinished = "MapOver:1"
     run.book.kind = "combat"
@@ -4822,6 +4822,104 @@ def test_v11485_client_log_signals_cold_backscan_atlas_dead_portal_and_unknown_r
     run.ack(off, True, 10.05)
     run.offer(frame, scene=ring_sc, captured=11.0, zone=hub, kind="hideout", atlas=False, deaths=0, bound=())
     assert run.last_rewards.get("repeat_map") == -2.75
+    run.close()
+
+
+def test_v11494_uncleared_field_penalizes_portal_button_and_ring_and_uses_interface_value(tmp_path, monkeypatch):
+    from play_runtime.vision_score_scene import features, options
+
+    run = ScoreRun(tmp_path, FakeEncoder(), "uncleared-portal-suppress")
+    run.book.private_hub = "HideoutShrine:1"
+    run.book.zone = run.book.unfinished = "MapFortress:30468048"
+    run.book.kind = "combat"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    bounds = ("move_up", "move_right", "mouse_right")
+    btn_scene = Scene("field", (Target("button", (753, 523)),), life=1.0, inventory_closed=True)
+    btn_opts = options(btn_scene, bounds)
+    btn_idx = next(i for i, o in enumerate(btn_opts) if o.label == "button" and o.duration == .58)
+    move_idx = next(i for i, o in enumerate(btn_opts) if o.keys == ("move_right",))
+
+    class FakeRewardNet:
+        def predict(self, before, after, point, vec, zk):
+            return 1.0, 0.1, np.zeros(4, np.float32)
+
+    run.reward_net = FakeRewardNet()
+    x_btn, a_btn = features(frame, btn_scene, btn_opts, [0.] * 96, None)
+    p_btn_before = float(run.policy.probabilities(x_btn, a_btn)[btn_idx])
+
+    for i in range(4):
+        t0 = 10.0 + i * 2.0
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=btn_idx: idx)
+        off = run.offer(frame, scene=btn_scene, captured=t0, zone="MapFortress:30468048", kind="combat", atlas=True, deaths=0, bound=bounds)
+        run.ack(off, True, t0 + 0.03)
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=move_idx: idx)
+        res = run.offer(frame, scene=btn_scene, captured=t0 + 1.0, zone="MapFortress:30468048", kind="combat", atlas=True, deaths=0, bound=bounds)
+        assert run.last_rewards.get("portal_waste") == -2.75
+        assert run.last_rewards.get("reward_net", 0.0) <= 0.0
+        run.ack(res, True, t0 + 1.03)
+
+    ui_btn = run.interface.estimate("field", btn_scene.signals, ("button",), ((run._name(c), c.duration) for c in btn_opts))
+    assert ui_btn and ui_btn[0][btn_idx] < 0.0 and ui_btn[0][move_idx] == 0.0
+    assert run.interface._state_key("field", (), (x for x in ("ladder",)))[2] == frozenset(("ladder",))
+    assert float(run.policy.probabilities(x_btn, a_btn, *ui_btn)[btn_idx]) < p_btn_before * 0.35
+
+    ring_scene = Scene("field", (Target("button", (753, 523)), Target("ring", (619, 168))), life=1.0, inventory_closed=True)
+    ring_opts = options(ring_scene, bounds)
+    ring_idx = next(i for i, o in enumerate(ring_opts) if o.label == "ring" and o.duration == .58)
+    r_move_idx = next(i for i, o in enumerate(ring_opts) if o.keys == ("move_right",))
+    x_ring, a_ring = features(frame, ring_scene, ring_opts, [0.] * 96, None)
+    p_ring_before = float(run.policy.probabilities(x_ring, a_ring)[ring_idx])
+
+    for i in range(4):
+        t0 = 30.0 + i * 2.0
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=ring_idx: idx)
+        off = run.offer(frame, scene=ring_scene, captured=t0, zone="MapFortress:30468048", kind="combat", atlas=True, deaths=0, bound=bounds)
+        run.ack(off, True, t0 + 0.03)
+        monkeypatch.setattr(run.policy, "choose", lambda *a, idx=r_move_idx: idx)
+        res = run.offer(frame, scene=ring_scene, captured=t0 + 1.0, zone="MapFortress:30468048", kind="combat", atlas=True, deaths=0, bound=bounds)
+        assert run.last_rewards.get("early_exit_attempt") == -2.5
+        assert run.last_rewards.get("reward_net", 0.0) <= 0.0
+        run.ack(res, True, t0 + 1.03)
+
+    combat_ring = Scene(
+        "field",
+        (Target("button", (753, 523)), Target("ring", (619, 168))),
+        life=1.0,
+        bars=((420, 220, 48),),
+        inventory_closed=True,
+    )
+    combat_opts = options(combat_ring, bounds)
+    c_ring_idx = next(i for i, o in enumerate(combat_opts) if o.label == "ring" and o.duration == .58)
+    c_atk_idx = next(i for i, o in enumerate(combat_opts) if o.keys == ("mouse_right",))
+    for k in range(6):
+        run.combat.observe(dict(source="score_policy", event="result", ack=True, session="c", captured=float(k),
+                                screen="field", bars=[[420, 220, 48]], action="mouse_right",
+                                aim_relation="direct", scores={"damage": 0.4}))
+    captured_adj = []
+    orig_choose = run.policy.choose
+    monkeypatch.setattr(run.policy, "choose", lambda st, vec, *adj: (captured_adj.append(adj), orig_choose(st, vec, *adj))[1])
+    off_c = run.offer(frame, scene=combat_ring, captured=50.0, zone="MapFortress:30468048", kind="combat", atlas=True, deaths=0, bound=bounds)
+    run.ack(off_c, True, 50.03)
+    assert captured_adj and len(captured_adj[-1]) == 1
+    assert captured_adj[-1][0][c_ring_idx] < 0.0 and captured_adj[-1][0][c_atk_idx] >= 0.0
+
+    ui_ring = run.interface.estimate("field", ring_scene.signals, ("button", "ring"), ((run._name(c), c.duration) for c in ring_opts))
+    assert ui_ring and ui_ring[0][ring_idx] < 0.0
+    assert float(run.policy.probabilities(x_ring, a_ring, *ui_ring)[ring_idx]) < p_ring_before * 0.35
+
+    run.book.cleared.add("MapFortress:30468048")
+    run.book.last_clear = "MapFortress:30468048"
+    run.book.unfinished = ""
+    cleared_ring = Scene("field", ring_scene.targets, life=1.0, signals=("map_cleared",), inventory_closed=True)
+    x_clr, a_clr = features(frame, cleared_ring, ring_opts, [0.] * 96, None)
+    assert float(run.policy.probabilities(x_clr, a_clr)[ring_idx]) > 0.01
+    monkeypatch.setattr(run.policy, "choose", lambda *a, idx=ring_idx: idx)
+    off_clr = run.offer(frame, scene=cleared_ring, captured=60.0, zone="MapFortress:30468048", kind="combat", atlas=True, deaths=0, bound=bounds)
+    run.ack(off_clr, True, 60.03)
+    run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=61.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert run.last_rewards.get("return") == 2.0
+    assert "early_exit" not in run.last_rewards
+    assert "early_exit_attempt" not in run.last_rewards
     run.close()
 
 

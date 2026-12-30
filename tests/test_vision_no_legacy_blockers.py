@@ -244,11 +244,24 @@ def test_field_probabilities_not_distorted_by_interface_value_or_grouped_directi
     try:
         iv_called = []
         monkeypatch.setattr(run.interface, "estimate", lambda *a, **kw: iv_called.append(a) or ())
+        no_portal_scene = vision_score_scene.Scene(
+            "field",
+            (),
+            life=1.0,
+            offset=(140, 120),
+            inventory_closed=True,
+        )
+        offer_no_portal = run.offer(
+            frame, scene=no_portal_scene, captured=6.0, zone="MapField:1", kind="combat", atlas=True, deaths=0, bound=bound
+        )
+        assert offer_no_portal is not None
+        assert iv_called == []
+        run.ack(offer_no_portal, True, 6.03)
         offer = run.offer(
             frame, scene=scene, captured=10.0, zone="MapField:1", kind="combat", atlas=True, deaths=0, bound=bound
         )
         assert offer is not None
-        assert iv_called == []
+        assert len(iv_called) == 1
         x, a = vision_score_scene.features(frame, scene, opts, [0.0] * 96, None)
         btn_idx = next(i for i, o in enumerate(opts) if o.label == "button")
         esc_idx = next(i for i, o in enumerate(opts) if o.keys == ("skill_8",))

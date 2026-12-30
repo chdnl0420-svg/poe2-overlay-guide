@@ -391,7 +391,7 @@ class Expedition:
                             self.overtime_return = self.zone
                             reward["overtime_return"] = .3
                     else:
-                        reward["early_exit"] = -2.25
+                        reward["early_exit"] = -2.75
                         self.early_exited = self.zone
             replacement=self._replacement()
             verified_slot=(not replacement or ("occupied" in signals and not deaths))

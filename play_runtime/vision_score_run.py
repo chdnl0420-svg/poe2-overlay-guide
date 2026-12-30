@@ -2013,14 +2013,30 @@ class ScoreRun:
                     and not self.observed_hit and not self.killed
                     and any(k in ("mouse_left", "mouse_right") or k.startswith("skill_") for k in previous.action.keys)):
                 self.rewards["whiff"] = -.55
+            uncleared_normal = (
+                zone not in self.book.cleared
+                and not self.book.is_overtime(zone)
+                and "complete" not in previous.signals
+                and "map_cleared" not in previous.signals
+                and "map_overtime" not in previous.signals
+                and "map_cleared" not in scene.signals
+                and "map_overtime" not in scene.signals
+            )
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and previous.action.kind == "click" and previous.action.label == "button"
                     and zone not in self.book.cleared
                     and "complete" not in previous.signals and "map_cleared" not in previous.signals
                     and "portal_visible" not in self.rewards):
-                mean = self.book.mean_duration()
-                if "ring" in previous.targets or mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
-                    self.rewards["portal_waste"] = -.75
+                if uncleared_normal:
+                    self.rewards["portal_waste"] = -2.75
+                else:
+                    mean = self.book.mean_duration()
+                    if "ring" in previous.targets or mean is None or self.book.play_seconds.get(zone, 0.) <= mean:
+                        self.rewards["portal_waste"] = -.75
+            if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and previous.action.kind == "click" and previous.action.label == "ring"
+                    and uncleared_normal):
+                self.rewards["early_exit_attempt"] = -2.5
             portal_opener = self.ui_actions.get("portal_visible")
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and zone not in self.book.cleared and "map_cleared" not in previous.signals
@@ -2226,7 +2242,8 @@ class ScoreRun:
                         )
                         suppress_pos = (
                             (previous.screen == "hideout" and previous.action.kind == "wait" and not self.book.supplied)
-                            or bool({"interface_waste", "repeat_view", "repeat_map", "forbidden_action"}.intersection(self.rewards))
+                            or bool({"interface_waste", "repeat_view", "repeat_map", "forbidden_action",
+                                     "portal_waste", "early_exit_attempt", "early_exit"}.intersection(self.rewards))
                         )
                         self.rewards["reward_net"] = 0.0 if (suppress_pos and rn_score > 0.0) else round(0.35 * rn_score, 4)
                     else:
@@ -2276,7 +2293,11 @@ class ScoreRun:
                                 self._audit_upload_thread = t
                                 t.start()
                 self._reward_net_before = None
-                bootstrap_blocked = terminal or bool({"interface_waste", "repeat_view", "repeat_map", "forbidden_action"}.intersection(self.rewards))
+                bootstrap_blocked = terminal or bool(
+                    {"interface_waste", "repeat_view", "repeat_map", "forbidden_action",
+                     "early_exit_attempt", "early_exit"}.intersection(self.rewards)
+                    or self.rewards.get("portal_waste", 0.) <= -2.0
+                )
                 total_reward = sum(self.rewards.values())
                 if bootstrap_blocked and not terminal and total_reward < 0.:
                     q_cur = float(self.policy.values(previous.state, [previous.vector])[0])
@@ -2311,21 +2332,38 @@ class ScoreRun:
         self.pending = None
         self.rewards.clear()
         adjustment = ()
+        portal_mask = np.array(
+            [c.kind == "click" and c.label in ("button", "ring") for c in choices],
+            bool,
+        )
+        ui_adj = ()
+        if (scene.screen in self.interface.screens and (
+                scene.screen != "hideout"
+                or not {"stale_portal", "workbench_modal", "pause_dismiss", "unknown_panel", "chat_open", "bag_unmarked",
+                        "supply_seek_vendor", "supply_empty_tier", "supply_empty_t1",
+                        "atlas_checked"}.isdisjoint(scene.signals))) or (
+                scene.screen == "field" and (
+                    portal_mask.any()
+                    or (("map_cleared" in scene.signals or "map_overtime" in scene.signals)
+                        and not scene.bars and "boss_visible" not in scene.signals))):
+            ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
+            ui_adj = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
+        uncleared_field = (
+            scene.screen == "field"
+            and "map_cleared" not in scene.signals
+            and "map_overtime" not in scene.signals
+        )
         if scene.screen == "field" and scene.bars and self.combat.samples:
             names = [self._name(c) for c in choices]
             aligned = [aim_relation(c, scene.bars) for c in choices]
-            adjustment = (self.combat.values(names, aligned=aligned, life=scene.life),)
+            combat_vals = self.combat.values(names, aligned=aligned, life=scene.life)
+            if ui_adj and portal_mask.any() and ui_adj[1] > 0.:
+                merged = combat_vals.copy()
+                merged[portal_mask] = np.clip(ui_adj[0][portal_mask] * (2. * ui_adj[1]), -1., 1.)
+                adjustment = (merged,)
+            else:
+                adjustment = (combat_vals,)
         else:
-            ui_adj = ()
-            if (scene.screen in self.interface.screens and (
-                    scene.screen != "hideout"
-                    or not {"stale_portal", "workbench_modal", "pause_dismiss", "unknown_panel", "chat_open", "bag_unmarked",
-                            "supply_seek_vendor", "supply_empty_tier", "supply_empty_t1",
-                            "atlas_checked"}.isdisjoint(scene.signals))) or (
-                    scene.screen == "field" and ("map_cleared" in scene.signals or "map_overtime" in scene.signals)
-                    and not scene.bars and "boss_visible" not in scene.signals):
-                ids = ((self._name(c), c.duration) if scene.screen == "field" else self._name(c) for c in choices)
-                ui_adj = self.interface.estimate(scene.screen,scene.signals,(t.name for t in scene.targets),ids,life=scene.life)
             nav_adj = ()
             if self.steering.samples and scene.screen in ("field", "hideout", "town") and not scene.bars:
                 steer = scene.waypoint if getattr(scene, "waypoint", None) is not None else scene.offset
@@ -2336,6 +2374,9 @@ class ScoreRun:
                     combat=bool(scene.bars), screen=scene.screen,
                 )
             move_mask = np.array([c.kind == "play" and SteeringValue.move_vector(c.keys) is not None for c in choices], bool)
+            if ui_adj and uncleared_field:
+                portal_vals = np.where(portal_mask, ui_adj[0], 0.).astype(np.float32)
+                ui_adj = (portal_vals, ui_adj[1]) if portal_vals.any() else ()
             if ui_adj and nav_adj:
                 top_w = float(max(ui_adj[1], nav_adj[1]))
                 if top_w > 0.:
