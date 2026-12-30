@@ -25,6 +25,7 @@ from .vision_score_scene import (
     Option,
     _overlay_crop,
     encode_visual_state,
+    map_complete,
     normalize_zone_kind,
     pure_action_groups,
     pure_features,
@@ -183,6 +184,12 @@ class ScoreRun:
         self._stagnant_since = None
         self._stagnant_sig = None
         self._prev_zone_tick_at = 0.0
+        self._last_boss_seen = -100.0
+        self._next_banner_check = 0.0
+        self._ocr_backoff_until = 0.0
+        self._ocr_reader = None
+        self._banner_thread = None
+        self._banner_future_result = None
 
     def _bundled_seed_policy_path(self):
         candidates = [
@@ -272,24 +279,83 @@ class ScoreRun:
             self._reward_net_sync_thread = t
             t.start()
 
-    def _observe_zone_telemetry(self, zone, kind, atlas, deaths, captured):
-        dt = max(0.0, min(5.0, captured - self._prev_zone_tick_at)) if self._prev_zone_tick_at > 0.0 else 0.0
+    def _poll_map_complete_banner(self, frame, captured):
+        if captured < self._next_banner_check or captured < self._ocr_backoff_until:
+            return None
+        if (not isinstance(frame, np.ndarray) or frame.ndim != 3
+                or frame.shape[0] < 226 or frame.shape[1] < 956
+                or frame.size == 0 or int(frame.max()) == 0):
+            self._next_banner_check = captured + 0.9
+            return False
+        if self._banner_future_result is not None:
+            res = bool(self._banner_future_result)
+            self._banner_future_result = None
+            self._next_banner_check = captured + 0.9
+            return res
+        if self._banner_thread is not None and self._banner_thread.is_alive():
+            return None
+        self._next_banner_check = captured + 0.9
+        crop_a = frame[40:226, 250:710].copy()
+        crop_b = frame[8:185, 730:956].copy()
+
+        def _scan():
+            try:
+                if self._ocr_reader is None:
+                    from .poe2_quest_goal_matcher import PersistentWinRtOcr
+                    self._ocr_reader = PersistentWinRtOcr("ko")
+                hit = False
+                for patch in (crop_a, crop_b):
+                    rows = self._ocr_reader.recognize_bgr(patch, upscale=2.0)
+                    if map_complete(r.get("text", "") for r in rows if isinstance(r, dict)):
+                        hit = True
+                        break
+                self._banner_future_result = hit
+            except Exception:
+                self._ocr_backoff_until = captured + 30.0
+                self._banner_future_result = False
+
+        t = threading.Thread(target=_scan, daemon=True, name="banner-telemetry-ocr")
+        self._banner_thread = t
+        t.start()
+        return None
+
+    def _observe_zone_telemetry(self, frame, zone, kind, atlas, deaths, captured):
+        prev_tick = self._prev_zone_tick_at
+        dt = min(2.8, max(0.0, captured - prev_tick)) if prev_tick > 0.0 else 0.0
         self._prev_zone_tick_at = captured
+        same_zone = bool(zone and self.book.zone == zone)
+        if not same_zone:
+            self._last_boss_seen = -100.0
+            self._banner_future_result = None
+        signals = ["pure_telemetry"]
+        boss_grace = False
         if atlas and zone:
-            if zone not in self.book.seen:
-                self.book.seen.add(zone)
-                self.book.play_seconds.setdefault(zone, 0.0)
-                self.book.run_deaths = 0
-            elif not deaths:
-                self.book.play_seconds[zone] = min(1500.0, self.book.play_seconds.get(zone, 0.0) + dt)
+            if (self.book.kind == "hideout" and self.book.zone
+                    and self.book.zone == self.book.private_hub and not deaths):
+                signals.extend(("portal_entry", "activation_entry"))
             if zone not in self.book.cleared:
-                self.book.unfinished = zone
-            self.book.run_deaths += deaths
-        elif kind == "hideout" and zone and not self.book.private_hub:
-            self.book.private_hub = zone
+                self.book.play_seconds.setdefault(zone, 0.0)
+                banner = self._poll_map_complete_banner(frame, captured)
+                if banner is None:
+                    signals.append("not_sampled")
+                elif banner:
+                    signals.append("complete")
+            if isinstance(frame, np.ndarray) and frame.ndim == 3 and frame.shape == (576, 960, 3) and health_bar(frame) is not None:
+                self._last_boss_seen = captured
+            boss_grace = (captured - self._last_boss_seen) <= 15.0
+        elif kind == "hideout" and zone:
+            if not self.book.private_hub:
+                self.book.private_hub = zone
+            if (self.book.zone and self.book.zone != zone
+                    and self.book.kind in ("combat", "field") and not deaths):
+                signals.append("voluntary_return")
+        self.book.observe(zone, kind, atlas, deaths, tuple(signals))
+        if atlas and zone and zone not in self.book.cleared and not deaths:
+            if same_zone and dt > 0.0:
+                self.book.record_time(zone, dt)
+            if not boss_grace and self.book.is_overtime(zone):
+                self.book.mark_overtime(zone)
         self.zone = zone
-        self.book.zone = zone
-        self.book.kind = kind
 
     def _update_stagnation_clock(self, frame, captured):
         if not isinstance(frame, np.ndarray) or frame.ndim != 3:
@@ -339,6 +405,14 @@ class ScoreRun:
 
     def close(self):
         self._closed = True
+        if self._banner_thread is not None and self._banner_thread.is_alive():
+            self._banner_thread.join(timeout=0.5)
+        if self._ocr_reader is not None:
+            try:
+                self._ocr_reader.close()
+            except Exception:
+                pass
+            self._ocr_reader = None
         self.policy.save()
         if self.book.play_seconds:
             self.book.save()
@@ -356,11 +430,11 @@ class ScoreRun:
         elif kind != "death":
             self.dead = False
         previous = self.pending
+        self._observe_zone_telemetry(frame, zone, kind or "other", bool(atlas), deaths_n, captured)
         holding = (previous is not None and zone == previous.zone and not deaths_n
                    and captured - self.ack_time < previous.action.duration)
         if holding:
             return None
-        self._observe_zone_telemetry(zone, kind or "other", bool(atlas), deaths_n, captured)
         controls = bound() if callable(bound) else bound
         zk = normalize_zone_kind(kind)
         choices = pure_options(controls, atlas_bound=bool(atlas_bound), zone_kind=zk)
@@ -396,10 +470,17 @@ class ScoreRun:
             self.rewards.clear()
             self.rewards["reward_net"] = round(float(rn_score), 4) if valid_score else 0.0
             self._audit_counter += 1
+            prev_zone = previous.zone
+            map_play_sec = float(self.book.play_seconds.get(prev_zone, 0.0)) if prev_zone else 0.0
+            map_mean_sec = self.book.mean_duration()
+            map_cleared = bool(prev_zone and prev_zone in self.book.cleared)
+            map_overtime = bool(prev_zone and self.book.is_overtime(prev_zone))
+            in_finished_or_overtime_map = bool(previous.screen == "field" and (map_overtime or map_cleared))
             if (isinstance(frame, np.ndarray) and frame.ndim == 3
                     and (self._audit_counter % 25 == 0
                          or (has_net and math.isfinite(rn_unc) and rn_unc >= 0.45)
-                         or stalled_sec >= 10.0)):
+                         or stalled_sec >= 10.0
+                         or (in_finished_or_overtime_map and self._audit_counter % 5 == 1))):
                 pt = getattr(previous.action, "point", None)
                 pt_list = [float(pt[0]), float(pt[1])] if isinstance(pt, (tuple, list)) and len(pt) >= 2 else None
                 enqueue_audit_sample(
@@ -417,6 +498,10 @@ class ScoreRun:
                         "coord_space": "960x576",
                         "stalled": stalled_sec,
                         "captured": float(previous.captured),
+                        "map_play_seconds": round(map_play_sec, 2),
+                        "map_mean_seconds": round(float(map_mean_sec), 2) if map_mean_sec is not None else None,
+                        "map_overtime": map_overtime,
+                        "map_cleared": map_cleared,
                     },
                 )
                 now_mono = time.monotonic()

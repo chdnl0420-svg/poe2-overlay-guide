@@ -337,12 +337,13 @@ class Expedition:
                             and (not self.unfinished or replacement)):
                         reward["activated"] = self.points["activated"]
                 valid_entry = arrival and confirmed and self.slot_tier==self.desired_tier
+                pure_cycle_entry = bool(arrival and "pure_telemetry" in signals)
                 self.active_tier = self.desired_tier if valid_entry else None
                 self.run_deaths = 0
                 self.slot_tier = None
                 if self.kind == "hideout" and not deaths and not self.unfinished:
                     reward["entered"] = 2.
-                    if valid_entry and self.last_clear in self.cleared and self.last_clear in self.returned:
+                    if (valid_entry or pure_cycle_entry) and self.last_clear in self.cleared and self.last_clear in self.returned:
                         self.cycles += 1
                         self.last_clear = ""
                         reward["cycle"] = 3.

@@ -201,9 +201,10 @@ def test_adding_observation_dimensions_retains_weights_and_old_experiences(tmp_p
         ScorePolicy(tmp_path,9,3,previous_dim=4)
 
 
-def test_zero_score_motion_and_old_distance_records_cannot_steer_the_policy(tmp_path):
+def test_zero_score_motion_and_old_distance_records_cannot_steer_the_policy(tmp_path, monkeypatch):
     from play_runtime.vision_score_run import ScoreRun
     from types import SimpleNamespace
+    monkeypatch.setattr(ScoreRun, "_bundled_seed_policy_path", lambda self: None)
     run=ScoreRun(tmp_path,SimpleNamespace(),"no_distance")
     p=run.policy
     x=np.zeros(p.state_dim,np.float32)

@@ -1,5 +1,5 @@
 {
-  "version": "1.1.503",
-  "release_notes": "플레이 AI의 코드 기반 클릭 후보 추출(OpenCV/OCR 56칸 제한)과 규칙 기반 보상 합산을 전면 제거하고, 전 화면 16×9 좌클릭·Ctrl+클릭·이동·스킬·시장(`/`, `경로석`)·화폐 교환(`1`)을 포함한 384×48 순수 AI 정책과 100% VisionRewardNet 단독 채점으로 전환했습니다.",
-  "notes": "v1.1.503 전 화면 순수 AI 조작 및 100% 채점 AI 단독 채점 전환"
+  "version": "1.1.504",
+  "release_notes": "순수 AI(전 화면 384×48 조작 · 100% VisionRewardNet 단독 채점) 원칙을 그대로 유지한 채, 지도 클리어·귀환·사이클·평균+5분 초과시간 관측 성적표(Expedition.observe/record_time)를 복구하고 장기체류·클리어 감사 샘플 메타데이터(map_play_seconds, map_mean_seconds, map_overtime, map_cleared) 전달을 보강했습니다.",
+  "notes": "v1.1.504 순수 AI 유지 성적표 관측 복구 및 장기체류 감사 메타 전달"
 }

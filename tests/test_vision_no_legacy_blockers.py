@@ -256,7 +256,7 @@ def test_non_combat_whiff_escape_shot_and_duplicate_buff_penalized(tmp_path, mon
         }
         o1 = run.offer(frame, captured=10.0, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls)
         run.ack(o1, True, 10.05)
-        run.offer(frame, captured=11.0, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        run.offer(frame, captured=12.5, zone="MapWhiff:1", kind="combat", atlas=True, deaths=0, bound=controls)
         assert set(run.last_rewards.keys()) == {"reward_net"}
     finally:
         run.close()
@@ -456,7 +456,7 @@ def test_whiff_penalizes_zero_enemy_non_combat_skills_and_exempts_combat(tmp_pat
     try:
         o1 = run.offer(frame, captured=10.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls)
         run.ack(o1, True, 10.05)
-        run.offer(frame, captured=11.0, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls)
+        run.offer(frame, captured=12.5, zone="MapPrep:1", kind="combat", atlas=True, deaths=0, bound=controls)
         assert "whiff" not in run.last_rewards
         assert set(run.last_rewards.keys()) == {"reward_net"}
     finally:

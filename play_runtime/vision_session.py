@@ -5052,6 +5052,14 @@ def _play(
             stack.callback(score_run.close)
             diag.pure_vision_ai = True
             diag.score_snapshot = score_run.snapshot()
+            _placeholder_pol = (0, 0, 0, hashlib.sha256(b"pure_score_run_v1").hexdigest())
+            if (isinstance(expected_snapshot, tuple) and expected_snapshot
+                    and expected_snapshot[0] == _placeholder_pol):
+                refreshed = _score_file_snapshot(root_path)
+                if isinstance(refreshed, tuple) and refreshed:
+                    expected_snapshot = refreshed
+                    if isinstance(refreshed[0], tuple) and len(refreshed[0]) >= 4:
+                        diag.set_model_id(refreshed[0][3])
         last_hud_diag_refresh_mono = -999.0
         currency_counter = _CurrencyCounter() if (practice is True and not preview and _CurrencyCounter is not None) else None
         if currency_counter is not None:

@@ -108,22 +108,23 @@ def test_v11503_score_run_pure_reward_net_only_no_reader_and_migrates_legacy_npz
     run.ack(off0, False, 9.02, reason="rejected")
     assert run._prev_frame is None and run._prev_action_vec is None
 
+    base_updates = run.policy.updates
     off_no_net = run.offer(f1, captured=9.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
     run.ack(off_no_net, True, 9.52)
-    run.offer(f2, captured=10.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
-    assert run.policy.updates == 0
+    run.offer(f2, captured=11.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    assert run.policy.updates == base_updates
 
     run.reward_net = FixedRewardNet()
-    off1 = run.offer(f1, captured=11.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    off1 = run.offer(f1, captured=13.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
     assert off1 is not None and off1.state.shape == (STATE_DIM,)
-    run.ack(off1, True, 11.53)
+    run.ack(off1, True, 13.53)
 
-    off2 = run.offer(f2, captured=12.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    off2 = run.offer(f2, captured=15.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
     assert off2 is not None
     assert set(run.last_rewards.keys()) == {"reward_net"}
     assert run.last_rewards["reward_net"] == pytest.approx(1.25)
     assert run.totals["reward_net"] == pytest.approx(1.25)
-    assert run.policy.updates == 1
+    assert run.policy.updates == base_updates + 1
     run.close()
 
 
