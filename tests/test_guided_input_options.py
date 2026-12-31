@@ -312,6 +312,41 @@ def test_mode_reading_requires_input_method_and_separates_keyboard_icon(monkeypa
     assert _mode(frame,(250,100,210,41),reader) is None
 
 
+def test_reuse_ocr_only_for_identical_region_and_scale_and_current_request():
+    from play_runtime.input_options import OptionReader
+    import numpy as np
+    impl=Mock()
+    impl.recognize_bgr.side_effect=lambda f,s:[dict(text=str(f.sum()))]
+    reader=OptionReader(impl)
+    a=np.zeros((30,100,3),np.uint8)
+    assert reader.recognize_bgr(a,2.)==reader.recognize_bgr(a.copy(),2.)
+    assert impl.recognize_bgr.call_count==1
+    a[13,41,1]=1
+    assert reader.recognize_bgr(a,2.)[0]["text"]=="1"
+    reader.recognize_bgr(a,3.)
+    assert impl.recognize_bgr.call_count==3
+    OptionReader(impl).recognize_bgr(a,3.)
+    assert impl.recognize_bgr.call_count==4
+
+
+def test_reuse_header_only_when_all_detector_pixels_match(monkeypatch):
+    from play_runtime import input_options as options
+    import numpy as np
+    hits=Mock(return_value=(100,15,162,44))
+    monkeypatch.setattr(options, "settings_header", hits)
+    frame=np.zeros((1351,811,3), np.uint8)
+    reader=options.OptionReader(Mock())
+    reader.header(frame)
+    frame[500,40,1]=1
+    reader.header(frame)
+    assert hits.call_count==1
+    frame[250,710,2]=1
+    reader.header(frame)
+    assert hits.call_count==2
+    reader.header(frame[:900])
+    assert hits.call_count==3
+
+
 def test_recovery_can_only_return_unsaved_input_mode_to_current_disk_mode(monkeypatch):
     import numpy as np
     from play_runtime import input_options as setup

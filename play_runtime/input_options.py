@@ -95,9 +95,14 @@ def request(page, args):
     previous = getattr(page, "_wasd_flow", None)
     page._wasd_flow = None
     if step in ("wasd","apply","restore_mouse"):
-        if (not previous or not next_step(step, previous, target, tick, config_digest(), time.monotonic())
-                or demo._foreground_game() != target):
-            return {"error": "같은 게임에서 확인한 이전 입력 단계가 필요합니다."}
+        if not previous:
+            return {"error": "완료된 이전 단계가 없습니다."}
+        if previous["target"] != target or demo._foreground_game() != target:
+            return {"error": "이전 단계의 게임 창이 맨 앞에 있지 않습니다."}
+        if previous["tick"] != tick:
+            return {"error": "이전 단계의 마우스 해제 이후 사용자의 입력 시각이 바뀌었습니다."}
+        if not next_step(step, previous, target, tick, config_digest(), time.monotonic()):
+            return {"error": "설정, 요청 순서 또는 이전 단계의 유효시간이 달라졌습니다."}
     page._reset_cancel()
     page._input_result = dict(step=step, request_id=rid, state="checking", issued_at=issued)
     cancel = page._cancel
@@ -169,8 +174,38 @@ def settings_header(frame):
     return info.boxes["options"]
 
 
+class OptionReader:
+    def __init__(self, reader):
+        self.reader = reader
+        self.regions = {}
+        self.banner = None
+        self.title = None
+
+    def recognize_bgr(self, image, scale):
+        key = (image.shape, image.dtype, scale, image.tobytes())
+        if key not in self.regions:
+            result = self.reader.recognize_bgr(image, scale)
+            if not result:
+                return []
+            self.regions[key] = result
+        return self.regions[key]
+
+    def header(self, frame):
+        height = max(120, round(frame.shape[0] * .19))
+        key = (frame.shape, frame.dtype, frame[:height].tobytes())
+        if self.banner != key or self.title is None:
+            self.title = settings_header(frame)
+            self.banner = key
+        return self.title
+
+    def close(self):
+        self.regions.clear()
+        self.banner = None
+        self.reader.close()
+
+
 def locate_tab(frame, reader):
-    title = settings_header(frame)
+    title = reader.header(frame) if isinstance(reader, OptionReader) else settings_header(frame)
     if not title:
         return None
     x,y,w,h = title
@@ -314,7 +349,7 @@ def _mode(frame, field, reader):
 
 
 def setting_control(frame, reader, step, previous, pending):
-    title = settings_header(frame)
+    title = reader.header(frame) if isinstance(reader, OptionReader) else settings_header(frame)
     if not title:
         return None
     observed = _footer_and_selector(frame,title,reader)
@@ -430,11 +465,16 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
         conflicts = (PAUSE_FLAG, controller.ROOT / "resume_play.flag", controller.ROOT / "panel_hold.flag",
                      controller.ROOT / "guided_release_failed.flag")
         def guard():
-            if (cancel.is_set() or demo.physical_esc_triggered() or not -.5 <= time.time() - issued < 6
-                    or tick is None or demo._last_input_tick() != tick
-                    or any(path.exists() for path in conflicts) or not demo._target(target)
-                    or demo._client(target[0]) != rect or config.read_text(encoding="utf-8-sig") != text):
-                raise RuntimeError("중지, 초점 또는 설정 변경으로 입력을 취소했습니다.")
+            if cancel.is_set() or demo.physical_esc_triggered() or any(path.exists() for path in conflicts):
+                raise RuntimeError("중지 신호로 옵션 입력을 취소했습니다.")
+            if not -.5 <= time.time() - issued < 6:
+                raise RuntimeError("옵션 요청이 만료됐습니다.")
+            if tick is None or demo._last_input_tick() != tick:
+                raise RuntimeError("옵션 작업 도중 입력 시각이 바뀌었습니다.")
+            if not demo._target(target) or demo._client(target[0]) != rect:
+                raise RuntimeError("옵션 작업 도중 게임 창이 바뀌었습니다.")
+            if config.read_text(encoding="utf-8-sig") != text:
+                raise RuntimeError("옵션 작업 도중 게임 설정이 바뀌었습니다.")
             vs._hands_off()
             vs._require_idle_keyboard()
         guard()
@@ -509,7 +549,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
             return "옵션 열기 입력을 보냈습니다."
         if step in ("input", "selector", "wasd", "apply", "close", "restore_selector", "restore_mouse"):
             from .poe2_quest_goal_matcher import PersistentWinRtOcr
-            reader = PersistentWinRtOcr("ko")
+            reader = OptionReader(PersistentWinRtOcr("ko"))
             reader.recognize_bgr(np.zeros((64, 96, 3), np.uint8), 1.)
             receipt = click_tab(observe, send)
             if step in ("selector", "wasd", "restore_selector"):
