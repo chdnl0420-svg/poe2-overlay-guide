@@ -235,6 +235,27 @@ def hover_verified(previous, pixels, point, cursor, idle):
             and idle>=3. and np.array_equal(pixels,previous["surface"]))
 
 
+def settled_hover(previous, first, latest, point, cursor, local, idle):
+    if not hover_verified(dict(previous, surface=first), latest, point, cursor, idle):
+        return False
+    if first.shape != previous["surface"].shape:
+        return False
+    x,y,w,h = previous["field"]
+    top, bottom = y+h-1, y+3*h
+    if not local or local != previous["local"] or not (x < local[0] < x+w and top < local[1] < bottom):
+        return False
+    changed = cv2.absdiff(first,previous["surface"]).max(axis=2)
+    field = np.s_[y:top,x:x+w]
+    if np.any(changed[field]):
+        before, after = previous["surface"][field], first[field]
+        if (np.count_nonzero(changed[field]) < .5 * changed[field].size or before.std() < 8
+                or after.std() < 8 or cv2.matchTemplate(before,after,cv2.TM_CCOEFF_NORMED)[0,0] < .98):
+            return False
+        changed[field] = 0
+    changed[top:bottom,x:x+w] = 0
+    return not np.any(changed)
+
+
 def choose_pointed(observe, cursor, expected, send):
     point, stamp = observe()
     if not point or point != expected or point != cursor():
@@ -494,16 +515,27 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
         if step == "check_wasd":
             from .poe2_quest_goal_matcher import PersistentWinRtOcr
             reader = OptionReader(PersistentWinRtOcr("ko"))
-            raw, _, _ = game_frames.current_client_frame(target=target, after=time.monotonic())
+            source = game_frames.GameFrames(lambda: target[0] if demo._target(target) else 0,
+                                           itertools.count(1).__next__, True).start()
+            raw, _, stamp = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
             pixels = option_surface(raw)
             point = setting_control(pixels,reader,step,previous,{})
             absolute = (rect[0]+point[0],rect[1]+point[1]) if point else None
-            if not hover_verified(previous,pixels,absolute,game_frames._cursor(),vs._desktop_idle_seconds()):
-                raise RuntimeError("이동 후 정지 상태와 동일한 입력 방식 목록을 확인하지 못했습니다.")
+            fresh, _, latest = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
+            cursor = game_frames._cursor()
+            idle = vs._desktop_idle_seconds()
+            if not point:
+                raise RuntimeError("입력 방식 목록에서 현재 WASD 글자를 다시 확인하지 못했습니다.")
+            if absolute != previous["point"] or cursor != absolute:
+                raise RuntimeError("WASD 위치 또는 커서가 이동했습니다.")
+            if idle < 3:
+                raise RuntimeError("입력 장치가 3초간 정지하지 않았습니다.")
+            if not stamp < latest or not settled_hover(previous,pixels,option_surface(fresh),absolute,cursor,point,idle):
+                raise RuntimeError("입력 방식 이외의 화면이 달라졌거나 목록이 아직 바뀌고 있습니다.")
             guard()
             if demo._flags(_stop_flags()) != baseline:
                 raise RuntimeError("중지 상태가 달라졌습니다.")
-            return dict(previous, step=step, tick=tick)
+            return dict(previous, step=step, tick=tick, surface=pixels)
         session = controller.Session(queue.Queue())
         session.guided_only = True
         session.input_option_step = step
@@ -590,7 +622,8 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
                 guard()
                 if point != again or point != game_frames._cursor():
                     raise RuntimeError("커서가 WASD 항목 위에 있지 않습니다.")
-                return dict(previous,step=step,point=point,surface=pending["surface"])
+                return dict(previous,step=step,point=point,local=(point[0]-rect[0],point[1]-rect[1]),
+                            surface=pending["surface"])
             if step == "wasd":
                 receipt = choose_pointed(observe,game_frames._cursor,previous["point"],send)
             else:

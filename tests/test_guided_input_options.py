@@ -446,6 +446,31 @@ def test_hover_recheck_needs_identical_clean_menu_same_cursor_and_idle():
     assert not hover_verified(prior,changed,(199,142),(199,142),4.)
 
 
+def test_settled_hover_must_match_over_two_frames_and_reject_outside_changes():
+    from play_runtime.input_options import settled_hover
+    import numpy as np
+    first=np.zeros((576,346,3),np.uint8)
+    current=first.copy()
+    current[115:148,162:289]=32
+    prior=dict(step="point_wasd",point=(199,142),local=(199,142),surface=first,field=(160,90,130,25))
+    point=(199,142)
+    assert settled_hover(prior,current,current.copy(),point,point,point,4.)
+    assert not settled_hover(prior,current,first,point,point,point,4.)
+    assert not settled_hover(prior,current,current,point,point,(198,142),4.)
+    assert not settled_hover(prior,current,current,point,point,point,1.)
+    for x,y in [(40,10),(130,129),(200,104),(200,195),(210,419)]:
+        changed=current.copy()
+        changed[y,x]=1
+        assert not settled_hover(prior,changed,changed,point,point,point,5.)
+    before=first.copy()
+    before[95:107,175:220]=165
+    after=before.copy()
+    after[90:114,160:290]+=5
+    assert settled_hover(dict(prior,surface=before),after,after.copy(),point,point,point,5.)
+    after[95:107,175:220]=9
+    assert not settled_hover(dict(prior,surface=before),after,after.copy(),point,point,point,5.)
+
+
 def test_wasd_click_never_moves_cursor_or_follows_a_changed_target():
     from play_runtime.input_options import choose_pointed
     first=(345,216)
