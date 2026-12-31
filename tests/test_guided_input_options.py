@@ -16,6 +16,7 @@ def test_open_uses_only_unambiguous_options_binding():
 
 def test_settings_method_is_one_shot_and_requires_confirmed_fresh_intent(monkeypatch):
     from play_runtime import input_options
+    monkeypatch.setattr(input_options, "game_identity", lambda: (112,234,44000.))
     fake = SimpleNamespace(_job=None, _closing=False, _recording=False, _cancel=Mock(), block_play=lambda:False,
                            _consume_mcp_request=Mock(return_value=True), _launch=Mock(), _reset_cancel=Mock())
     payload = dict(confirmed=True, request_id="a"*32, step="open", issued_at=time.time())
@@ -89,3 +90,69 @@ def test_stop_appearing_at_claim_is_preserved(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         setup.prepare_flags((f,), initial)
     assert f.read_bytes() == b"EMERGENCY"
+
+
+def test_guide_can_return_focus_only_to_the_original_poe2_target(monkeypatch):
+    from play_runtime import input_options as options, vision_session as vs, controller
+    import threading
+    target = (112, 234, 44000.)
+    current = [None]
+    foreground = [False]
+    monkeypatch.setattr(options.demo, "_foreground_game", lambda: current[0])
+    monkeypatch.setattr(options.demo, "physical_esc_triggered", lambda: False)
+    monkeypatch.setattr(options.demo, "_last_input_tick", lambda: 91)
+    monkeypatch.setattr(vs, "_guide_foreground", lambda: foreground[0])
+    monkeypatch.setattr(vs, "_desktop_idle_seconds", lambda: 6.)
+    monkeypatch.setattr(controller, "game_target", lambda:target[:2])
+    focus = Mock(return_value=True)
+    monkeypatch.setattr(vs, "_activate_game", focus)
+    cancel = threading.Event()
+    assert not options.ensure_foreground(target, cancel, 91)
+    focus.assert_not_called()
+    foreground[0] = True
+    assert not options.ensure_foreground(target, cancel, 90)
+    cancel.set()
+    assert not options.ensure_foreground(target, cancel, 91)
+    cancel.clear()
+    focus.assert_not_called()
+    focus.side_effect = lambda *a, **kw: current.__setitem__(0,target) or True
+    assert options.ensure_foreground(target, cancel, 91)
+    focus.assert_called_once()
+    assert options.ensure_foreground(target, cancel, 91)
+    assert not options.ensure_foreground((112,234,44001.), cancel, 91)
+    focus.assert_called_once()
+
+
+def test_focus_only_has_no_settings_key_or_mouse_dispatch(monkeypatch):
+    from play_runtime import input_options as options, controller
+    import threading
+    target = (112, 234, 44000.)
+    start = Mock()
+    monkeypatch.setattr(controller, "Session", start)
+    monkeypatch.setattr(options, "ensure_foreground", lambda *a:True)
+    before = options.demo._flags((controller.bot.STOP_FLAG,))
+    options.run_step("focus", threading.Event(), time.time(), 10, target, options.demo._flags(options._stop_flags()))
+    start.assert_not_called()
+    assert options.demo._flags((controller.bot.STOP_FLAG,)) == before
+
+
+def test_stop_between_acceptance_and_option_job_does_not_get_retired(tmp_path, monkeypatch):
+    from play_runtime import input_options as options, controller
+    import threading
+    pending = []
+    target = (112, 234, 44000.)
+    page = SimpleNamespace(_job=None, _closing=False, _recording=False, _cancel=threading.Event(),
+        block_play=lambda:False, _consume_mcp_request=lambda _:True, _reset_cancel=lambda:None,
+        _launch=lambda job, fn: pending.append(fn))
+    monkeypatch.setattr(options, "game_identity", lambda: target)
+    monkeypatch.setattr(options.demo, "_last_input_tick", lambda: 88)
+    focus = Mock(return_value=False)
+    monkeypatch.setattr(options, "ensure_foreground", focus)
+    monkeypatch.setattr(controller.bot, "STOP_FLAG", tmp_path / "stop.flag")
+    payload=dict(step="open", request_id="f"*32, confirmed=True, issued_at=time.time())
+    assert options.request(page, payload)["accepted"]
+    controller.bot.STOP_FLAG.touch()
+    with pytest.raises(RuntimeError):
+        pending.pop()()
+    focus.assert_not_called()
+    assert controller.bot.STOP_FLAG.exists()

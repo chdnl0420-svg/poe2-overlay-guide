@@ -36,7 +36,35 @@ def status(page):
                 last=getattr(page, "_input_result", None))
 
 
+def game_identity():
+    from . import controller
+    game = controller.game_target()
+    if game:
+        return (*game, controller.psutil.Process(game[1]).create_time())
+
+
+def ensure_foreground(target, cancel, tick):
+    from . import controller, vision_session as vs
+    if (not target or cancel.is_set() or demo.physical_esc_triggered()
+            or tick is None or demo._last_input_tick() != tick):
+        return False
+    current = demo._foreground_game()
+    if current:
+        return current == target
+    if not vs._guide_foreground() or vs._desktop_idle_seconds() < 3 or controller.game_target() != target[:2]:
+        return False
+    return (demo._last_input_tick() == tick and vs._guide_foreground() and vs._activate_game(controller, target, cancel=cancel)
+            and demo._foreground_game() == target and not cancel.is_set() and demo._last_input_tick() == tick)
+
+
+def _stop_flags():
+    from . import vision_io_core as bot
+    return bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG
+
+
 def request(page, args):
+    baseline = demo._flags(_stop_flags())
+    tick = demo._last_input_tick()
     if not isinstance(args, dict) or set(args) != {"confirmed", "request_id", "issued_at", "step"}:
         return {"error": "잘못된 옵션 변경 요청입니다."}
     rid, issued, step = args["request_id"], args["issued_at"], args["step"]
@@ -46,13 +74,17 @@ def request(page, args):
         return {"error": "승인된 최신 설정 변경 요청만 허용합니다."}
     if page._closing or page._job or page._recording or page.block_play():
         return {"error": "다른 작업과 설정 변경을 동시에 진행할 수 없습니다."}
+    if any(item and (item[2] or item[1] >= issued * 1.e9) for item in baseline):
+        return {"error": "새 중지 요청이 있습니다."}
     if not page._consume_mcp_request(rid):
         return {"error": "이미 처리된 설정 변경 요청입니다."}
+    target = game_identity()
+    if target is None:
+        return {"error": "게임 창을 찾지 못했습니다."}
     page._reset_cancel()
     page._input_result = dict(step=step, request_id=rid, state="checking", issued_at=issued)
-    tick = demo._last_input_tick()
     cancel = page._cancel
-    page._launch("input_options", lambda: run_step(step, cancel, issued, tick))
+    page._launch("input_options", lambda: run_step(step, cancel, issued, tick, target, baseline))
     return {"accepted": True, "step": step, "request_id": rid}
 
 
@@ -88,7 +120,7 @@ def can_open(image):
             and not _confirmation_visible(small) and not _covered_world(small) and not _is_inventory_panel_open(small))
 
 
-def run_step(step, cancel, issued, tick):
+def run_step(step, cancel, issued, tick, target, baseline):
     from . import controller, vision_session as vs
     from .vision_io_core import WORKER_FILE, PAUSE_FLAG
     if not vs._lock.acquire(blocking=False):
@@ -96,13 +128,17 @@ def run_step(step, cancel, issued, tick):
     source = session = None
     bot = controller.bot
     try:
-        target = demo._foreground_game()
-        if not target or game_frames.GameFrames.current or WORKER_FILE.exists():
+        if (demo._flags(_stop_flags()) != baseline or PAUSE_FLAG.exists()
+                or game_frames.GameFrames.current or WORKER_FILE.exists() or step not in guide_control.WASD_STEPS
+                or not -.5 <= time.time() - issued < 4. or not ensure_foreground(target, cancel, tick)
+                or demo._flags(_stop_flags()) != baseline):
             raise RuntimeError("가이드 입력이 없는 상태에서 게임 창이 맨 앞에 있어야 합니다.")
+        if step == "focus":
+            return "POE2가 맨 앞에 있습니다."
         rect = demo._client(target[0])
         config = vs._config_path(skill_bar)
         text = config.read_text(encoding="utf-8-sig")
-        if options_key(text) != "O" or step not in guide_control.WASD_STEPS:
+        if options_key(text) != "O":
             raise RuntimeError("게임의 옵션 키를 확인하지 못했습니다.")
         conflicts = (PAUSE_FLAG, controller.ROOT / "resume_play.flag", controller.ROOT / "panel_hold.flag",
                      controller.ROOT / "guided_release_failed.flag")
@@ -119,7 +155,8 @@ def run_step(step, cancel, issued, tick):
         session.guided_only = True
         session.input_option_step = step
         session.approved_binding_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        baseline = demo._flags(session.flags)
+        if demo._flags(session.flags) != baseline:
+            raise RuntimeError("중지 신호가 변경되었습니다.")
         watcher = threading.Thread(target=session.watch_escape, daemon=True)
         watcher.start()
         if not session.start_worker(*target[:2]):
