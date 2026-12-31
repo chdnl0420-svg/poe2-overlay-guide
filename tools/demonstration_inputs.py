@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from bisect import bisect_right
+from dataclasses import replace
 import hashlib
 import json
 from itertools import product
@@ -8,6 +9,7 @@ import re
 
 from play_runtime.vision_reward_net import ZONE_KINDS, build_img_in, build_vec_in
 from play_runtime.demo_observation import PROGRESS_FIELDS, policy_context
+from play_runtime import vision_score_scene
 from play_runtime.vision_score_scene import Option, _KEYS, encode_visual_state, pure_features, reward_net_action_vec
 from tools.align_v265_outcomes import frame_snapshot, possible_policy_context, reward_interval, shared_snapshot
 
@@ -18,6 +20,26 @@ def _point(row):
             or not all(type(value) in (int, float) and 0 <= value < 1 for value in cursor)):
         return None
     return (min(959, round(cursor[0] * 960)), min(575, round(cursor[1] * 576)))
+
+
+def verified_socket_source(frame,point):
+    from ui_header_detector import detect_ui_headers
+    if (not point or "world" not in detect_ui_headers(frame).visible_panels or
+            not vision_score_scene._is_inventory_panel_open(frame)):
+        return False
+    reader=vision_score_scene.Reader()
+    try:
+        reader.bind(frame,frame,0.)
+        scene=reader.read(frame,"hideout","",point,False,False,private_hub=True)
+        if scene is None or scene.screen!="atlas":
+            return False
+        scene=replace(scene,frame=frame,transfer_points=reader.transfer_permits(scene,point),
+                      inventory_left=vision_score_scene.inventory_boundary(frame.shape[1],frame.shape[0]))
+        allowed=[option for option in vision_score_scene.guided_options(scene,()) if option.kind=="transfer"
+                 and option.label=="stone" and max(abs(a-b)for a,b in zip(option.point,point))<8]
+        return len(allowed)==1
+    finally:
+        reader.close()
 
 
 def _observed_input(window, event_rows, event_times):
@@ -135,6 +157,14 @@ def reviewed_demonstrations(session, reviews, net):
             counts["duplicate_input"] += 1
             continue
         decisions[event_id] = decision
+        if opt.kind=="transfer":
+            if not verified_socket_source(before,opt.point):
+                counts["unverified_storage"] += 1
+                continue
+            opt=replace(opt,label="stone")
+        if vision_score_scene.verified_panel_score(opt,before,after,None):
+            counts["unverified_storage"] += 1
+            continue
         zone_kind, recorded = policy_context(window[0], session.name, before_bytes)
         possible_zones = (zone_kind,) if zone_kind else ZONE_KINDS
         possible = [(recorded[field],) if field in recorded else (False, True) for field in PROGRESS_FIELDS]

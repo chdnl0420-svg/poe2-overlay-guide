@@ -238,13 +238,94 @@ def test_bag_hover_is_not_a_transfer_permit_and_no_equipment_can_be_a_stone():
         assert not any(c.kind == "transfer" for c in guided_options(replace(verified, signals=signals), ()))
 
 
-def test_stash_withdrawal_requires_personal_stock_and_current_item():
+def test_stash_withdrawal_requires_personal_stock_and_current_item(monkeypatch):
     from dataclasses import replace
+    from play_runtime import vision_score_scene as scene_module
     point = (188, 205)
     scene = Scene("stash", (Target("stone", point),), signals=("personal", "stock"), transfer_points=(point,))
+    assert not any(c.kind == "transfer" for c in guided_options(scene, ()))
+    scene = replace(scene, frame=np.zeros((576,960,3),np.uint8))
+    assert not any(c.kind == "transfer" for c in guided_options(scene, ()))
+    monkeypatch.setattr(scene_module,"personal_stash_visible",lambda frame:True)
     assert any(c.kind == "transfer" for c in guided_options(scene, ()))
-    for changed in (replace(scene, signals=("non_personal_stash",)), replace(scene, transfer_points=())):
+    for changed in (replace(scene, signals=("non_personal_stash",)), replace(scene, transfer_points=()),
+                    replace(scene,signals=("personal","stock","non_personal_stash"))):
         assert not any(c.kind == "transfer" for c in guided_options(changed, ()))
+
+
+def test_stash_click_requires_two_positioned_stable_views_after_pointer_motion():
+    from dataclasses import replace
+    from play_runtime.vision_session import _score_ui
+    p = (330, 220)
+    frame = np.random.default_rng(1).integers(0,70,(576,960,3),np.uint8)
+    stable = Scene("hideout",(Target("stash",p),),frame=frame,cursor=p,inventory_closed=True)
+    first = replace(stable,cursor=(30,30))
+    goal = Option("click", point=p, label="stash")
+    offer = SimpleNamespace(action=goal,screen="hideout")
+    def run(second,third):
+        events=[]
+        views=iter((first,second,third))
+        ok=_score_ui(offer,{"client":(0,0,960,576)},lambda:next(views),
+                     lambda op,args:events.append(op) or {"ok":True})
+        return ok,events
+    assert run(stable,stable)==(True,["mouse_curve","click"])
+    for stale in (first,replace(stable,cursor=None),replace(stable,frame=None),replace(stable,targets=()),
+                  replace(stable,frame=np.roll(frame,8,axis=1)),replace(stable,screen="stash")):
+        assert run(stable,stale)==(False,["mouse_curve"])
+
+
+def test_wrong_ownership_cannot_be_relabelled_as_a_generic_world_click(monkeypatch):
+    from play_runtime import vision_score_scene as module
+    before=np.zeros((576,960,3),np.uint8)
+    after=before.copy()
+    after[0,0]=1
+    monkeypatch.setattr(module,"paired_storage_panels",lambda f:bool(f[0,0,0]))
+    monkeypatch.setattr(module,"personal_stash_visible",lambda f:False)
+    for label in ("","stash","device"):
+        assert module.verified_panel_score(Option("click",point=(185,166),label=label),before,after,2.)
+    assert not module.verified_panel_score(Option("click",point=(185,166),label="device"),before,before,2.)
+
+
+def test_storage_action_cannot_earn_credit_from_transfer_keystroke_alone(monkeypatch):
+    from play_runtime import vision_score_scene as module
+    image=np.zeros((576,960,3),np.uint8)
+    for name in ("", "stone"):
+        action=Option("transfer",point=(668,338),label=name)
+        assert module.verified_panel_score(action,image,image,2.)
+    monkeypatch.setattr(module,"paired_storage_panels",lambda f:True)
+    monkeypatch.setattr(module,"personal_stash_visible",lambda f:True)
+    assert module.verified_panel_score(action,image,image,1.)
+    assert not module.verified_panel_score(action,image,image,1.,supply_verified=True)
+    monkeypatch.setattr(module,"personal_stash_visible",lambda f:False)
+    assert module.verified_panel_score(action,image,image,1.,supply_verified=True)
+
+
+@pytest.mark.parametrize("visible,score,should_train",[(False,2.,False),(True,-.1,False),(True,1.5,True)])
+def test_visual_reward_cannot_train_on_wrong_stash_or_wrong_sign(tmp_path,monkeypatch,visible,score,should_train):
+    from play_runtime import vision_score_scene as module
+    from play_runtime.vision_score_run import ScoreRun
+    from unittest.mock import Mock
+    run = ScoreRun(tmp_path)
+    try:
+        frame = np.zeros((576,960,3),np.uint8)
+        hub = "HideoutShrine:1"
+        run.reward_net = SimpleNamespace(predict=lambda *a:(score,.1,np.zeros(64,np.float32)))
+        monkeypatch.setattr(run,"_maybe_hot_reload_reward_net",lambda:None)
+        monkeypatch.setattr(run,"_queue_audit",Mock())
+        monkeypatch.setattr(run.policy,"update",Mock())
+        monkeypatch.setattr(run.policy,"choose",lambda state,acts:len(acts)-1)
+        before=Scene("hideout",(Target("stash",(386,200)),),inventory_closed=True)
+        pick=run.offer(frame,zone=hub,kind="hideout",scene=before,captured=10.,bound={})
+        assert pick.action.label=="stash"
+        run.ack(pick,True,10.01)
+        after=frame.copy()
+        after[0,0]=1
+        monkeypatch.setattr(module,"personal_stash_visible",lambda im:visible and bool(im[0,0,0]))
+        run.offer(after,zone=hub,kind="hideout",scene=Scene("stash",signals=("personal",),frame=after),captured=11.,bound={})
+        assert run.policy.update.called == should_train
+        assert run.last_rewards["reward_net"]==(score if should_train else 0.)
+    finally:
+        run.close()
 
 
 def test_blacked_out_capture_never_offers_movement(tmp_path):

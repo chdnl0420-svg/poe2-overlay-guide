@@ -109,6 +109,8 @@ def reward_interval(net, image, vectors, *, require_consistent_sign=True):
 
 def prepare(audits, root, reward_path, directory, *, demonstrations=()):
     from tools.archived_outcomes import verified_archived_vectors
+    from tools.demonstration_inputs import verified_socket_source
+    from play_runtime.vision_score_scene import verified_panel_score
     reward_copy = directory / "reward_net_snapshot.npz"
     reward_copy.write_bytes(shared_snapshot(reward_path))
     net = VisionRewardNet.load(reward_copy)
@@ -160,6 +162,10 @@ def prepare(audits, root, reward_path, directory, *, demonstrations=()):
         if archive is None:
             skipped += 1
             continue
+        if (opt.kind == "click" and not opt.label) or (
+                opt.kind == "transfer" and (opt.label != "stone" or not verified_socket_source(before,opt.point))):
+            skipped += 1
+            continue
         vec, alternatives = archive
         if len(alternatives) > 1:
             source = "archived_unknown_telemetry"
@@ -172,6 +178,9 @@ def prepare(audits, root, reward_path, directory, *, demonstrations=()):
         if bounds is None:
             skipped += 1
             ambiguous += 1
+            continue
+        if verified_panel_score(opt, before, after, bounds[0]):
+            skipped += 1
             continue
         seen.add(key)
         sources[source] = sources.get(source, 0) + 1

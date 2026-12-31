@@ -4418,7 +4418,7 @@ def _guided_command_matches(choice, command, params, rect, bindings, sent=()):
 
 
 def _score_ui(offer, shot, view, send, *, frames=None):
-    from .vision_score_scene import guided_action_present
+    from .vision_score_scene import guided_action_present, stable_interaction
 
     action = offer.action
     if action.kind not in ("click", "hover", "transfer") or not action.label or not action.point:
@@ -4432,8 +4432,13 @@ def _score_ui(offer, shot, view, send, *, frames=None):
         return False
     if action.kind == "hover":
         return True
-    if not guided_action_present(action, offer.screen, view(), ()):
+    current = view()
+    if not guided_action_present(action, offer.screen, current, ()):
         return False
+    if action.label=="stash":
+        latest = view()
+        if not guided_action_present(action, offer.screen, latest, ()) or not stable_interaction(current,latest,action.point):
+            return False
     params = dict(x=x, y=y, button="left", holdMs=40, aimed=True)
     if action.kind == "transfer":
         params["ctrl"] = True

@@ -17,6 +17,18 @@ def input_identity(session):
             for name in ("manifest", "events")}
 
 
+@pytest.mark.parametrize("actions", [("mouse_left",),("ctrl","mouse_left")])
+def test_reviewed_examples_do_not_trust_a_positive_note_for_unverified_storage(tmp_path,monkeypatch,actions):
+    from play_runtime import vision_score_scene
+    session, records, _, review=demo(tmp_path,actions)
+    reviewed=tmp_path/"review.jsonl"
+    write_rows(reviewed,[review])
+    monkeypatch.setattr(vision_score_scene,"paired_storage_panels",lambda f:True)
+    monkeypatch.setattr(vision_score_scene,"personal_stash_visible",lambda f:False)
+    examples, counts=reviewed_demonstrations(session,reviewed,FixedRewardNet())
+    assert not examples and counts["unverified_storage"]==1
+
+
 class FixedRewardNet:
     def __init__(self, base=.37):
         self.base = base
@@ -53,8 +65,11 @@ def demo(tmp_path, actions=("mouse_left",), same=False):
 
 @pytest.mark.parametrize("actions,kind", [(("mouse_left",), "click"), (("ctrl", "mouse_left"), "transfer"),
                                           (("move_up", "move_left"), "play")])
-def test_verified_outcome_preserves_input_duration_position_and_source(tmp_path, actions, kind):
+def test_verified_outcome_preserves_input_duration_position_and_source(tmp_path, actions, kind, monkeypatch):
     from play_runtime.vision_score_scene import Option, pure_features
+    if kind=="transfer":
+        monkeypatch.setattr("tools.demonstration_inputs.verified_socket_source",lambda frame,point:point==(327,263))
+        monkeypatch.setattr("play_runtime.vision_score_scene.verified_socket_change",lambda a,b:True)
     session, rows, _, review = demo(tmp_path, actions)
     reviewed = tmp_path / "review.jsonl"
     write_rows(reviewed, [review])
@@ -71,6 +86,19 @@ def test_verified_outcome_preserves_input_duration_position_and_source(tmp_path,
     np.testing.assert_array_equal(action, pure_features(before, (opt,), prev_frame=prev)[0])
     assert state.shape == (1440,) and reward == pytest.approx((.37, .47))
     assert net.calls == 16
+
+
+@pytest.mark.parametrize("source,changed", [(False,False),(False,True),(True,False)])
+def test_demo_transfer_needs_a_valid_source_and_slot_change_even_without_stash(tmp_path,monkeypatch,source,changed):
+    session,_,_,review=demo(tmp_path,actions=("ctrl","mouse_left"))
+    reviewed=tmp_path/"review.jsonl"
+    write_rows(reviewed,[review])
+    monkeypatch.setattr("play_runtime.vision_score_scene.paired_storage_panels",lambda f:False)
+    monkeypatch.setattr("play_runtime.vision_score_scene.verified_socket_change",lambda a,b:changed)
+    monkeypatch.setattr("tools.demonstration_inputs.verified_socket_source",lambda a,b:source,raising=False)
+    net=FixedRewardNet()
+    examples,counts=reviewed_demonstrations(session,reviewed,net)
+    assert examples==[] and counts["unverified_storage"]==1 and net.calls==0
 
 
 @pytest.mark.parametrize("cause", ["unreviewed", "unknown", "stale_frame", "missing_edge", "second_input",

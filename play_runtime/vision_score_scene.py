@@ -691,6 +691,11 @@ def guided_options(scene, bound, *, atlas_bound=False):
             or _confirmation_visible(scene.frame)):
         return [wait]
     world = scene.screen in _WORLD_SCREENS
+    if scene.screen == "stash" and ("personal" not in scene.signals
+            or not set(scene.signals).isdisjoint(("non_personal_stash", "inventory_only", "covered"))
+            or not personal_stash_visible(scene.frame)):
+        return [wait] + [action for action in options(scene, (), click_durations=(.58,))
+                         if action.kind=="click" and action.label=="close" and _guided_pointer(scene,action)]
     if world and (not scene.inventory_closed or _is_inventory_panel_open(scene.frame)
                   or (scene.frame is not None and _covered_world(scene.frame))):
         return [wait]
@@ -1499,6 +1504,83 @@ def _stash_close(frame):
             if np.count_nonzero(patch[:,:,2] - patch[:,:,1] > 60) >= 18:
                 return point
     return None
+
+
+def paired_storage_panels(frame):
+    if not isinstance(frame,np.ndarray) or frame.shape!=(576,960,3) or frame.dtype!=np.uint8:
+        return False
+    return bool(_stash_close(frame) and _close_button(frame,(929,23,953,54)) and _is_inventory_panel_open(frame))
+
+
+def personal_stash_visible(frame):
+    from ui_header_detector import detect_ui_headers
+    if not paired_storage_panels(frame):
+        return False
+    close = _stash_close(frame)
+    if not close or not stash_border_only(frame,close) or _confirmation_visible(frame):
+        return False
+    headers = detect_ui_headers(frame)
+    if "stash" not in headers.visible_panels or headers.visible_panels - {"stash","inventory"}:
+        return False
+    x,y,w,h = headers.boxes["stash"]
+    return (0 < x < close[0] and x+w < close[0] and y <= close[1] < y+h
+            and headers.scores.get("stash",0.) >= .8)
+
+
+def verified_socket_change(before, after):
+    from ui_header_detector import detect_ui_headers
+    views = []
+    for image in (before, after):
+        if (not isinstance(image,np.ndarray) or image.shape!=(576,960,3) or _confirmation_visible(image)
+                or "world" not in detect_ui_headers(image).visible_panels):
+            return False
+        observation = build_atlas_observation_from_frame(image, zone_kind="hideout")
+        if not (observation.atlas_ui_open and observation.inventory_open and observation.atlas_node_selected
+                and observation.waystone_slot_point):
+            return False
+        views.append(observation)
+    start, end = views
+    return bool(start.waystone_inserted is False and end.waystone_inserted and end.activate_button_point
+                and end.activate_button_enabled and start.waystone_slot_point == end.waystone_slot_point)
+
+
+def verified_panel_score(action, before, after, score, *, supply_verified=False):
+    if action.kind == "click" and paired_storage_panels(before) and not personal_stash_visible(before):
+        return "storage_owner_unverified"
+    if action.kind == "click" and (action.label == "stash" or
+            (paired_storage_panels(after) and not (action.label == "tab"
+             and personal_stash_visible(before) and personal_stash_visible(after)))):
+        if action.label != "stash" or not personal_stash_visible(after) or paired_storage_panels(before):
+            return "personal_stash_not_confirmed"
+        if score is not None and score <= 0:
+            return "observed_outcome_conflict"
+    if action.kind == "transfer":
+        if action.label != "stone":
+            return "unverified_transfer_target"
+        if paired_storage_panels(before) or paired_storage_panels(after):
+            if not (personal_stash_visible(before) and personal_stash_visible(after)):
+                return "storage_owner_unverified"
+            if not supply_verified:
+                return "withdrawal_unverified"
+        elif not verified_socket_change(before,after):
+            return "insertion_unverified"
+        if score is not None and score <= 0:
+            return "observed_outcome_conflict"
+    return ""
+
+
+def stable_interaction(first, second, point):
+    if first is None or second is None or first.cursor != point or second.cursor != point:
+        return False
+    if first.frame is None or second.frame is None or first.frame.shape != second.frame.shape:
+        return False
+    x,y = point
+    area = np.s_[max(0,y-12):y+13,max(0,x-32):x+33]
+    patch = first.frame[area]
+    if not patch.size:
+        return False
+    diff = cv2.absdiff(patch,second.frame[area])
+    return bool(np.mean(diff.max(axis=2)>20) < .08)
 
 
 def stash_border_only(frame, close):

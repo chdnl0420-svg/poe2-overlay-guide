@@ -38,6 +38,7 @@ from .vision_score_scene import (
     pure_action_groups,
     pure_features,
     guided_options,
+    verified_panel_score,
     reward_net_action_vec,
 )
 from .vision_survey import remaining_surface
@@ -855,7 +856,8 @@ class ScoreRun:
         if observed is None or (observed.screen in ("field", "town", "hideout") and not demo._panel_hud(frame)):
             return Scene("unknown")
         from dataclasses import replace
-        return replace(observed, frame=frame, inventory_left=inventory_boundary(raw.shape[1], raw.shape[0]),
+        return replace(observed, frame=frame, cursor=cursor if observed.screen=="hideout" else observed.cursor,
+                       inventory_left=inventory_boundary(raw.shape[1], raw.shape[0]),
                        transfer_points=self.reader.transfer_permits(observed, cursor))
 
     def offer(self, frame, *, captured, zone="", kind="other", atlas=False, deaths=0, bound=(),
@@ -935,7 +937,9 @@ class ScoreRun:
             else:
                 rn_score, rn_unc = 0.0, 1.0
                 rn_vec = build_vec_in(rn_act_vec, prev_zk)
-            valid_score = has_net and math.isfinite(rn_score)
+            conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
+                                            supply_verified=supply_received and not terminal)
+            valid_score = has_net and math.isfinite(rn_score) and not conflict
             self.rewards.clear()
             self.rewards["reward_net"] = round(float(rn_score), 4) if valid_score else 0.0
             self._audit_counter += 1
@@ -946,7 +950,7 @@ class ScoreRun:
             map_overtime = bool(prev_zone and self.book.is_overtime(prev_zone))
             in_finished_or_overtime_map = bool(previous.screen == "field" and (map_overtime or map_cleared))
             if (isinstance(frame, np.ndarray) and frame.ndim == 3
-                    and (self._audit_counter % 25 == 0
+                    and (conflict or self._audit_counter % 25 == 0
                          or (self._repeat_streak >= 4 and self._repeat_streak % 4 == 0)
                          or (has_net and math.isfinite(rn_unc) and rn_unc >= 0.45)
                          or stalled_sec >= 10.0
@@ -962,6 +966,7 @@ class ScoreRun:
                     {
                         "session_id": self.session,
                         "selection_mode": "observed_choices",
+                        "outcome_rejection": conflict,
                         "observed_target": previous.observed_target,
                         "zone": previous.zone,
                         "screen": previous.screen,
@@ -999,6 +1004,7 @@ class ScoreRun:
                 "result",
                 True,
                 self.last_rewards,
+                reason=conflict,
                 decision_interval_ms=round((captured - previous.captured) * 1000),
             )
             if self.policy.updates % 96 == 0 or terminal:
