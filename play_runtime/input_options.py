@@ -94,7 +94,7 @@ def request(page, args):
         return {"error": "게임 창을 찾지 못했습니다."}
     previous = getattr(page, "_wasd_flow", None)
     page._wasd_flow = None
-    if step in ("wasd","apply"):
+    if step in ("wasd","apply","restore_mouse"):
         if (not previous or not next_step(step, previous, target, tick, config_digest(), time.monotonic())
                 or demo._foreground_game() != target):
             return {"error": "같은 게임에서 확인한 이전 입력 단계가 필요합니다."}
@@ -188,7 +188,7 @@ def locate_tab(frame, reader):
 
 
 def next_step(step, previous, target, tick, signature, now):
-    needed = {"wasd":"selector", "apply":"wasd"}.get(step)
+    needed = {"wasd":"selector", "apply":"wasd", "restore_mouse":"restore_selector"}.get(step)
     return (needed is None or bool(previous and previous["step"] == needed and previous["target"] == target
             and tick is not None and previous["tick"] == tick and previous["config"] == signature
             and now < previous["until"]))
@@ -208,11 +208,12 @@ def _center(row):
     return row["x"] + row["w"] // 2, row["y"] + row["h"] // 2
 
 
-def footer_controls(rows, boxes):
+def footer_controls(rows, boxes, *, dirty=False):
     if len(boxes) != 3:
         return None
     found = []
-    for labels, box in zip(({"저장", "save"}, {"기본값", "defaults"}, {"닫기", "close"}), boxes):
+    end = {"취소", "cancel"} if dirty else {"닫기", "close"}
+    for labels, box in zip(({"저장", "save"}, {"기본값", "defaults"}, end), boxes):
         matches = [_center(r) for r in rows if _name(r) in labels]
         if len(matches) != 1:
             return None
@@ -224,14 +225,14 @@ def footer_controls(rows, boxes):
     return found[0],found[2]
 
 
-def dropdown_item(base, view, box, reader):
+def dropdown_item(base, view, box, reader, *, restoring=False):
     x, y, w, h = box
     if view.shape != base.shape or view.shape[1] != w:
         return None
     nearby = view[:4*h]
     diff = cv2.absdiff(nearby, base[:4*h]).max(axis=2)
-    rows = [r for r in reader.recognize_bgr(nearby, 3.)
-            if _name(r) in ("wasd", "wasd이동", "키보드이동(wasd)", "wasdmovement")]
+    expected = ("클릭하여이동", "clicktomove") if restoring else ("wasd", "wasd이동", "키보드이동(wasd)", "wasdmovement")
+    rows = [r for r in reader.recognize_bgr(nearby, 3.) if _name(r) in expected]
     if len(rows) != 1:
         return None
     row = rows[0]
@@ -271,14 +272,14 @@ def _footer_and_selector(frame, title, reader):
     left = max(0,buttons[0][0]-round(.07*h))
     top = buttons[0][1]-round(.08*h)
     words = reader.recognize_bgr(frame[top:top+round(.72*h),left:buttons[2][0]+buttons[2][2]+round(.09*h)],2.)
-    footer = footer_controls([dict(r,x=r["x"]+left,y=r["y"]+top)for r in words],buttons)
-    if not footer:
-        return None
     colors = []
     for u,v,a,b in buttons:
         patch = frame[v:v+b,u:u+a].astype(np.int16)
         colors.append(float(np.mean(patch[:,:,2]-patch[:,:,0] > 15)))
     if min(colors[1:]) < .12 or .025 < colors[0] < .12:
+        return None
+    footer = footer_controls([dict(r,x=r["x"]+left,y=r["y"]+top)for r in words],buttons,dirty=colors[0] >= .12)
+    if not footer:
         return None
     fields = [q for q in boxes if x < q[0] < x+w and y+1.8*h < q[1] < y+3*h
               and w*.7 < q[2] < w*.84 and h*.38 < q[3] < h*.58 and q[0]+q[2] <= buttons[-1][0]+buttons[-1][2]]
@@ -299,7 +300,10 @@ def _mode(frame, field, reader):
     names = [_name(r) for r in words if _center(r)[0]+left < x]
     if names != ["입력방식"] and names != ["inputmethod"]:
         return None
-    values = [_name(r) for r in words if x < _center(r)[0]+left < x+w and y < _center(r)[1]+top < y+h]
+    value = frame[y+round(.08*h):y+h-round(.07*h),x+round(.113*w):x+round(.85*w)]
+    pad = max(1,round(.03*w))
+    value = cv2.copyMakeBorder(value,pad,pad,pad,pad,cv2.BORDER_CONSTANT)
+    values = [_name(r) for r in reader.recognize_bgr(value,3.)]
     if len(values)!=1:
         return None
     if values[0] in ("클릭하여이동", "clicktomove"):
@@ -322,6 +326,9 @@ def setting_control(frame, reader, step, previous, pending):
     if step == "selector" and not dirty and _mode(frame,field,reader)=="mouse":
         pending.update(field=field,footer=footer,base=below.copy())
         return x+w//2,y+h//2
+    if step == "restore_selector" and dirty and _mode(frame,field,reader)=="wasd":
+        pending.update(field=field,footer=footer,base=below.copy())
+        return x+w//2,y+h//2
     if step == "close" and not dirty and _mode(frame,field,reader)=="wasd":
         from .vision_score_scene import _close_button
         tx,ty,tw,th=title
@@ -340,6 +347,9 @@ def setting_control(frame, reader, step, previous, pending):
         pending.update(field=field,footer=footer)
         x,y,w,h=previous["field"]
         return dropdown_item(previous["base"],frame[y:y+5*h,x:x+w],previous["field"],reader)
+    if step == "restore_mouse" and dirty and _mode(frame,field,reader)=="wasd":
+        x,y,w,h=previous["field"]
+        return dropdown_item(previous["base"],frame[y:y+5*h,x:x+w],previous["field"],reader,restoring=True)
     if step == "apply" and dirty and _mode(frame,field,reader)=="wasd":
         return footer[0]
     return None
@@ -415,7 +425,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
         mode = skill_bar.movement_bindings(text)[0]
         if step == "close" and mode != "wasd":
             raise RuntimeError("WASD 저장이 확인되지 않았습니다.")
-        if step in ("selector","wasd","apply") and mode != "mouse":
+        if step in ("selector","wasd","apply","restore_selector","restore_mouse") and mode != "mouse":
             raise RuntimeError("현재 입력 모드를 다시 확인해 주세요.")
         conflicts = (PAUSE_FLAG, controller.ROOT / "resume_play.flag", controller.ROOT / "panel_hold.flag",
                      controller.ROOT / "guided_release_failed.flag")
@@ -497,19 +507,20 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
                 raise RuntimeError("현재 화면에서는 옵션을 열 수 없습니다.")
             send("press_key", dict(keys="O", holdMs=40), stamp)
             return "옵션 열기 입력을 보냈습니다."
-        if step in ("input", "selector", "wasd", "apply", "close"):
+        if step in ("input", "selector", "wasd", "apply", "close", "restore_selector", "restore_mouse"):
             from .poe2_quest_goal_matcher import PersistentWinRtOcr
             reader = PersistentWinRtOcr("ko")
             reader.recognize_bgr(np.zeros((64, 96, 3), np.uint8), 1.)
             receipt = click_tab(observe, send)
-            if step in ("selector", "wasd"):
+            if step in ("selector", "wasd", "restore_selector"):
                 sent_tick = click_receipt(receipt)
                 verified_worker(session, bot.call_worker("status"), seq)
                 if (sent_tick is None or cancel.is_set() or demo.physical_esc_triggered()
                         or not demo._target(target) or sent_tick != demo._last_input_tick()):
                     raise RuntimeError("설정 변경 중 사용자 개입을 확인했습니다.")
                 return dict(pending,step=step,target=target,tick=sent_tick,config=signature,until=time.monotonic()+120.)
-            return {"input":"입력 탭 선택 요청", "apply":"WASD 저장 요청", "close":"설정 창 닫기 요청"}[step]
+            return {"input":"입력 탭 선택 요청", "apply":"WASD 저장 요청", "close":"설정 창 닫기 요청",
+                    "restore_mouse":"저장 전 입력 방식 선택만 원래 값으로 복원 요청"}[step]
         raise RuntimeError("지원하지 않는 설정 요청입니다.")
     finally:
         try:

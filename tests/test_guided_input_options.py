@@ -292,6 +292,45 @@ def test_save_button_must_be_in_the_actual_footer():
     assert footer_controls([dict(rows[0],x=20,y=400)]+rows[1:],boxes) is None
     assert footer_controls([rows[2],rows[1],dict(rows[0],x=630)],boxes) is None
     assert footer_controls(rows+rows[:1],boxes) is None
+    dirty = [*rows[:2],dict(rows[2],text="취소")]
+    assert footer_controls(dirty,boxes,dirty=True)==((179,1012),(653,1012))
+    assert footer_controls(rows,boxes,dirty=True) is None
+    assert footer_controls(dirty,boxes) is None
+
+
+def test_mode_reading_requires_input_method_and_separates_keyboard_icon(monkeypatch):
+    import numpy as np
+    from play_runtime.input_options import _mode
+    row=dict(text="입력 방식",x=8,y=12,w=65,h=17)
+    glyph=dict(text="±i WASD",x=242,y=15,w=86,h=17)
+    word=dict(text="WASD",x=4,y=6,w=51,h=14)
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=Mock()
+    reader.recognize_bgr.side_effect=[[row,glyph],[word]]
+    assert _mode(frame,(250,100,210,41),reader)=="wasd"
+    reader.recognize_bgr.side_effect=[[row,glyph],[dict(word,text="WASD 사용 시에만 커서 대상")]]
+    assert _mode(frame,(250,100,210,41),reader) is None
+
+
+def test_recovery_can_only_return_unsaved_input_mode_to_current_disk_mode(monkeypatch):
+    import numpy as np
+    from play_runtime import input_options as setup
+    img=np.zeros((576,960,3),np.uint8)
+    title=(100,15,162,44)
+    box=(161,90,124,25)
+    footer=((79,415),(238,415))
+    monkeypatch.setattr(setup,"settings_header",lambda *_:title)
+    monkeypatch.setattr(setup,"_footer_and_selector",lambda *_:(box,footer,True))
+    monkeypatch.setattr(setup,"_mode",lambda *_:"wasd")
+    proof={}
+    assert setup.setting_control(img,None,"restore_selector",None,proof)==(223,102)
+    proof.update(step="restore_selector",target=(1,2,3),tick=1,config="old",until=110.)
+    assert setup.next_step("restore_mouse",proof,(1,2,3),1,"old",80.)
+    assert not setup.next_step("restore_mouse",None,(1,2,3),1,"old",80.)
+    assert not setup.next_step("apply",proof,(1,2,3),1,"old",80.)
+    assert setup.setting_control(img,None,"restore_mouse",None,{}) is None
+    monkeypatch.setattr(setup,"_footer_and_selector",lambda *_:(box,footer,False))
+    assert setup.setting_control(img,None,"restore_selector",None,{}) is None
 
 
 @pytest.mark.parametrize("step", ["wasd","apply"])

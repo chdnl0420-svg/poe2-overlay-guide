@@ -4066,9 +4066,9 @@ class LearningPage(QtWidgets.QWidget):
         self._active_run_id = 0
         job, self._job = self._job, None
         if job == "input_options":
-            if not error and isinstance(result, dict) and result.get("step") in ("selector","wasd"):
+            if not error and isinstance(result, dict) and result.get("step") in ("selector","wasd","restore_selector"):
                 self._wasd_flow = result
-                result = "입력 방식 목록 열기 요청" if result["step"] == "selector" else "WASD 선택 요청"
+                result = "WASD 선택 요청" if result["step"] == "wasd" else "입력 방식 목록 열기 요청"
             self._input_result = dict(self._input_result, state="blocked" if error else "sent",
                                       message=self._sanitize_status_text(error) if error else str(result))
             self._set_operation(self._input_result["message"])
