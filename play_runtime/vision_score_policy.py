@@ -417,8 +417,11 @@ class ScorePolicy:
         elif advantage is not None:
             adjusted = learned * np.exp(advantage / .24)
             learned = .5 * (learned + adjusted / adjusted.sum())
-        explore_w = prior * np.exp((values - values.max()) / .60)
-        probabilities = .96 * learned + .04 * explore_w / explore_w.sum()
+        if self.updates >= 100:
+            probabilities = learned
+        else:
+            explore_w = prior * np.exp((values - values.max()) / .60)
+            probabilities = .96 * learned + .04 * explore_w / explore_w.sum()
         return probabilities / probabilities.sum(dtype=np.float64)
 
     def choose(self, state, actions, advantage=None, context_weight=0.):
