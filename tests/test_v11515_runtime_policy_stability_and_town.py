@@ -199,3 +199,33 @@ def test_v11515_expedition_treats_hub_and_town_move_aliases_as_hub(tmp_path):
         assert "MapAlias:1" in book.returned
         assert rew.get("return") == 2.0
 
+
+def test_v11515_endgame_town_as_hideout_kind_with_existing_private_hub_tracks_arrival_and_cycles(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+
+    for hub_kind in ("hideout", "hub", "town_move", "town"):
+        book = Expedition(tmp_path / f"eg_{hub_kind}")
+        book.private_hub = "HideoutFelled:1"
+        book.seen.add("MapDone:1")
+        book.cleared.add("MapDone:1")
+        book.last_clear = "MapDone:1"
+        book.zone = "MapDone:1"
+        book.kind = "combat"
+
+        rew_ret = book.observe("G_Endgame_Town:1", hub_kind, False, 0, ("voluntary_return",))
+        assert "MapDone:1" in book.returned
+        assert rew_ret.get("return") == 2.0
+        assert book.private_hub == "HideoutFelled:1"
+
+        rew_ent = book.observe("MapNext:2", "combat", True, 0, ("pure_telemetry", "portal_entry", "activation_entry"))
+        assert "MapNext:2" in book.play_seconds
+        assert book.cycles == 1
+        assert rew_ent.get("cycle") == 3.0
+
+    act_book = Expedition(tmp_path / "act_town")
+    act_book.private_hub = "HideoutFelled:1"
+    act_book.zone = "MapDone:1"
+    act_book.kind = "combat"
+    assert not act_book._matches_hub("town", "Clearfell_Encampment:1")
+    assert not act_book._matches_hub("hideout", "Clearfell_Encampment:1")
+

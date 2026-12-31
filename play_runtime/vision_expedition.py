@@ -293,6 +293,11 @@ class Expedition:
     def _is_endgame_town(zone):
         return isinstance(zone, str) and zone.startswith("G_Endgame_Town")
 
+    def _matches_hub(self, kind, zone):
+        if kind in ("hideout", "hub", "town_move"):
+            return bool(zone) and (zone == self.private_hub or self._is_endgame_town(zone))
+        return kind == "town" and self._is_endgame_town(zone)
+
     def observe(self, zone, kind, atlas, deaths, signals):
         reward = {}
         if deaths:
@@ -312,13 +317,8 @@ class Expedition:
         prev_is_hub_kind = self.kind in ("hideout", "hub", "town_move") or (
             self.kind == "town" and self._is_endgame_town(self.zone)
         )
-        prev_is_hub = (self.kind in ("hideout", "hub", "town_move") and self.zone == self.private_hub) or (
-            self.kind == "town" and self._is_endgame_town(self.zone)
-        )
-        hub = not atlas and (
-            (kind in ("hideout", "hub", "town_move") and zone == self.private_hub)
-            or (kind == "town" and self._is_endgame_town(zone))
-        ) and "unverified_hub" not in signals
+        prev_is_hub = self._matches_hub(self.kind, self.zone)
+        hub = not atlas and self._matches_hub(kind, zone) and "unverified_hub" not in signals
         if hub and changed and self.zone in self.explored_maps and self.zone in self.combat_maps:
             self.baseline_runs.add(self.zone)
         empty = hub and "slot_empty" in signals and "occupied" not in signals and not deaths
