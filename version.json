@@ -1,5 +1,5 @@
 {
-  "version": "1.1.517",
-  "release_notes": "아틀라스 지도 영역(x=95..635, y=100..465)에 15×12 조밀 클릭 격자와 보관함 [지도] 탭(x=60..220, y=62) 행을 버킷 충돌 없이(size=1, 최대 오차 8.49px) 추가해 노드·탭 클릭 정확도를 높였습니다.",
-  "notes": "v1.1.517 아틀라스 정밀 격자·보관함 지도 탭 좌표 보강"
+  "version": "1.1.518",
+  "release_notes": "순수 KakaoClient.txt 씬 텔레메트리와 은신처 체류·좌측 보관함 transfer 행동 이력 기반으로 need_waystone_supply(state[381]/vec[52]) 및 expedition_v1.json 영속화를 배선했습니다.",
+  "notes": "v1.1.518 순수 로그·행동 이력 기반 경로석 보급 센서 배선"
 }
