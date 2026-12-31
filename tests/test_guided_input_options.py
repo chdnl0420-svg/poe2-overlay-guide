@@ -201,6 +201,35 @@ def test_fresh_tab_check_needs_unchanged_control_and_options_window():
     adjacent[48:52,220:228]=0
     assert not same_control(frame,adjacent,(305,54))
     assert not same_control(frame,frame[1:],(305,54))
+    menu = frame.copy()
+    menu[411,199] ^= 1
+    assert not same_control(frame,menu,(305,54))
+
+
+def test_perception_key_excludes_world_animation_but_not_any_eligible_menu_pixel():
+    import numpy as np
+    from play_runtime.input_options import option_surface
+    image = np.zeros((1351,2560,3),np.uint8)
+    stored = option_surface(image)
+    image[320,2190]=250
+    image[1270,401]=170
+    assert np.array_equal(option_surface(image),stored)
+    image[1012,178]=255
+    assert not np.array_equal(option_surface(image),stored)
+
+
+def test_text_color_changes_do_not_shift_the_visible_wasd_glyph():
+    from play_runtime.input_options import dropdown_item
+    import numpy as np
+    selector=(420,236,328,43)
+    base=np.full((215,328,3),35,np.uint8)
+    view=base.copy()
+    view[42:129,2:-2]=10
+    view[79:92,42:87]=218
+    for y0 in (70,79):
+        reader=Mock()
+        reader.recognize_bgr.return_value=[dict(text="WASD",x=42,y=y0,w=45,h=13)]
+        assert dropdown_item(base,view,selector,reader)==(484,321)
 
 
 def test_option_reader_limits_work_to_the_options_panel_and_can_refresh_exact_pixels(monkeypatch):

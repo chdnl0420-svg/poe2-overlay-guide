@@ -230,18 +230,30 @@ def dropdown_item(base, view, box, reader):
         return None
     nearby = view[:4*h]
     diff = cv2.absdiff(nearby, base[:4*h]).max(axis=2)
-    candidates = []
-    for row in reader.recognize_bgr(nearby, 3.):
-        if _name(row) not in ("wasd", "wasd이동", "키보드이동(wasd)", "wasdmovement"):
-            continue
-        u, v = _center(row)
-        if not 0 < u < w or not h < v < len(nearby)-h//5:
-            continue
-        window = diff[v-h//4:v+h//4, w//12:-w//12]
-        glyph = diff[row["y"]:row["y"]+row["h"], row["x"]:row["x"]+row["w"]]
-        if window.size and glyph.size and (window > 6).mean() > .25 and (glyph > 22).mean() > .1:
-            candidates.append((x+u,y+v))
-    return candidates[0] if len(candidates) == 1 else None
+    rows = [r for r in reader.recognize_bgr(nearby, 3.)
+            if _name(r) in ("wasd", "wasd이동", "키보드이동(wasd)", "wasdmovement")]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    u,v = _center(row)
+    if not 0 < u < w or not h < v < len(nearby)-h//5:
+        return None
+    left, right = row["x"], row["x"] + row["w"]
+    if not 0 <= left < right <= w:
+        return None
+    gray = cv2.cvtColor(nearby[:,left:right],cv2.COLOR_BGR2GRAY)
+    ink = np.flatnonzero((gray > 118).mean(axis=1) > .05)
+    bands = [b for b in np.split(ink,np.flatnonzero(np.diff(ink)>2)+1)
+             if len(b) >= h*.14 and b[0] > h and abs((b[0]+b[-1])/2 - v) < h*.35]
+    if len(bands) != 1:
+        return None
+    top, bottom = int(bands[0][0]),int(bands[0][-1])+1
+    v = (top+bottom)//2
+    window = diff[v-h//4:v+h//4, w//12:-w//12]
+    glyph = diff[top:bottom,left:right]
+    if window.size and glyph.size and (window > 6).mean() > .25 and (glyph > 22).mean() > .1:
+        return x+u,y+v
+    return None
 
 
 def _footer_and_selector(frame, title, reader):
@@ -353,6 +365,13 @@ def click_tab(observe, send):
     return send("click", dict(x=x, y=y, button="left", aimed=True, holdMs=40), observed)
 
 
+def option_surface(frame):
+    height = frame.shape[0]
+    panel = frame[:, :round(height * .60)].copy()
+    panel[round(height * .785):] = 0
+    return panel
+
+
 def same_control(old, new, point):
     if old.shape != new.shape:
         return False
@@ -361,9 +380,7 @@ def same_control(old, new, point):
     margin = round(height * .014)
     if not margin < x < width - margin or not margin < y < height - margin:
         return False
-    header = np.s_[:round(height * .115), :round(height * .60)]
-    around = np.s_[y-margin:y+margin, x-margin:x+margin]
-    return np.array_equal(old[header], new[header]) and np.array_equal(old[around], new[around])
+    return y+margin < height*.785 and np.array_equal(old, new)
 
 
 def input_error(command, reason, age):
@@ -432,14 +449,17 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
             raw, _, stamp = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
             if step == "open":
                 return can_open(raw), stamp
-            point = (locate_tab(raw, reader) if step == "input"
-                     else setting_control(raw, reader, step, previous, pending))
-            if not point:
-                return None, stamp
-            fresh, _, _ = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
-            if not same_control(raw, fresh, point):
-                return None, stamp
-            return (rect[0]+point[0], rect[1]+point[1]), stamp
+            for _ in range(3):
+                guard()
+                pixels = option_surface(raw)
+                point = (locate_tab(pixels, reader) if step == "input"
+                         else setting_control(pixels, reader, step, previous, pending))
+                raw, _, latest = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
+                if (point and stamp < latest < stamp + .55
+                        and same_control(pixels, option_surface(raw), point)):
+                    return (rect[0]+point[0], rect[1]+point[1]), latest
+                stamp = latest
+            return None, stamp
 
         def send(command, params, stamp):
             nonlocal prepared
