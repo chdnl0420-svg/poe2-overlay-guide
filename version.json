@@ -1,5 +1,5 @@
 {
-  "version": "1.1.518",
-  "release_notes": "순수 KakaoClient.txt 씬 텔레메트리와 은신처 체류·좌측 보관함 transfer 행동 이력 기반으로 need_waystone_supply(state[381]/vec[52]) 및 expedition_v1.json 영속화를 배선했습니다.",
-  "notes": "v1.1.518 순수 로그·행동 이력 기반 경로석 보급 센서 배선"
+  "version": "1.1.519",
+  "release_notes": "이미 경로석 보급이 완료된(supplied=True, need_supply=False) 상태로 은신처에서 앱을 재시작했을 때 45초 체류만으로 need_supply=True가 오발동하지 않도록 _hideout_resupplied 복원을 보강했습니다.",
+  "notes": "v1.1.519 보급 완료 재시작 시 45초 타이머 오발동 방지"
 }
