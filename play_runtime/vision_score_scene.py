@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 import cv2
 import numpy as np
 from .vision_ranger import COMBAT_SIGNALS, PREPARATIONS
+from .vision_nameplates import LabelBank
 
 from . import panels, vision_io_core
 from .vision_atlas_mapping import build_atlas_observation_from_frame, validate_click_point_safety
@@ -641,6 +642,9 @@ def _guided_pointer(scene, action):
                 and panels._is_red_close_at(scene.frame, x, y, min_y=6))
     if x >= scene.inventory_left and (y < 480 or action.label != "button"):
         return False
+    if action.kind == "click" and scene.screen in _WORLD_SCREENS and y < 480:
+        if x + LabelBank.SHAPE[1] // 2 > scene.inventory_left:
+            return False
     if action.kind == "play":
         return scene.screen == "field" and bool(scene.bars or scene.boss_point or "dodge" in action.keys
                                                 or action.label == "preparation")
@@ -1960,6 +1964,7 @@ class LifeFlaskHud:
 class Reader:
     def __init__(self):
         self.ocr = None
+        self.device_appearance = None
         self.desired_tier = 1
         self.log_atlas_open = None
         self.log_loading = False
@@ -3016,6 +3021,20 @@ class Reader:
         )
         if kind == "hideout":
             targets.extend(self._landmark_targets(frame, ring_pts=ring_pts))
+            if self.device_appearance is not None:
+                point = self.device_appearance.locate(frame)
+                if point:
+                    other_devices = {t.point for t in targets if t.name == "device"}
+                    targets = [item for item in targets if item.name != "device"]
+                    ellipses, blue, portals = _portal_ellipses(frame)
+                    ellipses += _portal_avoid_ellipses(frame, ellipses, blue, portals)
+                    safe = _safe_device_point(*point, ellipses, blue, frame=frame, ring_pts=ring_pts)
+                    conflicts = [t.point for t in targets]
+                    if waypoint:
+                        conflicts.append(waypoint)
+                    if (safe == point and all(np.linalg.norm(np.subtract(point, p)) <= 12 for p in other_devices)
+                            and all(np.linalg.norm(np.subtract(point, p)) > 35 for p in conflicts)):
+                        targets.append(Target("device", point))
         if waypoint:
             targets.append(Target("waypoint", waypoint))
         targets.extend(Target("ring", point) for point in ring_pts)

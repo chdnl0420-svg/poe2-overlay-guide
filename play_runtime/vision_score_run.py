@@ -221,6 +221,8 @@ class ScoreRun:
         folder.mkdir(parents=True, exist_ok=True)
         self._closed = False
         self.reader = Reader()
+        from .vision_nameplates import LabelBank
+        self.reader.device_appearance = LabelBank.load(self.root)
         self.reward_net, self._reward_net_sig = self._load_reward_net_with_sig()
         self._reward_net_last_check = time.monotonic()
         self._reward_net_last_sync = self._reward_net_last_check
