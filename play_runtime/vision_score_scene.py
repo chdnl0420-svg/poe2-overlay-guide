@@ -729,11 +729,53 @@ _INVENTORY_ROW_1_POINTS = tuple(
     if is_safe_grid_point(x, 330)
 )
 _MODAL_CLOSE_BAR_POINTS = tuple(dict.fromkeys((*_TOP_MODAL_BAR_POINTS, *_CENTER_MODAL_CLOSE_BAR_POINTS)))
-_CLICK_GRID_POINTS = tuple(dict.fromkeys((
+_BASE_CLICK_GRID_POINTS = tuple(dict.fromkeys((
     *_GRID_24X14_POINTS,
     *_MODAL_CLOSE_BAR_POINTS,
     *_PANEL_ACTION_BAR_POINTS,
     *_INVENTORY_ROW_1_POINTS,
+)))
+
+
+def _grid_bucket(x, y):
+    xn = np.float32((x - 480.0) / 480.0)
+    yn = np.float32((y - 288.0) / 288.0)
+    return (
+        int(np.clip(np.rint((xn + 1.0) * 48.0), 0, 96)),
+        int(np.clip(np.rint((yn + 1.0) * 48.0), 0, 96)),
+    )
+
+
+def _non_colliding_grid_points(candidates, base_points, *, nudge=False):
+    seen = {_grid_bucket(*pt) for pt in base_points}
+    offsets = ((0, 0), (0, -3), (0, 3), (-3, 0), (3, 0)) if nudge else ((0, 0),)
+    added = []
+    for x, y in candidates:
+        for dx, dy in offsets:
+            px, py = x + dx, y + dy
+            if not is_safe_grid_point(px, py):
+                continue
+            key = _grid_bucket(px, py)
+            if key not in seen:
+                seen.add(key)
+                added.append((px, py))
+                break
+    return tuple(added)
+
+
+_STASH_MAP_TAB_POINTS = _non_colliding_grid_points(
+    ((x, 62) for x in range(60, 221, 10)),
+    _BASE_CLICK_GRID_POINTS,
+)
+_ATLAS_DENSE_GRID_POINTS = _non_colliding_grid_points(
+    ((x, y) for y in range(100, 466, 12) for x in range(95, 636, 15)),
+    (*_BASE_CLICK_GRID_POINTS, *_STASH_MAP_TAB_POINTS),
+    nudge=True,
+)
+_CLICK_GRID_POINTS = tuple(dict.fromkeys((
+    *_BASE_CLICK_GRID_POINTS,
+    *_STASH_MAP_TAB_POINTS,
+    *_ATLAS_DENSE_GRID_POINTS,
 )))
 _TRANSFER_GRID_POINTS = tuple(dict.fromkeys((*_GRID_24X14_POINTS, *_INVENTORY_ROW_1_POINTS)))
 

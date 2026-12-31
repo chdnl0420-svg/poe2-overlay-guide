@@ -89,21 +89,28 @@ def test_v11515_live_score_run_preserves_offline_aligned_policy_under_noisy_nega
     score_dir.mkdir(parents=True)
 
     f_hub = np.full((576, 960, 3), 24, dtype=np.uint8)
-    f_hub[200:260, 420:490] = (50, 170, 220)
+    f_hub[220:232, 454:466] = (50, 170, 220)
     bound = {"move_up": "w", "move_down": "s", "move_left": "a", "move_right": "d", "mouse_right": "x", "dodge": "space", "flask": "1"}
     opts = pure_options(bound, zone_kind="hideout")
     vecs = pure_features(f_hub, opts, prev_frame=f_hub)
     st = encode_visual_state(f_hub, f_hub, zone_kind="hideout")
 
     good_idx = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (460, 226))
+    good_transfer_idx = next(i for i, o in enumerate(opts) if o.kind == "transfer" and o.point == (460, 226))
     corner_idx = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (60, 514))
     move_idx = next(i for i, o in enumerate(opts) if o.kind == "play" and o.keys == ("move_down",))
 
     offline = ScorePolicy(score_dir, STATE_DIM, ACTION_DIM, seed=17, group_by=pure_action_groups)
-    neg_indices = [corner_idx, move_idx] + [i for i in range(0, len(opts), 25) if i != good_idx]
-    for _ in range(30):
-        offline.update(st, vecs[good_idx], 2.5, None, None)
+    neg_indices = sorted({
+        corner_idx,
+        move_idx,
+        good_transfer_idx,
+        *range(0, len(opts), 40),
+        *(len(opts) - k for k in range(1, 6)),
+    } - {good_idx})
+    for _ in range(12):
         for ni in neg_indices:
+            offline.update(st, vecs[good_idx], 2.5, None, None)
             offline.update(st, vecs[ni], -2.0, None, None)
     offline.updates = 5000
     offline.save()
