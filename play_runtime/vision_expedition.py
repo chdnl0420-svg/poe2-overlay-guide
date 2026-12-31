@@ -162,6 +162,7 @@ class Expedition:
         self.paid_stages = set(data.get("paid_stages", self.stages)).intersection((*self.hub_events, "supplied", "repeat_map"))
         self.supplied = data.get("supplied",False)
         self.atlas_reset_for_supply = bool(data.get("atlas_reset_for_supply", False))
+        self.need_supply = bool(data.get("need_supply", False))
         if self.supplied:
             self.paid_stages.add("supplied")
         self.portals = set(data.get("portals", ()))
@@ -221,7 +222,8 @@ class Expedition:
                     combat_maps=sorted(self.combat_maps),
                     active_tier=self.active_tier,run_deaths=self.run_deaths,
                     shortage_from=self.shortage_from,
-                    atlas_reset_for_supply=self.atlas_reset_for_supply)
+                    atlas_reset_for_supply=self.atlas_reset_for_supply,
+                    need_supply=self.need_supply)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 

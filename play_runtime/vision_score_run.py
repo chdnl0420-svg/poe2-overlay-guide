@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import threading
@@ -140,6 +141,41 @@ def _in_forbidden_ui(signals):
     return "pause_dismiss" in signals or "unknown_panel" in signals or ("chat_open" in signals and "covered" not in signals)
 
 
+_SCENE_SOURCE_RE = re.compile(r"\[SCENE\]\s*Set Source\s*\[([^\]\r\n]+)\]", re.IGNORECASE)
+_AREA_GEN_COMBAT_RE = re.compile(r'Generating\s+level\s+\d+\s+area\s+"([^"\r\n]+)"', re.IGNORECASE)
+_TRANSIENT_SCENE_RE = re.compile(
+    r"^(?:\([^)]*\)|null|none|unknown|\d+장|act\s*\d+|엔드게임|endgame|world|loading|login|title|credits|select|character(?:\s*select(?:ion)?)?|캐릭터\s*선택|로그인|로딩)$",
+    re.IGNORECASE,
+)
+_HUB_SCENE_TOWNS = (
+    "클리어펠 야영지",
+    "clearfell encampment",
+    "아르듀라 카라반",
+    "아르듀라 대상",
+    "아르두라 카라반",
+    "아르두라 대상",
+    "ardura caravan",
+    "the ardura caravan",
+    "지구라트 야영지",
+    "ziggurat encampment",
+    "킹스마치",
+    "kingsmarch",
+    "지구라트 피난처",
+    "ziggurat refuge",
+    "the ziggurat refuge",
+)
+_HUB_SCENE_CODE_RE = re.compile(r"(?:^|_)(?:town|encampment|caravan|refuge|kingsmarch|hub)(?:$|_|\d)|town$", re.IGNORECASE)
+
+
+def _is_hub_scene_label(label):
+    low = " ".join(str(label or "").strip().strip("\"'").rstrip(".").split()).lower()
+    if not low:
+        return False
+    if "hideout" in low or "은신처" in low:
+        return True
+    return any(town in low for town in _HUB_SCENE_TOWNS) or bool(_HUB_SCENE_CODE_RE.search(low))
+
+
 class ScoreRun:
     def __init__(self, root, encoder=None, session="pure"):
         self.root = Path(root)
@@ -182,7 +218,11 @@ class ScoreRun:
         self._prev_cursor = None
         self._prev_action_vec = None
         self._prev_progress = (False, False, False, False)
-        self._need_waystone_supply = False
+        self._need_waystone_supply = bool(self.book.need_supply)
+        self._atlas_scene_opened = False
+        self._combat_entered_since_atlas = False
+        self._hideout_entered_at = None
+        self._hideout_resupplied = False
         self._repeat_action_key = None
         self._repeat_streak = 0
         self._stagnant_since = None
@@ -327,14 +367,22 @@ class ScoreRun:
         prev_tick = self._prev_zone_tick_at
         dt = min(2.8, max(0.0, captured - prev_tick)) if prev_tick > 0.0 else 0.0
         self._prev_zone_tick_at = captured
+        prev_zone = self.book.zone
+        prev_kind = self.book.kind
+        prev_atlas = bool(
+            prev_zone
+            and prev_kind in ("combat", "field")
+            and (prev_zone in self.book.seen or str(prev_zone).startswith("Map"))
+        )
         same_zone = bool(zone and self.book.zone == zone)
         if not same_zone:
             self._last_boss_seen = -100.0
             self._banner_future_result = None
         signals = ["pure_telemetry"]
         boss_grace = False
+        zk = normalize_zone_kind(kind)
+        is_combat_map = bool((atlas and zone) or (zk == "field" and str(zone or "").startswith("Map")))
         if atlas and zone:
-            self._need_waystone_supply = False
             if (normalize_zone_kind(self.book.kind) == "hideout" and self.book.zone
                     and (self.book.zone == self.book.private_hub or self.book.is_endgame_town(self.book.zone))
                     and not deaths):
@@ -349,13 +397,51 @@ class ScoreRun:
             if isinstance(frame, np.ndarray) and frame.ndim == 3 and frame.shape == (576, 960, 3) and health_bar(frame) is not None:
                 self._last_boss_seen = captured
             boss_grace = (captured - self._last_boss_seen) <= 15.0
-        elif normalize_zone_kind(kind) == "hideout" and zone:
+        elif zk == "hideout" and zone:
             if not self.book.private_hub and kind == "hideout" and not self.book.is_endgame_town(zone):
                 self.book.private_hub = zone
             if (self.book.zone and self.book.zone != zone
                     and self.book.kind in ("combat", "field") and not deaths):
                 signals.append("voluntary_return")
         self.book.observe(zone, kind, atlas, deaths, tuple(signals))
+        if is_combat_map:
+            self._hideout_entered_at = None
+            self._hideout_resupplied = False
+            self._atlas_scene_opened = False
+            self._combat_entered_since_atlas = True
+            self._set_need_waystone_supply(False)
+        elif zk == "hideout" and zone:
+            entering_hideout = (
+                normalize_zone_kind(prev_kind) != "hideout"
+                or prev_zone != zone
+                or self._hideout_entered_at is None
+            )
+            if entering_hideout:
+                self._hideout_entered_at = float(captured)
+                self._hideout_resupplied = False
+            returned_from_combat = bool(
+                prev_zone
+                and prev_zone != zone
+                and prev_kind in ("combat", "field")
+                and (prev_atlas or str(prev_zone).startswith("Map"))
+            )
+            if returned_from_combat:
+                supplied_cleared = False
+                if (deaths or self.book.run_deaths) and self.book.supplied:
+                    self.book.supplied = False
+                    supplied_cleared = True
+                if not self.book.supplied:
+                    if not self._set_need_waystone_supply(True) and supplied_cleared:
+                        try:
+                            self.book.save()
+                        except OSError:
+                            pass
+            if (
+                not self._hideout_resupplied
+                and self._hideout_entered_at is not None
+                and (float(captured) - self._hideout_entered_at) >= 45.0
+            ):
+                self._set_need_waystone_supply(True)
         if atlas and zone and zone not in self.book.cleared and not deaths:
             if same_zone and dt > 0.0:
                 self.book.record_time(zone, dt)
@@ -363,8 +449,79 @@ class ScoreRun:
                 self.book.mark_overtime(zone)
         self.zone = zone
 
+    def _set_need_waystone_supply(self, needed):
+        val = bool(needed)
+        changed = (self._need_waystone_supply != val) or (self.book.need_supply != val)
+        self._need_waystone_supply = val
+        self.book.need_supply = val
+        if changed:
+            try:
+                self.book.save()
+            except OSError:
+                pass
+        return changed
+
     def mark_waystone_supply_needed(self, needed=True):
-        self._need_waystone_supply = bool(needed)
+        self._set_need_waystone_supply(needed)
+
+    def need_waystone_supply(self):
+        if normalize_zone_kind(self.book.kind) == "field":
+            return False
+        return bool(self._need_waystone_supply or self.book.need_supply or getattr(self.book, "shortage_from", None))
+
+    @staticmethod
+    def _is_left_stash_grid_point(point):
+        if not isinstance(point, (tuple, list)) or len(point) < 2:
+            return False
+        try:
+            x, y = float(point[0]), float(point[1])
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return False
+        return 35.0 <= x <= 460.0 and 110.0 <= y <= 495.0
+
+    def observe_log_scene(self, scene_event, *, zone_kind=None):
+        if isinstance(scene_event, tuple) and len(scene_event) >= 2:
+            ev_kind, raw = str(scene_event[0] or ""), str(scene_event[1] or "")
+            if ev_kind == "combat_area":
+                self._atlas_scene_opened = False
+                self._combat_entered_since_atlas = True
+                self._set_need_waystone_supply(False)
+                return False
+        else:
+            raw = str(scene_event or "")
+        gen_m = _AREA_GEN_COMBAT_RE.search(raw)
+        if gen_m is not None:
+            area_name = gen_m.group(1).strip()
+            if not _is_hub_scene_label(area_name) and not _TRANSIENT_SCENE_RE.fullmatch(area_name.lower()):
+                self._atlas_scene_opened = False
+                self._combat_entered_since_atlas = True
+                self._set_need_waystone_supply(False)
+                return False
+        m = _SCENE_SOURCE_RE.search(raw)
+        label = (m.group(1) if m else raw).strip()
+        low = " ".join(label.strip("\"'").rstrip(".").split()).lower()
+        if not low:
+            return False
+        if low in ("아틀라스", "atlas"):
+            cur_zk = normalize_zone_kind(zone_kind if zone_kind is not None else self.book.kind)
+            if cur_zk != "field":
+                self._atlas_scene_opened = True
+                self._combat_entered_since_atlas = False
+            return False
+        if _TRANSIENT_SCENE_RE.fullmatch(low):
+            return False
+        if _is_hub_scene_label(label):
+            if self._atlas_scene_opened and not self._combat_entered_since_atlas:
+                self._atlas_scene_opened = False
+                self._set_need_waystone_supply(True)
+                return True
+            self._atlas_scene_opened = False
+            return False
+        self._atlas_scene_opened = False
+        self._combat_entered_since_atlas = True
+        return False
 
     def _progress_sensors(self, zone, kind, atlas):
         zk = normalize_zone_kind(kind)
@@ -384,11 +541,11 @@ class ScoreRun:
                     and self.book.last_clear in self.book.cleared
                     and self.book.last_clear in self.book.returned
                 )
-            need_supply = bool(self._need_waystone_supply or getattr(self.book, "shortage_from", None))
+            need_supply = bool(self._need_waystone_supply or self.book.need_supply or getattr(self.book, "shortage_from", None))
             return dead_portal, False, False, need_supply
         if atlas and zone:
             return False, bool(zone in self.book.cleared), bool(self.book.is_overtime(zone)), False
-        return False, False, False, bool(self._need_waystone_supply)
+        return False, False, False, bool(self._need_waystone_supply or self.book.need_supply)
 
     def _update_stagnation_clock(self, frame, captured):
         if not isinstance(frame, np.ndarray) or frame.ndim != 3:
@@ -450,7 +607,7 @@ class ScoreRun:
                 pass
             self._ocr_reader = None
         self.policy.save()
-        if self.book.play_seconds:
+        if self.book.play_seconds or self.book.need_supply or self.book.supplied:
             self.book.save()
         self.journal.flush(force=True)
 
@@ -677,6 +834,17 @@ class ScoreRun:
         self._repeat_streak = self._repeat_streak + 1 if action_key == self._repeat_action_key else 1
         self._repeat_action_key = action_key
         self.last_action = name
+        if (normalize_zone_kind(proposal.screen) == "hideout"
+                and getattr(proposal.action, "kind", "") == "transfer"
+                and self._is_left_stash_grid_point(getattr(proposal.action, "point", None))):
+            self._hideout_resupplied = True
+            supplied_changed = not self.book.supplied
+            self.book.supplied = True
+            if not self._set_need_waystone_supply(False) and supplied_changed:
+                try:
+                    self.book.save()
+                except OSError:
+                    pass
         if ctx is not None:
             frame_copy, cur, act_vec, prev_progress = ctx
             self._reward_net_before = frame_copy
