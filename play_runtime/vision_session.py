@@ -689,6 +689,7 @@ class _ZoneTracker:
         self._log_loading = False
         self._log_loading_seen = False
         self._dead_portal_blocks = 0
+        self._pending_log_scenes = []
 
     @property
     def death_count(self):
@@ -769,6 +770,14 @@ class _ZoneTracker:
         self._log_atlas_open = None
         self._log_loading = False
         self._log_loading_seen = False
+        self._pending_log_scenes.clear()
+
+    def consume_scene_events(self):
+        if not self._pending_log_scenes:
+            return ()
+        events = tuple(self._pending_log_scenes)
+        self._pending_log_scenes.clear()
+        return events
 
     def _read_controller_zone(self):
         ctrl = self._controller
@@ -884,6 +893,10 @@ class _ZoneTracker:
                 continue
             scene_match = _ZONE_SCENE_RE.match(body)
             if scene_match is not None:
+                if track_deaths:
+                    self._pending_log_scenes.append(("scene", scene_match.group(1).strip()))
+                    if len(self._pending_log_scenes) > 128:
+                        del self._pending_log_scenes[:-128]
                 scene_label = scene_match.group(1).strip().lower()
                 if scene_label in ("(null)", "null"):
                     self._log_loading = True
@@ -912,6 +925,10 @@ class _ZoneTracker:
                 self._instance_key = f"{generated[1]}:{generated[2]}"
                 self.instance_started_at = event_epoch
                 self._log_atlas_open = False
+                if track_deaths and kind == "combat":
+                    self._pending_log_scenes.append(("combat_area", generated[1].strip()))
+                    if len(self._pending_log_scenes) > 128:
+                        del self._pending_log_scenes[:-128]
             elif self._instance_key:
                 source = self._instance_key.partition(":")[0].lower()
                 if norm_key == self._log_zone_key:
@@ -997,6 +1014,7 @@ class _ZoneTracker:
                         self._file_id = file_id
                         self._head_digest = head_digest
                         self._carry = b""
+                        self._pending_log_scenes.clear()
                         start = max(0, file_size - _ZONE_LOG_INITIAL_TAIL_BYTES)
                         fh.seek(start)
                         chunk = fh.read(_ZONE_LOG_INITIAL_TAIL_BYTES)
@@ -6028,6 +6046,8 @@ def _play(
                         if _dead_portal_now > perf_prev_dead_portals:
                             perf_prev_dead_portals = _dead_portal_now
                             score_run.mark_dead_portal_from_log(zone_tracker.instance_key)
+                        for _scene_ev in zone_tracker.consume_scene_events():
+                            score_run.observe_log_scene(_scene_ev, zone_kind=pre_kind)
                         _perf_z_name = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
                         _trusted_pre_changed = bool(pre_changed and _perf_z_name and pre_kind != "unknown")
                         if _trusted_pre_changed and tab_map_guard is not None:
