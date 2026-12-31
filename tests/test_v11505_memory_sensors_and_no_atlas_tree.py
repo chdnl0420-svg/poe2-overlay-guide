@@ -67,7 +67,10 @@ def test_v11505_score_run_progress_sensors_passed_and_dead_portal_audited(tmp_pa
         lambda audit_dir, bf, af, vec, score, unc, meta: audits.append(dict(meta)),
     )
 
+    from play_runtime.vision_score_scene import Scene
     run = ScoreRun(tmp_path, None, "v11505-progress")
+    monkeypatch.setattr(run, "observe_choices", lambda frame, kind, *args: Scene(
+        "field" if kind == "combat" else kind, inventory_closed=True))
     run.reward_net = FakeNet()
     run.book.private_hub = "HideoutShrine:1"
     run.book.seen.add("Map_A:1")
@@ -119,7 +122,7 @@ def test_v11505_score_run_progress_sensors_passed_and_dead_portal_audited(tmp_pa
 
 def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypatch):
     from play_runtime.vision_score_run import ScoreRun
-    from play_runtime.vision_score_scene import pure_options
+    from play_runtime.vision_score_scene import Scene, guided_options
 
     audits = []
 
@@ -135,10 +138,13 @@ def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypa
     run = ScoreRun(tmp_path, None, "v11505-repeat")
     run.reward_net = FakeNet()
     bound = {"move_up": "w", "flask": "1"}
-    opts = pure_options(bound, zone_kind="hideout")
-    flask_idx = next(i for i, o in enumerate(opts) if o.kind == "play" and o.keys == ("flask",))
+    hub = Scene("hideout", inventory_closed=True)
+    field = Scene("field", inventory_closed=True)
+    monkeypatch.setattr(run, "observe_choices", lambda frame, kind, *args: field if kind == "combat" else hub)
+    opts = guided_options(hub, bound)
+    wait_idx = next(i for i, o in enumerate(opts) if o.kind == "wait")
     move_idx = next(i for i, o in enumerate(opts) if o.kind == "play" and o.keys == ("move_up",))
-    chosen_idx = [flask_idx]
+    chosen_idx = [wait_idx]
     monkeypatch.setattr(run.policy, "choose", lambda state, vectors: chosen_idx[0])
 
     def mk_frame(step_idx):
@@ -157,7 +163,7 @@ def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypa
     prop = run.offer(mk_frame(4), captured=t, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
     run.wait_audits()
     assert len(audits) == 1
-    assert audits[-1]["action"] == "flask"
+    assert audits[-1]["action"] == "wait"
     assert audits[-1]["repeat_streak"] == 4
     assert list(run.last_rewards.keys()) == ["reward_net"]
 
@@ -189,7 +195,7 @@ def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypa
     run.ack(prop_z, True, t + 0.05)
     t += 1.0
     move_field_idx = next(
-        i for i, o in enumerate(pure_options(bound, zone_kind="field"))
+        i for i, o in enumerate(guided_options(field, bound))
         if o.kind == "play" and o.keys == ("move_up",)
     )
     monkeypatch.setattr(run.policy, "choose", lambda state, vectors: move_field_idx)

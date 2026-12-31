@@ -43,12 +43,12 @@ def test_score_fresh_camera_barrier_rejects_old_and_pre_mouse_frames():
     assert session._score_frame_barrier(5.,6.,5.9999)==5.9999
 
 
-def test_score_ui_dispatches_general_click_without_double_ocr():
+def test_score_ui_dispatches_only_reconfirmed_button():
     calls = []
     choice = Option("click",point=(720,522),label="button")
     offer = SimpleNamespace(action=choice,screen="field")
     def view():
-        return Scene("field",())
+        return Scene("field", (Target("button", choice.point),), inventory_closed=True)
     def send(command,params):
         calls.append((command,params))
         return {"ok":True}
@@ -117,15 +117,15 @@ def test_pure_score_route_is_exclusive_and_blocks_legacy_input():
     assert "town_gate" not in program
 
 
-def test_ring_animation_keeps_the_same_safe_click_without_double_ocr():
+def test_ring_animation_cancels_if_target_disappears():
     choice = Option("click", point=(483,198),label="ring")
     offer = SimpleNamespace(action=choice,screen="field")
     calls = []
     def send(command,params):
         calls.append((command,params))
         return {"ok":True}
-    assert session._score_ui(offer,{"client":(0,0,960,576)},lambda:Scene("field",()),send)
-    assert (calls[-1][1]["x"],calls[-1][1]["y"]) == (483,198)
+    assert not session._score_ui(offer,{"client":(0,0,960,576)},lambda:Scene("field",()),send)
+    assert not calls
 
 
 def test_guard_failure_reaches_session_with_original_reason():
@@ -143,7 +143,7 @@ def test_guard_failure_reaches_session_with_original_reason():
     assert err.value.code == "capture_no_frame"
 
 
-def test_waypoint_does_not_double_ocr_general_click():
+def test_waypoint_requires_visible_destination():
     choice = Option("click",point=(434,339),label="waypoint")
     offer = SimpleNamespace(action=choice,screen="town")
     shot = {"client": (0,0,960,576)}
@@ -151,7 +151,7 @@ def test_waypoint_does_not_double_ocr_general_click():
         if action == "click":
             assert params["x"] == 434 and params["y"] == 339
         return {"ok":True}
-    assert session._score_ui(offer, shot, lambda:Scene("town",()), send)
+    assert session._score_ui(offer, shot, lambda:Scene("town", (Target("waypoint", choice.point),), inventory_closed=True), send)
 
 
 def test_same_moving_hub_label_can_be_verified_locally_only_when_unambiguous():

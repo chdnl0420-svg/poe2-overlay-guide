@@ -28,13 +28,13 @@ def _make_run(tmp_path, monkeypatch):
     return run, calls
 
 
-def _pick_transfer_at(run, point):
-    from play_runtime.vision_score_scene import pure_options
+def _replay_legacy_transfer(monkeypatch, point):
+    from play_runtime.vision_score_scene import Option
+    import play_runtime.vision_score_run as vsr
 
-    bound = {"move_up": "w", "flask": "1"}
-    opts = pure_options(bound, zone_kind="hideout")
-    idx = next(i for i, o in enumerate(opts) if o.kind == "transfer" and o.point == point)
-    return bound, idx
+    transfer = Option("transfer", point=point, duration=.45)
+    monkeypatch.setattr(vsr, "guided_options", lambda *a, **kw: [transfer])
+    return {"move_up": "w", "flask": "1"}, 0
 
 
 def test_v11518_atlas_close_to_hideout_sets_need_supply_and_persists_across_reload(tmp_path, monkeypatch):
@@ -78,15 +78,12 @@ def test_v11518_atlas_close_to_hideout_sets_need_supply_and_persists_across_relo
 
 
 def test_v11518_transfer_outside_left_stash_grid_does_not_clear_need_supply(tmp_path, monkeypatch):
-    import play_runtime.vision_score_run as vsr
-    from play_runtime.vision_score_scene import Option, pure_options
-
     run, calls = _make_run(tmp_path, monkeypatch)
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
     run.mark_waystone_supply_needed(True)
 
     for step_idx, real_pt in enumerate(((60, 62), (20, 62), (660, 226), (60, 514))):
-        bound, idx = _pick_transfer_at(run, real_pt)
+        bound, idx = _replay_legacy_transfer(monkeypatch, real_pt)
         monkeypatch.setattr(run.policy, "choose", lambda state, vectors, fixed=idx: fixed)
         prop = run.offer(
             frame,
@@ -104,10 +101,8 @@ def test_v11518_transfer_outside_left_stash_grid_does_not_clear_need_supply(tmp_
 
     base_t = 30.0
     for idx_pt, bad_pt in enumerate(((80, 62), (20, 62), (660, 220), (60, 514))):
-        opts = list(pure_options({"move_up": "w", "flask": "1"}, zone_kind="hideout"))
-        opts.append(Option("transfer", point=bad_pt, duration=0.45))
-        monkeypatch.setattr(vsr, "pure_options", lambda bound, atlas_bound=False, zone_kind="other", fixed_opts=opts: fixed_opts)
-        monkeypatch.setattr(run.policy, "choose", lambda state, vectors, fixed=len(opts) - 1: fixed)
+        _, idx = _replay_legacy_transfer(monkeypatch, bad_pt)
+        monkeypatch.setattr(run.policy, "choose", lambda state, vectors, fixed=idx: fixed)
         prop = run.offer(
             frame,
             captured=base_t + idx_pt,
@@ -130,7 +125,7 @@ def test_v11518_closed_stash_preserves_existing_need_through_45s_with_approved_t
     run.mark_waystone_supply_needed(True)
     assert run.book.supplied is False
 
-    bound, idx = _pick_transfer_at(run, (60, 185))
+    bound, idx = _replay_legacy_transfer(monkeypatch, (60, 185))
     monkeypatch.setattr(run.policy, "choose", lambda state, vectors, fixed=idx: fixed)
 
     p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
@@ -161,7 +156,7 @@ def test_v11518_closed_stash_preserves_existing_need_through_45s_with_approved_t
 def test_v11518_hideout_45s_stagnation_combat_return_and_combat_entry_transitions(tmp_path, monkeypatch):
     run, _ = _make_run(tmp_path, monkeypatch)
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
-    bound, transfer = _pick_transfer_at(run, (60, 185))
+    bound, transfer = _replay_legacy_transfer(monkeypatch, (60, 185))
     monkeypatch.setattr(run.policy, "choose", lambda state, vectors: transfer)
 
     p1 = run.offer(frame, captured=100.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)

@@ -55,6 +55,35 @@ def test_archived_target_is_checked_and_permutations_use_only_original_telemetry
     assert set(map(tuple, plausible[:, 52:56])) == {(s, 1, c, 0) for s, c in product((0, 1), repeat=2)}
 
 
+@pytest.mark.parametrize("operation", ["click/activate", "hover/unread", "transfer/stone"])
+def test_guided_evidence_reconstructs_without_old_target_reward_bits(archived, operation):
+    from tools.align_v265_outcomes import observed_option
+    from tools.archived_outcomes import verified_archived_vectors
+    root, row, frame, old = archived
+    kind, label = operation.split("/")
+    opt = Option(kind, point=old.point, label=label, duration=.58)
+    action = reward_net_action_vec(frame, opt)
+    vector = build_vec_in(action, row["kind"]).tolist()
+    path = Path(row["before_path"]).with_name("sample.json")
+    record = json.loads(path.read_bytes())
+    record["action_meta"].update(action=operation, selection_mode="observed_choices",
+                                 observed_target=[label, *opt.point])
+    record["vec_64"] = vector
+    path.write_text(json.dumps(record))
+    row.update(actions=[operation], action_56=action.tolist(), vec_64=vector)
+    reconstructed = observed_option(row)
+    assert reconstructed is not None
+    assert verified_archived_vectors(root, row, frame, reconstructed) is None
+    accepted = verified_archived_vectors(root, row, frame, reconstructed, exact_input_verified=True)
+    assert accepted is not None
+    np.testing.assert_array_equal(accepted[0], vector)
+    assert verified_archived_vectors(root, dict(row, actions=["click/node"]), frame, reconstructed) is None
+    record["action_meta"]["action"] = "click/node"
+    path.write_text(json.dumps(record))
+    altered = dict(row, actions=["click/node"])
+    assert verified_archived_vectors(root, altered, frame, observed_option(altered), exact_input_verified=True) is None
+
+
 @pytest.mark.parametrize("change", [
     {"sample_id": "other"}, {"session_id": "other"}, {"zone": "MapOther:1"},
     {"kind": "field"}, {"actions": ["click/node"]}, {"cursor": [.5, .5]},

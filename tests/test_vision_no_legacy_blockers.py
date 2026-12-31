@@ -33,7 +33,7 @@ def test_reader_read_ignores_legacy_hud_and_menu_detail_strings_but_blocks_pause
     assert reader.read(frame, "hideout", "일시정지 메뉴 또는 대화창", None, False, False, private_hub=True) is not None
 
 
-def test_score_ui_skips_double_view_ocr_for_normal_clicks_and_keeps_spend_recheck(monkeypatch):
+def test_score_ui_refuses_stale_actions_and_unapproved_spending(monkeypatch):
     calls = []
     sent = []
 
@@ -50,14 +50,14 @@ def test_score_ui_skips_double_view_ocr_for_normal_clicks_and_keeps_spend_rechec
         sent.clear()
         calls.clear()
         offer = SimpleNamespace(screen="atlas", action=vision_score_scene.Option(kind, point=pt, label=label))
-        assert vision_session._score_ui(
+        assert not vision_session._score_ui(
             offer,
             {"client": (0, 0, 960, 576)},
             fail_view,
             lambda cmd, params: sent.append((cmd, params)) or {"ok": True},
         )
-        assert calls == []
-        assert [c[0] for c in sent] == ["mouse_curve", "click"]
+        assert calls == ["view"]
+        assert sent == []
 
     spend_calls = []
     spend_offer = SimpleNamespace(screen="vendor", action=vision_score_scene.Option("transfer", point=(188, 161), label="buy_t1"))
@@ -130,7 +130,7 @@ def test_verify_insertion_and_observe_supply_scene_expose_all_visible_targets(tm
     run = vision_score_run.ScoreRun(tmp_path, enc, "unmasked_targets")
     try:
         assert not hasattr(run, "verify_insertion")
-        assert not hasattr(run, "reader")
+        assert callable(run.reader.read)
         assert not hasattr(run, "interface")
     finally:
         run.close()
@@ -235,9 +235,9 @@ def test_field_probabilities_not_distorted_by_interface_value_or_grouped_directi
         assert not hasattr(run, "interface")
         assert not hasattr(run, "steering")
         offer = run.offer(
-            frame, captured=6.0, zone="MapField:1", kind="combat", atlas=True, deaths=0, bound=bound
+            frame, captured=6.0, zone="MapField:1", kind="combat", atlas=True, deaths=0, bound=bound, scene=scene
         )
-        assert offer is not None and offer.offered >= 120
+        assert offer is not None and offer.offered == len(vision_score_scene.guided_options(scene, bound))
     finally:
         run.close()
 
@@ -397,7 +397,7 @@ def test_scene_none_with_empty_detail_always_releases_held_inputs(tmp_path, monk
     env_box = []
 
     def frame_read(rseq, timeout, after, counter, pred_seq, clock, wall, advance, cancel):
-        if step[0] >= 2:
+        if step[0] >= 5:
             cancel._vision_cancel_reason = "manual_stop"
             cancel.set()
             raise vision_session._Stop("done", code="manual_stop", category="", cancel_reason="manual_stop")
@@ -416,6 +416,9 @@ def test_scene_none_with_empty_detail_always_releases_held_inputs(tmp_path, monk
         max_waits=4,
     )
     env_box.append(env)
+    monkeypatch.setattr(vision_session.demo, "client_view", lambda shot, image, rect, **kw: image)
+    monkeypatch.setattr(vision_score_run.ScoreRun, "observe_choices", lambda *a, **kw: (
+        vision_score_scene.Scene("field", inventory_closed=True) if step[0] <= 2 else None))
     monkeypatch.setattr(
         ScorePolicy,
         "choose",

@@ -107,19 +107,20 @@ def test_v11502_field_loot_full_screen_and_multiline_waystones(monkeypatch):
 
 
 def test_v11502_click_loot_rewards_pickup_and_approach_and_penalizes_stationary_noop(tmp_path, monkeypatch):
-    from play_runtime.vision_score_scene import pure_options
+    from play_runtime.vision_score_scene import Scene, Target, guided_options
 
     run = ScoreRun(tmp_path / "run", _FakeEncoder(), "loot-reward")
     zone = run.book.zone = run.book.unfinished = "MapSteppe:1"
     frame = np.zeros((576, 960, 3), np.uint8)
     bounds = ("move_up",)
 
-    f_opts = pure_options(bounds)
+    scene = Scene("field", (Target("loot", (429, 240)),), inventory_closed=True)
+    f_opts = guided_options(scene, bounds)
     click_idx = next(i for i, o in enumerate(f_opts) if o.kind == "click")
     monkeypatch.setattr(run.policy, "choose", lambda *a: click_idx)
-    off0 = run.offer(frame, captured=5.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    off0 = run.offer(frame, scene=scene, captured=5.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
     run.ack(off0, True, 5.03)
-    off1 = run.offer(frame, captured=6.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
+    off1 = run.offer(frame, scene=scene, captured=6.0, zone=zone, kind="combat", atlas=True, deaths=0, bound=bounds)
     assert off1 is not None
     assert set(run.last_rewards.keys()) == {"reward_net"}
     assert "loot" not in run.totals and "interface_waste" not in run.last_rewards

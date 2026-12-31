@@ -75,7 +75,7 @@ def test_v11503_pure_visual_state_and_fullscreen_grid_options():
     assert not np.array_equal(rn_market, rn_atlas)
 
 
-def test_v11503_score_run_pure_reward_net_only_no_reader_and_migrates_legacy_npz(tmp_path):
+def test_v11503_score_run_guided_reward_net_only_and_migrates_legacy_npz(tmp_path):
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
 
@@ -93,7 +93,7 @@ def test_v11503_score_run_pure_reward_net_only_no_reader_and_migrates_legacy_npz
     assert not hasattr(run, "combat")
     assert not hasattr(run, "steering")
     assert not hasattr(run, "supply")
-    assert not hasattr(run, "reader")
+    assert callable(run.reader.read)
 
     class FixedRewardNet:
         def predict(self, before, after, cursor, action_vec, zone_kind):

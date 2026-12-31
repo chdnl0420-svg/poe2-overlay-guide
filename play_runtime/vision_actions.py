@@ -435,11 +435,7 @@ class VisionActions:
             released_channel_start = None
             if sampled is not None and self._held_attack:
                 old_point = self._last_aim_point
-                _, _, width, height = shot["client"]
-                same_aim = old_point is not None and math.hypot(
-                    (point["x"] - old_point["x"]) * 960 / width,
-                    (point["y"] - old_point["y"]) * 576 / height,
-                ) < 12
+                same_aim = old_point is not None and point == old_point
                 same_attack = (desired_attack == self._held_attack
                                and desired_attack_role == self._held_attack_role)
                 new_channel_choice = sampled_channel and self._channel_sample is not sampled
@@ -468,6 +464,12 @@ class VisionActions:
                 and (desired_attack != self._held_attack or point != self._last_aim_point)
             )
             commands = []
+            if sampled is not None and not sampled.point:
+                if desired_attack or any(item[0] == "click" for item in oneshots):
+                    self._release_hold(raw_release)
+                    self.last_drop_reason = "unconfirmed_aim"
+                    return False
+                needs_aim = False
             if needs_aim:
                 commands.append(("mouse_curve", dict(point, duration=55), None, 0))
             commands.extend(oneshots)
@@ -518,6 +520,8 @@ class VisionActions:
                         "seq": seq,
                         "owner": self._owner,
                     }
+                    if sampled is not None and desired_attack:
+                        hold_params.update(aimX=point["x"], aimY=point["y"])
                     self.last_hold_was_keep = state_unchanged and not oneshots
                     hold_attempted = True
                     res = worker("vision_hold", hold_params)
@@ -546,6 +550,8 @@ class VisionActions:
                     else:
                         self._channel_started_at = None
                 else:
+                    if action == "press_key" and sampled is not None and sampled.point:
+                        params = dict(params, aimX=point["x"], aimY=point["y"])
                     res = worker(action, params)
                     if not isinstance(res, dict) or res.get("ok") is not True:
                         self._release_hold(raw_release)

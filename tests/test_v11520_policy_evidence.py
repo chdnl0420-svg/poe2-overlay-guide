@@ -115,6 +115,41 @@ def test_legacy_input_is_historical_and_changed_state_fails_validation(tmp_path)
         load_policy_input(tmp_path, sample.name, **read)
 
 
+@pytest.mark.parametrize("kind,label", [("click", "device"), ("transfer", "stone"), ("hover", "unread")])
+def test_guided_input_never_accepts_unbound_pointer_evidence(tmp_path, kind, label):
+    from play_runtime.vision_score_scene import Option
+    sample, state, action, read, write = evidence_fixture(tmp_path)
+    selected = Option(kind, point=(410, 240), label=label)
+    store_policy_input(tmp_path, sample, state, action, **write)
+    with pytest.raises(ValueError):
+        load_policy_input(tmp_path, sample.name, observed_action=selected, **read)
+    record = json.loads((sample / "sample.json").read_bytes())
+    record["action_meta"].update(selection_mode="observed_choices", action=f"{kind}/{label}", point=[410, 240])
+    (sample / "sample.json").write_text(json.dumps(record))
+    with pytest.raises(ValueError):
+        store_policy_input(tmp_path, sample, state, action, **write)
+
+
+@pytest.mark.parametrize("kind,label", [("click", "device"), ("transfer", "stone")])
+def test_legacy_pointer_requires_explicit_legacy_source_and_target_vector(tmp_path, kind, label):
+    from play_runtime.vision_score_scene import Option, _TARGETS, _KEYS, _TYPES
+    sample, state, action, read, write = evidence_fixture(tmp_path)
+    opt = Option(kind, point=(440, 280), label=label)
+    vector = np.zeros(64, dtype=np.float32)
+    vector[_TYPES.index(kind)] = 1.
+    vector[len(_TYPES) + len(_KEYS) + _TARGETS.index(label)] = 1.
+    write["vec64"] = read["vec64"] = vector
+    path = sample / "sample.json"
+    original = json.loads(path.read_bytes())
+    original["vec_64"] = vector.tolist()
+    path.write_text(json.dumps(original))
+    store_policy_input(tmp_path, sample, state, action, **write)
+    restored = load_policy_input(tmp_path, sample.name, observed_action=opt, source_mode="legacy", **read)
+    np.testing.assert_array_equal(restored[0], state)
+    with pytest.raises(ValueError):
+        load_policy_input(tmp_path, sample.name, observed_action=opt, source_mode="observed_choices", **read)
+
+
 def test_run_binds_input_predecessor_across_rejection_and_interrupt(tmp_path, monkeypatch):
     from play_runtime import vision_score_run
     from play_runtime.vision_policy_evidence import private_observation

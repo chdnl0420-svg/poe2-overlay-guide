@@ -92,7 +92,7 @@ def _context_choices(original, row, bits):
     return choices
 
 
-def verified_archived_vectors(root, row, frame, opt):
+def verified_archived_vectors(root, row, frame, opt, *, exact_input_verified=False):
     try:
         if row.get("source_kind") != "online_audit" or opt is None:
             return None
@@ -114,7 +114,12 @@ def verified_archived_vectors(root, row, frame, opt):
         comparison = native[:56].copy()
         raw_name = original["action_meta"]["action"]
         target_start = len(_TYPES) + len(_KEYS)
-        if raw_name.startswith("click/"):
+        guided = original["action_meta"].get("selection_mode") == "observed_choices"
+        if guided and opt.kind in ("click", "transfer", "hover"):
+            if (not exact_input_verified or not opt.label or raw_name != f"{opt.kind}/{opt.label}"
+                    or original["action_meta"].get("observed_target") != [opt.label, *opt.point]):
+                return None
+        if raw_name.startswith("click/") and not guided:
             target = target_start + _TARGETS.index(raw_name.split("/", 1)[1])
             if comparison[target] != 1:
                 return None

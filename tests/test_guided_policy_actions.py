@@ -1,0 +1,475 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from play_runtime.vision_score_scene import Option, Scene, Target, guided_options
+
+
+def test_hideout_choices_contain_observed_device_and_movement_only():
+    scene = Scene("hideout", (Target("device", (490, 290)), Target("stone", (700, 190))),
+                  inventory_closed=True)
+    choices = guided_options(scene, {"move_up": "w"})
+    assert any(c.kind == "click" and c.label == "device" for c in choices)
+    assert any(c.keys == ("move_up",) for c in choices)
+    assert all(not c.point or c.point == (490, 290) for c in choices)
+
+
+def test_unobserved_scene_and_equipment_only_offer_wait():
+    assert guided_options(None, {}) == [Option("wait")]
+    scene = Scene("atlas", (Target("stone", (740, 215)), Target("node", (880, 265))))
+    assert guided_options(scene, {}) == [Option("wait")]
+
+
+def test_dispatch_requires_matching_action_and_scene():
+    from play_runtime.vision_score_scene import guided_action_present
+    goal = Option("click", point=(490,290), label="device")
+    assert guided_action_present(goal, "hideout", Scene("hideout", (Target("device", goal.point),), inventory_closed=True), {})
+    assert not guided_action_present(goal, "hideout", Scene("hideout"), {})
+    assert not guided_action_present(goal, "hideout", Scene("stash", (Target("close", goal.point),)), {})
+
+
+def test_pending_movement_is_revoked_on_instance_change(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    run = ScoreRun(tmp_path)
+    try:
+        image = np.zeros((576,960,3), np.uint8)
+        first = run.offer(image, captured=4., zone="Map_A:1", kind="combat",
+                          bound={"move_up":"w"}, scene=Scene("field", inventory_closed=True))
+        run.ack(first, True, 4.1)
+        assert run.offer(image, captured=4.05, zone="Map_A:2", kind="combat", bound={"move_up":"w"}) is None
+        assert run.pending is None
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("signal", ["chat_open", "esc_pause", "pause_dismiss", "unknown_panel"])
+def test_unverified_screens_do_not_issue_inputs(signal):
+    scene = Scene("hideout", (Target("close", (480, 120)),), signals=(signal,), inventory_closed=True)
+    assert guided_options(scene, {"move_up": "w"}) == [Option("wait")]
+
+
+def test_ambiguous_confirmation_freezes_input_even_with_lost_button_border():
+    image = np.zeros((576, 960, 3), np.uint8)
+    image[258:260, 370:590] = 90
+    for x in (381, 513):
+        image[290:292, x:x+66] = 120
+        image[307:309, x:x+66] = 120
+    scene = Scene("hideout", (Target("close", (530, 300)),), frame=image, inventory_closed=True)
+    assert guided_options(scene, {"move_up": "w"}) == [Option("wait")]
+
+
+@pytest.mark.parametrize("screen", ["hideout", "field", "stash", "atlas", "vendor", "atlas_tree"])
+def test_protected_area_never_becomes_world_click_when_panel_is_missed(screen):
+    for point in ((698, 147), (752, 200), (931, 277), (646, 174), (855, 322), (752, 455)):
+        scene = Scene(screen, tuple(Target(name, point) for name in
+                                     ("close", "loot", "ring", "node", "stone", "buy_t1", "atlas_allocate")),
+                      inventory_closed=True)
+        assert not any(c.point == point for c in guided_options(scene, {}))
+
+
+def test_hub_does_not_authorize_a_transfer_without_current_source_and_destination():
+    for screen in ("stash", "atlas"):
+        scene = Scene(screen, (Target("stone", (174, 221)),))
+        assert not any(c.kind == "transfer" for c in guided_options(scene, {}))
+
+
+def test_choice_disappearing_after_mouse_move_prevents_click():
+    from play_runtime.vision_session import _score_ui
+    target = Target("device", (483, 211))
+    action = Option("click", point=target.point, label=target.name)
+    frames = iter((Scene("hideout", (target,), inventory_closed=True), Scene("stash")))
+    sent = []
+    offer = SimpleNamespace(action=action, screen="hideout")
+    result = _score_ui(offer, {"client": (24, 29, 1920, 1080)}, lambda: next(frames),
+                       lambda cmd, args: sent.append(cmd) or {"ok": True})
+    assert not result and sent == ["mouse_curve"]
+
+
+def test_valid_action_rechecks_current_screen_and_clicks_exact_target():
+    from play_runtime.vision_session import _score_ui
+    target = Target("device", (483, 211))
+    action = Option("click", point=target.point, label=target.name)
+    scene = Scene("hideout", (target,), inventory_closed=True)
+    samples = []
+    sent = []
+    ok = _score_ui(SimpleNamespace(action=action, screen="hideout"), {"client": (24, 29, 1920, 1080)},
+                   lambda: samples.append(1) or scene, lambda cmd, args: sent.append((cmd, args)) or {"ok": True})
+    assert ok and len(samples) == 2
+    assert [op for op, _ in sent] == ["mouse_curve", "click"]
+    assert (sent[-1][1]["x"], sent[-1][1]["y"]) == (990, 425)
+    assert "ctrl" not in sent[-1][1]
+
+
+def test_command_is_bound_to_selected_point_button_and_operation():
+    from play_runtime.vision_session import _guided_command_matches
+    goal = Option("click", point=(490, 290), label="device")
+    params = dict(x=980, y=580, button="left", aimed=True, holdMs=40)
+    client = (0, 0, 1920, 1152)
+    assert _guided_command_matches(goal, "click", params, client, {})
+    for changes in (dict(ctrl=True), dict(x=1400), dict(button="right")):
+        assert not _guided_command_matches(goal, "click", dict(params, **changes), client, {})
+    assert not _guided_command_matches(goal, "market_text", {}, client, {})
+    assert not _guided_command_matches(goal, "game_panel", {}, client, {})
+    assert not _guided_command_matches(Option("wait"), "click", params, client, {})
+    assert not _guided_command_matches(Option("hover", point=goal.point, label="unread"), "click", params, client, {})
+
+
+def test_selected_move_cannot_press_other_keys_or_hold_attack():
+    from play_runtime.vision_session import _guided_command_matches
+    client = (0, 0, 1920, 1152)
+    move = Option("play", ("move_up",))
+    assert _guided_command_matches(move, "vision_hold", dict(direction="up", attack=""), client, {87: "move_up"})
+    assert not _guided_command_matches(move, "vision_hold", dict(direction="up", attack="right"), client, {87: "move_up"})
+    assert not _guided_command_matches(move, "press_key", dict(keys="i"), client, {87: "move_up"})
+    for action in (move, Option("play", ("flask",)), Option("play", ("skill_2",))):
+        assert not _guided_command_matches(action, "mouse_curve", dict(x=960, y=400), client, {})
+
+
+def test_stale_hover_and_unavailable_aim_are_never_executed():
+    from play_runtime.vision_session import _guided_recheck
+    aim = Option("play", ("mouse_right",), (500, 240), duration=.58)
+    action = Option("hover", point=(680, 330), label="unread")
+    scene = Scene("atlas", (Target("unread", action.point),))
+    assert not _guided_recheck(action, "atlas", scene, {}, 20., 20.6)
+    assert _guided_recheck(action, "atlas", scene, {}, 20., 20.01)
+    assert not _guided_recheck(aim, "field", Scene("field", inventory_closed=True), {"mouse_right": "Ice_Shot"}, 1., 1.01)
+    assert not _guided_recheck(aim, "field", None, {}, 1., 1.01)
+
+
+def test_right_hold_has_the_same_aim_as_the_selected_attack():
+    from play_runtime.vision_session import _guided_command_matches
+    choice = Option("play", ("mouse_right",), (480, 261))
+    client = (12, 42, 1920, 1152)
+    params = {"attack": "right", "direction": "", "aimX": 972, "aimY": 564}
+    assert _guided_command_matches(choice, "vision_hold", params, client, {2: "mouse_right"})
+    assert not _guided_command_matches(choice, "vision_hold", dict(params, aimX=822), client, {2: "mouse_right"})
+    assert not _guided_command_matches(choice, "vision_hold", {"attack": "right", "direction": ""}, client, {})
+
+
+def test_an_approved_combo_requires_all_keys_once_and_in_order():
+    from play_runtime.vision_session import _guided_command_matches, _sent_command_labels
+    rect = (0, 0, 960, 576)
+    keys = {87: "move_up", 68: "move_right", 81: "skill_4"}
+    move = Option("play", ("move_up", "move_right"))
+    up = dict(direction="up", attack="")
+    assert not _guided_command_matches(move, "vision_hold", up, rect, keys)
+    combo = Option("play", ("move_up", "skill_4"), point=(455, 236))
+    assert not _guided_command_matches(combo, "vision_hold", up, rect, keys)
+    assert not _guided_command_matches(combo, "press_key", {"keys":"Q"}, rect, keys)
+    press = {"keys": "Q", "aimX": 455, "aimY": 236}
+    assert _guided_command_matches(combo, "press_key", press, rect, keys)
+    assert not _guided_command_matches(combo, "press_key", dict(press, aimX=720), rect, keys)
+    previous = _sent_command_labels("press_key", press, combo, keys)
+    assert previous == ["skill_4"]
+    assert not _guided_command_matches(combo, "press_key", {"keys":"Q"}, rect, keys, previous)
+    assert _guided_command_matches(combo, "vision_hold", up, rect, keys, previous)
+    assert not _guided_command_matches(combo, "vision_hold", up, rect, keys, ["move_up"])
+
+
+def test_dispatch_propagates_frame_time_and_always_allows_release(monkeypatch):
+    import threading
+    from play_runtime import vision_session as session
+    monkeypatch.setattr(session, "_hands_off", lambda **kwargs: None)
+    received = []
+    worker = lambda command, payload: received.append((command, payload)) or {"ok": True}
+    request = dict(x=412, y=240, duration=55)
+    session._dispatch(worker, threading.Event(), "mouse_curve", request, observed_at=345.1234, observed_client=(10, 60, 1920, 1080))
+    assert received[-1][1]["observedMs"] == 345123
+    assert received[-1][1]["observedClient"] == [10, 60, 1920, 1080]
+    assert "observedMs" not in request
+    session._dispatch(worker, threading.Event(), "vision_release", dict(owner="a"*32, seq=7), observed_at=0)
+    assert "observedMs" not in received[-1][1]
+
+
+def test_bag_hover_is_not_a_transfer_permit_and_no_equipment_can_be_a_stone():
+    from dataclasses import replace
+    bag = (691, 330)
+    glove = (741, 216)
+    scene = Scene("atlas", (Target("unread", bag),), signals=("atlas", "selected", "slot_empty"))
+    assert Option("hover", point=bag, label="unread") in guided_options(scene, ())
+    verified = replace(scene, targets=(Target("stone", bag), Target("stone", glove)),
+                       transfer_points=(bag, glove))
+    assert [c.point for c in guided_options(verified, ()) if c.kind == "transfer"] == [bag]
+    for signals in ((), ("atlas", "selected", "occupied")):
+        assert not any(c.kind == "transfer" for c in guided_options(replace(verified, signals=signals), ()))
+
+
+def test_stash_withdrawal_requires_personal_stock_and_current_item():
+    from dataclasses import replace
+    point = (188, 205)
+    scene = Scene("stash", (Target("stone", point),), signals=("personal", "stock"), transfer_points=(point,))
+    assert any(c.kind == "transfer" for c in guided_options(scene, ()))
+    for changed in (replace(scene, signals=("non_personal_stash",)), replace(scene, transfer_points=())):
+        assert not any(c.kind == "transfer" for c in guided_options(changed, ()))
+
+
+def test_blacked_out_capture_never_offers_movement(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    run = ScoreRun(tmp_path)
+    try:
+        frame = np.zeros((576, 960, 3), np.uint8)
+        offer = run.offer(frame, captured=1., zone="HideoutShrine:1", kind="hideout", bound={"move_up":"w"})
+        assert offer is not None and offer.offered == 1 and offer.action.kind == "wait"
+    finally:
+        run.close()
+
+
+def test_preserve_learned_weights_and_only_retrain_on_verified_action_space(tmp_path):
+    from play_runtime.vision_score_policy import ScorePolicy
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
+    folder = tmp_path / "score_rl"
+    folder.mkdir()
+    prior = ScorePolicy(folder, STATE_DIM, ACTION_DIM)
+    x = np.ones(STATE_DIM, np.float32)
+    a = np.zeros(ACTION_DIM, np.float32)
+    a[2] = 1.
+    prior.update(x, a, .8, x, np.array([a]))
+    prior.save()
+    run = ScoreRun(tmp_path)
+    try:
+        np.testing.assert_array_equal(run.policy.weights, prior.weights)
+        assert run.policy.updates == prior.updates
+        assert not run.policy.replay
+        run.policy.update(x, a, .5, None, None, online=True)
+    finally:
+        run.close()
+    later = ScoreRun(tmp_path)
+    try:
+        assert later.policy.updates == prior.updates + 1
+        assert not later.policy.replay
+        np.testing.assert_array_equal(later.policy.weights, run.policy.weights)
+    finally:
+        later.close()
+
+
+def test_framed_dialog_in_front_of_a_world_target_suppresses_game_actions():
+    frame = np.full((576, 960, 3), 135, np.uint8)
+    frame[172:327, 132:440] = 30
+    frame[178:180, 151:412] = 99
+    frame[321:323, 151:412] = 99
+    scene = Scene("hideout", (Target("stash", (180, 242)),), inventory_closed=True, frame=frame)
+    assert guided_options(scene, {"move_up": "w"}) == [Option("wait")]
+
+
+def test_unaligned_texture_cannot_be_a_modal_frame():
+    from play_runtime.vision_score_scene import _covered_world
+    frame = np.full((576, 960, 3), 18, np.uint8)
+    for y in (200, 320):
+        frame[y:y+2, 211:482:2] = 35
+        frame[y:y+2, 212:482:2] = 5
+    assert not _covered_world(frame)
+
+
+def test_overtextured_ground_is_not_an_inventory_grid():
+    from play_runtime.vision_score_scene import _has_inventory_grid_frame
+    frame = np.full((576, 960, 3), 18, np.uint8)
+    frame[315:465, 650:952:2] = 38
+    for y in (321, 349, 377, 405, 433, 461):
+        frame[y, 650:952] = 63
+    assert not _has_inventory_grid_frame(frame)
+
+
+def test_semantic_action_count_does_not_depend_on_duplicated_detections():
+    goal = Target("device", (450, 200))
+    scene = Scene("hideout", (goal, goal), inventory_closed=True)
+    clicks = [c for c in guided_options(scene, {}) if c.kind == "click"]
+    assert len(clicks) == 1 and clicks[0].label == "device"
+
+
+def test_waystone_and_activation_are_bound_to_verifiable_panel_state(monkeypatch):
+    from play_runtime import vision_score_scene as scene_module
+    from play_runtime import vision_atlas_mapping
+    point = (669, 336)
+    frame = np.zeros((576, 960, 3), np.uint8)
+    scene = Scene("atlas", (Target("stone", point),), signals=("atlas", "selected", "slot_empty"))
+    reader = scene_module.Reader()
+    reader.bind(frame, frame, 1.)
+    monkeypatch.setattr(scene_module, "_is_inventory_panel_open", lambda f: True)
+    monkeypatch.setattr(scene_module, "_has_inventory_grid_frame", lambda f: True)
+    monkeypatch.setattr(scene_module, "_bag_occupied_cells", lambda f: ())
+    monkeypatch.setattr(vision_atlas_mapping, "scan_inventory_slots_summary",
+                        lambda *a, **kw: {"inventory_open": True, "safe_loot_points": ((669/960, 336/576),)})
+    monkeypatch.setattr(reader, "item_tier", lambda *a: 1)
+    assert reader.transfer_permits(scene, point) == (point,)
+    assert reader.transfer_permits(scene, (100, 100)) == ()
+    monkeypatch.setattr(reader, "item_tier", lambda *a: 0)
+    assert reader.transfer_permits(scene, point) == ()
+    no_slot = Scene("atlas", (Target("activate", (415, 374)),), signals=("atlas", "slot_empty"))
+    assert not any(o.kind == "click" for o in guided_options(no_slot, {}))
+
+
+def test_no_label_cannot_be_reinterpreted_as_an_input():
+    from play_runtime.vision_session import _score_ui
+    calls = []
+    action = Option("transfer", point=(700, 328))
+    assert not _score_ui(SimpleNamespace(action=action, screen="atlas"), {"client": (0, 0, 960, 576)},
+                         lambda: Scene("atlas"), lambda *args: calls.append(args))
+    assert calls == []
+
+
+@pytest.mark.parametrize("reason", ["vetoed", "skipped", "dropped", "stale", "interrupted", "redirected"])
+def test_rejected_hover_is_never_an_accepted_action(reason):
+    from play_runtime.vision_session import _score_ui
+    item = Target("unread", (671, 330))
+    scene = Scene("atlas", (item,))
+    offer = SimpleNamespace(action=Option("hover", point=item.point, label=item.name), screen=scene.screen)
+    assert not _score_ui(offer, {"client": (0, 0, 960, 576)}, lambda: scene,
+                         lambda *args: {"ok": True, reason: "refused"})
+
+
+def test_mouse_bound_preparation_requires_visible_cursor_outside_gear():
+    from dataclasses import replace
+    scene = Scene("field", inventory_closed=True, cursor=(478, 263))
+    bound = {"skill_2": "Ice-Tipped_Arrows"}
+    assert Option("play", ("skill_2",), point=scene.cursor, label="preparation") in guided_options(scene, bound)
+    for cursor in (None, (798, 222), (981, 47)):
+        assert guided_options(replace(scene, cursor=cursor), bound) == [Option("wait")]
+
+
+@pytest.mark.parametrize("flag", [True, 2])
+def test_saved_checkpoint_flag_never_authorizes_unverified_legacy_actions(tmp_path, flag):
+    from play_runtime.vision_score_policy import ScorePolicy
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM
+    folder = tmp_path / "score_rl"
+    folder.mkdir()
+    prior = ScorePolicy(folder, STATE_DIM, ACTION_DIM)
+    x = np.ones(STATE_DIM, np.float32)
+    a = np.zeros(ACTION_DIM, np.float32)
+    a[2] = 1.
+    prior.update(x, a, 1., x, np.stack([a, a]))
+    prior.save()
+    with np.load(prior.path, allow_pickle=False) as pack:
+        data = dict(pack)
+    data["guided_replay"] = flag
+    np.savez_compressed(prior.path, **data)
+    run = ScoreRun(tmp_path)
+    try:
+        assert not run.policy.replay
+        np.testing.assert_array_equal(run.policy.weights, prior.weights)
+        assert run.policy.updates == prior.updates
+    finally:
+        run.close()
+
+
+def test_unreleased_skill_key_prevents_restart_without_any_mouse_button(tmp_path, monkeypatch):
+    from play_runtime import vision_session as session
+    flag = tmp_path / "guided_release_failed.flag"
+    flag.write_text("vk:81,17", encoding="ascii")
+    down = {81}
+    monkeypatch.setattr(session.demo, "_down", lambda code: code in down)
+    with pytest.raises(session._Stop) as err:
+        session._check_pending_releases(flag)
+    assert err.value.code == "emergency_stop" and flag.exists()
+    down.clear()
+    session._check_pending_releases(flag)
+    assert not flag.exists()
+
+
+@pytest.mark.parametrize("size", [(960, 576), (1280, 720)])
+def test_recorded_bars_offer_bounded_combat_and_reject_fire_and_panel(size):
+    import cv2
+    from play_runtime.vision_score_scene import overhead_bars
+    frame = np.full((576, 960, 3), 88, np.uint8)
+    frame[151:160, 390:423] = (18, 18, 35)
+    frame[154:157, 392:409] = (34, 32, 121)
+    frame[204:207, 381:409] = (60, 145, 231)
+    frame[232:235, 350:405] = (10, 30, 170)
+    frame = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+    ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    assert ok
+    bars = overhead_bars(cv2.imdecode(jpeg, cv2.IMREAD_COLOR))
+    assert len(bars) == 1
+    x, y, _ = bars[0]
+    assert abs(x - 407) <= 3 and abs(y - 155) <= 2
+    combat = Scene("field", inventory_closed=True, bars=bars)
+    assert any("mouse_right" in c.keys for c in guided_options(combat, {"mouse_right": "Ice_Shot"}))
+    assert not any("mouse_right" in c.keys for c in guided_options(Scene("field", inventory_closed=True),
+                                                               {"mouse_right": "Ice_Shot"}))
+
+
+def test_partial_recording_mask_keeps_visible_hud_evidence(monkeypatch):
+    from play_runtime import demo_recording
+    monkeypatch.setattr(demo_recording, "_textured_globe", lambda *a: True)
+    image = np.zeros((576, 960, 3), np.uint8)
+    image[560:565, 438:652] = 94
+    assert demo_recording._panel_hud(image)
+    image[560:565, :592] = 0
+    assert not demo_recording._panel_hud(image)
+    image[:] = 0
+    assert not demo_recording._panel_hud(image)
+
+
+def test_projected_ranged_aim_stays_on_ray_inside_safe_world_area():
+    scene = Scene("field", inventory_closed=True, bars=((715,175,32),), inventory_left=580)
+    opts = guided_options(scene, {"mouse_right":"Ice_Shot"})
+    aim = next(c for c in opts if "mouse_right" in c.keys)
+    assert 480 < aim.point[0] < scene.inventory_left
+    assert abs(aim.point[1] - 245 - (199-245)*(aim.point[0]-480)/(715-480)) < 1
+
+
+def test_key_permission_uses_the_selected_binding_not_a_worker_parameter():
+    from play_runtime.vision_session import _guided_key
+    bindings = {87:"move_up", 70:"skill_3", 81:"skill_4", 32:"dodge"}
+    assert _guided_key(Option("play", ("move_up", "skill_3"), (480,210)), bindings) == "F"
+    assert _guided_key(Option("play", ("move_up",)), bindings) is None
+    assert _guided_key(Option("play", ("dodge",), (480,210)), bindings) == "Space"
+    assert _guided_key(Option("panel", label="open_tab_map"), {9: "open_tab_map"}) == "tab"
+    assert _guided_key(Option("panel", label="open_tab_map"), {}) is None
+    assert _guided_key(Option("panel", label="open_market"), bindings) is None
+
+
+def test_guided_flask_uses_actual_active_binding_and_cannot_claim_different_key():
+    from play_runtime.vision_session import _play_bindings, _guided_key, _sent_command_labels
+    from tests.test_vision_session import _CONFIG
+    text = "[ACTION_KEYS]\nuse_flask_in_slot1=49\n" + _CONFIG + "use_flask_in_slot1=51\nopen_map=9\n"
+    bindings, slots = _play_bindings(text)
+    flask = Option("play", ("flask",))
+    assert _guided_key(flask, bindings) == "3"
+    assert _guided_key(flask, {}) is None
+    assert _sent_command_labels("press_key", {"keys":"3"}, flask, bindings) == ["flask"]
+    assert _sent_command_labels("press_key", {"keys":"1"}, flask, bindings) != ["flask"]
+    assert _guided_key(Option("panel", label="open_tab_map"), bindings) == "tab"
+
+
+def test_pending_shutdown_waits_for_previous_worker(tmp_path):
+    from play_runtime import vision_session as session
+    from unittest.mock import Mock
+    proc = SimpleNamespace(pid=100, poll=lambda: None, wait=Mock(return_value=0))
+    owner = SimpleNamespace(worker=proc, stop=Mock(), close_children=Mock())
+    flag = tmp_path / "guided_release_failed.flag"
+    def shutdown(command):
+        assert command == "shutdown"
+        flag.write_text("vk:81", encoding="ascii")
+        return {"pendingReleases": 1}
+    bot = SimpleNamespace(WORKER_FILE=tmp_path / "worker.json", call_worker=shutdown)
+    with pytest.raises(session._Stop):
+        session._shutdown(owner, bot, lambda path: {"pid": 100})
+    proc.wait.assert_called_once()
+    assert flag.exists()
+
+
+def test_no_release_receipt_still_checks_bound_keys_at_start(tmp_path, monkeypatch):
+    from play_runtime import vision_session as session
+    monkeypatch.setattr(session.demo, "_down", lambda code: code == 70)
+    with pytest.raises(session._Stop) as err:
+        session._check_pending_releases(tmp_path / "never_created.flag", {70: "skill_4"})
+    assert err.value.code == "emergency_stop"
+
+
+def test_shutdown_finishes_cleanup_on_release_receipt_write_failure(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+    from pathlib import Path
+    from play_runtime import vision_session as session
+    proc = SimpleNamespace(pid=109, poll=lambda: None, terminate=Mock(),
+                           wait=Mock(side_effect=[subprocess.TimeoutExpired("worker", 2), 0]))
+    owner = SimpleNamespace(worker=proc, stop=Mock(), close_children=Mock(), guided_only=True)
+    bot = SimpleNamespace(WORKER_FILE=tmp_path / "worker.json", call_worker=Mock(return_value={}))
+    monkeypatch.setattr(Path, "write_text", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        session._shutdown(owner, bot, lambda _: {"pid": 109})
+    proc.terminate.assert_called_once()
+    assert proc.wait.call_count == 2

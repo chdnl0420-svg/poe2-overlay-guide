@@ -44,6 +44,8 @@ class Scene:
     vortex: tuple | None = None
     life_lost: float = 0.
     frame: object = field(default=None,repr=False,compare=False)
+    inventory_left: int = 615
+    transfer_points: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -121,13 +123,51 @@ def experience_edge(raw):
     return float(index / len(red))
 
 
+def _scaled_overhead_bars(raw):
+    h, w = raw.shape[:2]
+    if w < 480 or h < 300:
+        return ()
+    frame = raw if (h, w) == (576, 960) else cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
+    top = 46
+    roi = frame[top:469]
+    blue, green, red = cv2.split(roi)
+    contrast = cv2.subtract(red, cv2.max(blue, green))
+    mask = cv2.inRange(roi, (0, 0, 78), (88, 92, 220))
+    mask &= cv2.inRange(contrast, 48, 255)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+    bars = []
+    for x, y, width, height, area in cv2.connectedComponentsWithStats(mask)[2][1:]:
+        if not (8 <= width <= 33 and 2 <= height <= 5 and area >= .62 * width * height):
+            continue
+        if x < 4 or x + 34 >= roi.shape[1] or y < 4 or y + height + 4 >= roi.shape[0]:
+            continue
+        cy = int(y + height // 2)
+        body = contrast[cy-1:cy+2, x:x+width]
+        filled = roi[cy-1:cy+2, x:x+width].mean(axis=(0, 1))
+        if max(filled[0], filled[1]) >= 48 or abs(filled[0] - filled[1]) > 17:
+            continue
+        upper = contrast[y-4:y-1, x:x+width]
+        lower = contrast[y+height+1:y+height+4, x:x+width]
+        if body.mean() - max(upper.mean(), lower.mean()) < 30:
+            continue
+        middle = roi[cy, x:x+28]
+        if middle[:, 1].mean() > 65 or middle[:, 0].mean() > 65:
+            continue
+        if width < 24 and np.mean(middle[width+1:].max(axis=1) < 85) < .70:
+            continue
+        if np.std(red[cy, x+1:x+width-1]) > 25:
+            continue
+        bars.append((int(x)+14, top+cy, min(70, round(int(width)*70/28))))
+    return tuple(bars)
+
+
 def overhead_bars(raw):
     if raw is None or raw.ndim != 3:
         return ()
     h,w = raw.shape[:2]
     scale = h/1351.
     if h < 960:
-        return ()
+        return _scaled_overhead_bars(raw)
     top = int(.08*h)
     area = raw[top:int(.82*h)]
     mask = cv2.inRange(area,(0,5,125),(103,109,235))
@@ -442,7 +482,10 @@ _ALLOWED = {
 }
 
 
-def aim_point(x,y):
+def aim_point(x,y, *, right_edge=None):
+    if right_edge is not None and x >= right_edge and right_edge > 488:
+        scale = (right_edge - 488) / (x - 480)
+        return right_edge - 8, round(245 + (y - 245) * scale)
     if x<440 and y>=240:
         return 440,round(245+(y-245)*40./(480-x))
     if x>755:
@@ -466,7 +509,7 @@ def aim_relation(option,bars):
     return ""
 
 
-def options(scene, bound):
+def options(scene, bound, *, click_durations=(.58, 2.2), right_edge=None):
     chat_open = "chat_open" in scene.signals
     dismiss_only = "pause_dismiss" in scene.signals
     esc_pause = "esc_pause" in scene.signals
@@ -503,9 +546,8 @@ def options(scene, bound):
         if not (field_ring or sidebar or landmark or vendor_plate or wb_modal or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "buy_t1": "transfer", "unread": "hover"}.get(t.name, "click")
-        choices.append(Option(kind, point=(x, y), label=t.name))
-        if kind == "click":
-            choices.append(Option(kind, point=(x, y), label=t.name, duration=2.2))
+        for duration in click_durations if kind == "click" else (.58,):
+            choices.append(Option(kind, point=(x, y), label=t.name, duration=duration))
     if chat_open or dismiss_only or esc_pause or scene.screen not in ("field", "town", "hideout"):
         return choices
     moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
@@ -520,7 +562,7 @@ def options(scene, bound):
             for x,y in targets:
                 if 12 <= x <= 947 and 12 <= y <= 563 and not (x <= 80 and y <= 45):
                     choices.append(Option("play",("mouse_left",),(x,y)))
-        projected = dict.fromkeys(aim_point(x,y) for x,y in targets)
+        projected = dict.fromkeys(aim_point(x, y, right_edge=right_edge) for x,y in targets)
         visible = tuple((x,y) for x,y in projected if 12 <= x <= 947 and 12 <= y <= 563 and not (x <= 80 and y <= 45))
         if not visible and "boss_visible" in scene.signals:
             visible = ((480,151),(550,175),(580,244),(550,315),
@@ -561,6 +603,107 @@ def options(scene, bound):
             else:
                 choices.extend(Option("play", (key,), p) for p in visible)
     return choices
+
+
+_WORLD_SCREENS = frozenset(("field", "town", "hideout"))
+_BLOCKED_SIGNALS = frozenset(("chat_open", "pause_dismiss", "esc_pause", "unknown_panel"))
+_INTERACTIONS = {
+    "hideout": {"device", "waypoint", "ring", "stash"},
+    "town": {"waypoint", "ring", "hideout"},
+    "field": {"button", "ring", "ladder", "loot"},
+    "atlas": {"node", "activate"},
+    "stash": {"tab"},
+    "death": {"revive"},
+    "waypoint": {"hideout"},
+}
+
+
+def inventory_boundary(width, height):
+    return min(615, int(960 * (1. - .66 * height / width)))
+
+
+def _guided_pointer(scene, action):
+    if not action.point or not is_safe_grid_point(*action.point):
+        return False
+    x, y = action.point
+    if action.kind == "hover":
+        return action.label == "unread" and scene.screen in ("atlas", "stash", "waypoint")
+    if action.kind == "transfer":
+        if action.label != "stone" or action.point not in scene.transfer_points:
+            return False
+        if scene.screen == "atlas":
+            return ({"atlas", "selected", "slot_empty"}.issubset(scene.signals)
+                    and "occupied" not in scene.signals and x >= scene.inventory_left and 320 <= y < 463)
+        return (scene.screen == "stash" and {"personal", "stock"}.issubset(scene.signals)
+                and x < scene.inventory_left)
+    if action.kind == "click" and action.label == "close":
+        return (scene.frame is not None and y < 46
+                and panels._is_red_close_at(scene.frame, x, y, min_y=6))
+    if x >= scene.inventory_left and (y < 480 or action.label != "button"):
+        return False
+    if action.kind == "play":
+        return scene.screen == "field" and bool(scene.bars or scene.boss_point or "dodge" in action.keys
+                                                or action.label == "preparation")
+    if action.label == "activate":
+        return (action.kind == "click" and scene.screen == "atlas" and
+                {"atlas", "selected", "occupied"}.issubset(scene.signals) and "slot_empty" not in scene.signals)
+    return action.kind == "click" and action.label in _INTERACTIONS.get(scene.screen, ())
+
+
+def _covered_world(frame):
+    gray = cv2.cvtColor(frame[54:467, :875], cv2.COLOR_BGR2GRAY)
+    edges = np.diff(gray.astype(np.int16), axis=0)
+    width = 176
+    def edge_count(mask):
+        return cv2.boxFilter(mask.astype(np.uint8), cv2.CV_32S, (width, 1),
+                             normalize=False, borderType=cv2.BORDER_CONSTANT)
+    counts = np.maximum(edge_count(edges > 6), edge_count(edges < -6))
+    rows = counts[:, width//2:-width//2:12] >= width * .80
+    for column in np.flatnonzero(rows.sum(axis=0) >= 2):
+        ys = np.flatnonzero(rows[:, column])
+        x = int(column) * 12
+        for i, bottom in enumerate(ys):
+            eligible = ys[:i][ys[:i] <= bottom - 64]
+            if len(eligible):
+                content = gray[eligible[-1]+4:bottom-4, x:x+width]
+                if np.mean(content < 55) >= .89:
+                    return True
+    return False
+
+
+def guided_options(scene, bound, *, atlas_bound=False):
+    wait = Option("wait")
+    if (scene is None or scene.screen not in _ALLOWED or not _BLOCKED_SIGNALS.isdisjoint(scene.signals)
+            or _confirmation_visible(scene.frame)):
+        return [wait]
+    world = scene.screen in _WORLD_SCREENS
+    if world and (not scene.inventory_closed or _is_inventory_panel_open(scene.frame)
+                  or (scene.frame is not None and _covered_world(scene.frame))):
+        return [wait]
+    choices = [wait]
+    for action in options(scene, bound, click_durations=(.58,), right_edge=scene.inventory_left):
+        if action.kind == "play":
+            if not world or not action.keys or not set(action.keys).issubset(bound):
+                continue
+            if not action.point and any(key != "flask" and not key.startswith("move_") for key in action.keys):
+                if (not scene.cursor or len(action.keys) != 1 or not isinstance(bound, dict)
+                        or bound.get(action.keys[0]) not in PREPARATIONS):
+                    continue
+                action = replace(action, point=tuple(scene.cursor), label="preparation")
+            if action.point and not _guided_pointer(scene, action):
+                continue
+        elif action.kind == "panel":
+            if not (world and action.label == "open_tab_map" and action.label in bound):
+                continue
+        elif not _guided_pointer(scene, action):
+            continue
+        choices.append(action)
+    return list(dict.fromkeys(choices))
+
+
+def guided_action_present(action, screen, scene, bound, *, atlas_bound=False):
+    return (scene is not None and scene.screen == screen
+            and action in guided_options(scene, bound, atlas_bound=atlas_bound))
 
 
 def _action_vector(frame, option, *, completed_map=False):
@@ -1594,10 +1737,9 @@ def _has_inventory_grid_frame(frame):
         return False
     area = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     pitch = 576 * .0486
-    x_ok = (
-        _grid_axis(area[328:449].mean(axis=0), 960 * .683, pitch, 12) is not None
-        or _grid_axis(area[395:452].mean(axis=0), 960 * .683, pitch, 12) is not None
-    )
+    pitch_x = 960 * .304 / 12
+    x_ok = any(_grid_axis(area[a:b].mean(axis=0), 960 * .683, pitch_x, 12) is not None
+               for a, b in ((328, 449), (395, 452)))
     y_ok = (
         _grid_axis(area[:, 668:941].mean(axis=1), 576 * .55, pitch, 5) is not None
         or _grid_axis(area[:, 810:941].mean(axis=1), 576 * .55, pitch, 5) is not None
@@ -1609,6 +1751,8 @@ def _has_inventory_grid_frame(frame):
     roi = area[315:465, 650:952].astype(np.int16)
     rows = np.flatnonzero((np.diff(roi, axis=0) > 8).mean(axis=1) >= .35)
     cols = np.flatnonzero((np.diff(roi, axis=1) > 7).mean(axis=0) >= .30)
+    if len(rows) > 6 * 4 or len(cols) > 13 * 4:
+        return False
     return _has_periodic_grid_lines(rows, 22, 30) and _has_periodic_grid_lines(cols, 21, 29)
 
 
@@ -1620,6 +1764,27 @@ def _is_inventory_panel_open(frame):
         any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True))
         or _has_inventory_grid_frame(frame)
     )
+
+
+def _confirmation_visible(frame):
+    if frame is None:
+        return False
+    if getattr(frame, "shape", None) != (576, 960, 3):
+        return True
+    center = frame[205:377, 336:624].max(axis=2).astype(np.int16)
+    gradient = np.diff(center, axis=0)
+    paired = (gradient[:, :130] > 9) & (gradient[:, -130:][:, ::-1] > 9)
+    starts = np.flatnonzero(paired.sum(axis=1) >= 40)
+    for top in starts:
+        if top < 30 or (center[top-26:top, 60:-60] < 62).mean() < .6:
+            continue
+        bottom = gradient[top+13:top+34]
+        if not len(bottom):
+            continue
+        bases = (bottom[:, :130] < -9) & (bottom[:, -130:][:, ::-1] < -9)
+        if np.any((bases & paired[top]).sum(axis=1) >= 35):
+            return True
+    return _destroy_confirm_danger_bounds(frame) is not None
 
 
 def _destroy_confirm_danger_bounds(frame):
@@ -1886,6 +2051,39 @@ class Reader:
         self.captured = captured
         self._title_read = None
 
+    def transfer_permits(self, scene, cursor):
+        if not cursor or scene.screen not in ("atlas", "stash"):
+            return ()
+        points = [t.point for t in scene.targets if t.name == "stone" and
+                  abs(t.point[0] - cursor[0]) < 8 and abs(t.point[1] - cursor[1]) < 8]
+        if len(points) != 1:
+            return ()
+        x, y = points[0]
+        if scene.screen == "atlas":
+            if not _is_inventory_panel_open(self.frame) or not _has_inventory_grid_frame(self.frame):
+                return ()
+            cells = _bag_occupied_cells(self.original)
+            if not cells:
+                from .vision_atlas_mapping import scan_inventory_slots_summary
+                inventory = scan_inventory_slots_summary(self.frame, client_y=True)
+                if inventory.get("inventory_open"):
+                    cells = tuple(_pixel(pt) for pt in inventory["safe_loot_points"])
+        else:
+            cells = stock_cells(self.original)
+        if not cells or not any(abs(px - x) <= 4 and abs(py - y) <= 4 for px, py in cells):
+            return ()
+        return ((x, y),) if self._matches_desired_tier(self.item_tier(self.frame, (x, y))) else ()
+
+    def _read_compact_text(self, image, scale, *, contrast=False):
+        if not image.size:
+            return ()
+        if contrast:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            normalized = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+            image = cv2.cvtColor(normalized, cv2.COLOR_GRAY2BGR)
+        padded = cv2.copyMakeBorder(image, 7, 7, 10, 10, cv2.BORDER_REPLICATE)
+        return tuple(row["text"] for row in self.read_text(padded, scale))
+
     def warmup(self):
         self.read_text(np.zeros((36, 96, 3), np.uint8), 1.)
 
@@ -2127,6 +2325,12 @@ class Reader:
             if top_chrome:
                 title_rows = self.region(frame, (420,1,540,36), 4.)
                 title = "".join("".join(row["text"].split()).lower() for row in title_rows)
+                if not title:
+                    title_rows = self.region(frame, (438,5,518,25), 2.)
+                    title = "".join("".join(row["text"].split()).lower() for row in title_rows)
+                if title not in ("세계", "atlas", "world", "아틀라스스킬", "순간이동", "waypoint", "teleport"):
+                    words = self._read_compact_text(frame[4:24,439:519], 3.)
+                    title = "".join("".join(word.split()).lower() for word in words)
                 if title in ("순간이동", "waypoint", "teleport"):
                     return self.waypoint(frame, cursor)
                 if title=="아틀라스스킬" and kind in ("hideout", "unknown") and private_hub:
@@ -2437,6 +2641,12 @@ class Reader:
         x, y = cursor
         lines = [row["text"] for row in rows]
         tier = waystone_tier(lines)
+        if not tier and not any(_tooltip_tier_hint(line) for line in lines):
+            left, top, right, bottom = header_box
+            mid = (left + right) // 2
+            title = frame[top+1:min(bottom,top+53), mid-75:mid+75]
+            compact = self._read_compact_text(title, 2., contrast=True)
+            tier = waystone_tier([*lines, *compact])
         if tier > 1:
             from .vision_waystone_supply import strict_waystone_level
             level = strict_waystone_level(lines,tier)
@@ -2705,6 +2915,16 @@ class Reader:
                 continue
             rows = self.region(frame,(x-25,y-10,x+25,y+10),4.)
             text = "".join("".join(r["text"].split()) for r in rows)
+            if not re.fullmatch(r"\W*지도장[치차지][1|!Il]?\W*", text) and w >= 26:
+                crop = frame[y-6:y+7, x-21:x+21]
+                if crop.size:
+                    padded = cv2.copyMakeBorder(crop, 10, 10, 14, 14, cv2.BORDER_REPLICATE)
+                    for scale in (4.5, 5.):
+                        words = self.read_text(padded, scale)
+                        label = "".join("".join(row["text"].split()) for row in words)
+                        if label == "지도장치":
+                            text = label
+                            break
             if re.fullmatch(r"\W*지도장[치차지][1|!Il]?\W*", text):
                 if all(abs(x - dx) > 24 or abs(y - dy) > 12 for dx, dy in seen_devices):
                     seen_devices.append((x, y))

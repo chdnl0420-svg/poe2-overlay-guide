@@ -11,8 +11,8 @@ def record(action, cursor=(.25,.5)):
 
 
 def test_recorded_pointer_keeps_observed_position_and_kind():
-    assert observed_option(record("click/device")) == Option("click",point=(240,288),duration=.45)
-    assert observed_option(record("transfer/stone")) == Option("transfer",point=(240,288),duration=.45)
+    assert observed_option(record("click/device")) == Option("click",point=(240,288),label="device",duration=.45)
+    assert observed_option(record("transfer/stone")) == Option("transfer",point=(240,288),label="stone",duration=.45)
     assert observed_option(record("click",None)) is None
     assert observed_option(record("click",(-.1,.5))) is None
     assert observed_option(record("pay_currency_auto")) is None

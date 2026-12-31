@@ -39,7 +39,9 @@ def observed_option(row):
         if all(isinstance(v,(float,int)) and 0 <= v <= 1 for v in cursor):
             point = (round(cursor[0]*960), round(cursor[1]*576))
     if kind in ("click","transfer"):
-        return Option(kind,point=point,duration=duration) if point else None
+        return Option(kind, point=point, label=label, duration=duration) if point else None
+    if kind == "hover" and label == "unread" and point:
+        return Option(kind, point=point, label=label, duration=duration)
     if kind == "wait":
         return Option(kind,duration=duration)
     if (kind, label) in (("panel","open_tab_map"),("panel","open_market"),("market_text","waystone_search")):
@@ -138,7 +140,23 @@ def prepare(audits, root, reward_path, directory, *, demonstrations=()):
         except (OSError, ValueError):
             skipped += 1
             continue
-        archive = verified_archived_vectors(root, row, before, opt)
+        try:
+            sample_path = Path(row["before_path"]).resolve().with_name("sample.json")
+            if sample_path.resolve().parent != sample_path.parent:
+                raise ValueError("invalid capture metadata path")
+            sample_record = json.loads(shared_snapshot(sample_path))
+            original_meta = sample_record["action_meta"]
+            if not isinstance(original_meta, dict):
+                raise ValueError("invalid capture metadata")
+            source_mode = original_meta.get("selection_mode", "legacy")
+            exact = load_policy_input(root, row.get("sample_id"), before_sha256=before_bytes,
+                                      after_sha256=after_bytes, vec64=np.asarray(row["vec_64"],np.float32),
+                                      session_id=sid, transition_id=key, observed_action=opt, source_mode=source_mode)
+        except (ValueError, OSError, KeyError, TypeError):
+            skipped += 1
+            continue
+        archive = verified_archived_vectors(root, row, before, opt,
+                                             exact_input_verified=exact is not None and source_mode == "observed_choices")
         if archive is None:
             skipped += 1
             continue
@@ -157,13 +175,6 @@ def prepare(audits, root, reward_path, directory, *, demonstrations=()):
             continue
         seen.add(key)
         sources[source] = sources.get(source, 0) + 1
-        try:
-            exact = load_policy_input(root, row.get("sample_id"), before_sha256=before_bytes,
-                                      after_sha256=after_bytes, vec64=np.asarray(row["vec_64"],np.float32),
-                                      session_id=sid, transition_id=key)
-        except (ValueError, OSError, KeyError):
-            skipped += 1
-            continue
         previous_fingerprints = ()
         prev_image = prev_cursor = prev_vec = None
         captured = float(row.get("captured") or 0.)

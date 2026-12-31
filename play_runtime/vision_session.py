@@ -3368,6 +3368,19 @@ def _modifier_down():
     return any(demo._down(k) for k in _MODIFIER_KEYS)
 
 
+def _check_pending_releases(path, bindings=()):
+    keys = {*bindings, *_MOUSE_KEYS, *_MODIFIER_KEYS, 9, 32}
+    raw = path.read_text(encoding="ascii").strip() if path.exists() else ""
+    if re.fullmatch(r"vk:[0-9]{1,3}(?:,[0-9]{1,3})*", raw):
+        keys.update(int(key) for key in raw[3:].split(","))
+    elif path.exists():
+        keys.update(range(48, 58))
+        keys.update(range(65, 91))
+    if any(not 1 <= key <= 254 or demo._down(key) for key in keys):
+        raise _Stop("이전 입력의 해제가 확인되지 않아 중지했습니다.", code="emergency_stop", category="guard")
+    path.unlink(missing_ok=True)
+
+
 def _flag_text(path):
     try:
         return path.read_text(encoding="utf-8", errors="ignore").strip().upper()
@@ -3641,12 +3654,24 @@ def _shutdown(session, bot, read):
         finally:
             proc = session.worker
             if proc and proc.poll() is None:
-                if read(bot.WORKER_FILE).get("pid") == proc.pid:
-                    bot.call_worker("shutdown")
                 try:
-                    proc.wait(2)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
+                    if read(bot.WORKER_FILE).get("pid") == proc.pid:
+                        result = bot.call_worker("shutdown")
+                        if isinstance(result, dict) and result.get("pendingReleases"):
+                            raise _Stop("이전 입력 해제를 확인하지 못해 중지했습니다.",
+                                        code="emergency_stop", category="guard")
+                finally:
+                    try:
+                        proc.wait(2)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            if getattr(session, "guided_only", False):
+                                failure = Path(bot.WORKER_FILE).parent / "guided_release_failed.flag"
+                                if not failure.exists():
+                                    failure.write_text("unverified", encoding="ascii")
+                        finally:
+                            proc.terminate()
+                            proc.wait(2)
 
 
 def _play_bindings(text):
@@ -3684,6 +3709,10 @@ def _play_bindings(text):
             bindings[code] = action
         elif name == "use_dodge_roll" and (code == 32 or 65 <= code <= 90):
             bindings[code] = "dodge"
+        elif name == "use_flask_in_slot1" and (48 <= code <= 57 or 65 <= code <= 90):
+            bindings[code] = "flask"
+        elif name == "open_map" and code == 9:
+            bindings[code] = "open_tab_map"
     for code in bindings:
         shared_space = (code == 32 and set(owners[code]) == {"use_dodge_roll", "close_panels"}
                         and active["use_dodge_roll"] == active["close_panels"] == "32")
@@ -3805,7 +3834,12 @@ class _WalkWire:
 def _valid_vision_hold_params(params):
     if not isinstance(params, dict):
         return False
-    if set(params) != {"direction", "attack", "leaseMs", "seq", "owner"}:
+    required = {"direction", "attack", "leaseMs", "seq", "owner"}
+    if "aimX" in params or "aimY" in params:
+        if not params.get("attack") or not all(type(params.get(k)) is int for k in ("aimX", "aimY")):
+            return False
+        required.update(("aimX", "aimY"))
+    if set(params) != required:
         return False
     direction = params["direction"]
     attack = params["attack"]
@@ -3874,7 +3908,10 @@ def _sent_command_labels(command, params, choice, bindings):
         bound_label = bindings.get(vk) if isinstance(bindings, dict) else None
         return [bound_label if isinstance(bound_label, str) and bound_label else default_label]
     if command == "press_key":
-        return list(getattr(choice, "keys", ()) or ())
+        key = params.get("keys", "")
+        code = {"Space": 32, "tab": 9}.get(key, ord(key) if len(key) == 1 else None)
+        label = bindings.get(code)
+        return [label] if label else []
     if command in ("game_panel", "market_text"):
         label = getattr(choice, "label", "") or command
         return [label]
@@ -3944,7 +3981,8 @@ def _cursor_position():
 
 
 def _dispatch(call, lost, action, params, *, allow_own_right=False, allow_m4=False, hold_deadline=None,
-              reservation=None):
+              reservation=None, observed_at=None, observed_client=None, approved_key=None, approved_action=None,
+              approved_gesture=None):
     unsent = True
     try:
         _require(
@@ -3996,9 +4034,25 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False, allow_m4=Fal
             category="guard",
         )
         unsent = False
+        if action != "vision_release" and observed_at is not None:
+            params = dict(params, observedMs=int(observed_at * 1000), observedClient=list(observed_client))
+            if action == "click":
+                params.update(approvedGesture=approved_gesture, approvedAction=approved_action)
+            elif action == "press_key":
+                if not approved_key or not approved_action or params.get("keys") != approved_key:
+                    return {"ok": False, "vetoed": "key_not_approved"}
+                params["approvedKey"] = approved_key
+                params["approvedAction"] = approved_action
+            elif action == "vision_hold" and params.get("attack"):
+                if not approved_action or not re.fullmatch(r"skill_[1-8]", approved_action):
+                    return {"ok": False, "vetoed": "attack_not_approved"}
+                params["approvedAction"] = approved_action
         result = call(action, params)
         if not isinstance(result, dict):
             raise _Stop("입력 워커 응답 형식이 올바르지 않습니다.", code="worker_dispatch", category="worker")
+        if result.get("pendingReleases"):
+            raise _Stop("Ctrl 또는 마우스 해제가 확인되지 않아 입력을 중단했습니다.",
+                        code="emergency_stop", category="guard")
         if result.get("emergencyStopped") or result.get("error") == "EMERGENCY_STOPPED":
             raise _Stop("긴급 중지가 감지되어 중지했습니다.", code="emergency_stop", category="guard")
         if result.get("nativeFatal"):
@@ -4007,7 +4061,7 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False, allow_m4=Fal
             unsent = (not any(result.get(k) for k in ("clicks","interrupted","redirected","sent"))
                       and bool(result.get("vetoed") or result.get("skipped") or _is_cooldown_result(result)
                                or result.get("error") in ("GAME_NOT_FOREGROUND","OUTSIDE_GAME","STOPPED","NO_WINDOW")))
-        if _is_cooldown_result(result):
+        if _is_cooldown_result(result) or result.get("vetoed"):
             return result
         err = str(result.get("error") or "")
         if err == "GAME_NOT_FOREGROUND":
@@ -4299,63 +4353,91 @@ def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto=None
     return scene
 
 
-def _score_ui(offer, shot, view, send, *, frames=None):
-    from .vision_score_scene import is_safe_grid_point, options, tracked_point
-    action = offer.action
-    point = action.point
-    if action.kind not in ("click", "hover", "transfer") or not point:
-        return False
-    if not action.label and not is_safe_grid_point(point[0], point[1]):
-        return False
-    if frames is not None and action.kind == "click" and action.label in ("device", "waypoint", "stash", "supply_vendor"):
-        pair = frames()
-        if pair is None:
-            return False
-        before, after = pair
-        if before is not None and after is not None:
-            tracked = tracked_point(action, before, after)
-            if tracked is None:
-                return False
-            point = tracked
-    verify_spend = action.label in ("buy_t1", "atlas_allocate")
+def _command_executed(result):
+    return (isinstance(result, dict) and result.get("ok") is True and not _is_cooldown_result(result)
+            and not any(result.get(k) for k in ("error", "skipped", "redirected", "vetoed",
+                                                 "dropped", "stale", "interrupted")))
 
-    def visible():
-        scene = view()
-        if scene is None or scene.screen != offer.screen:
-            return False
-        current = options(scene, ())
-        return action in current or any(
-            item.kind == action.kind and item.label == action.label and math.dist(item.point, point) <= 3
-            for item in current
-        )
 
-    if verify_spend and not visible():
+def _guided_recheck(choice, screen, scene, bound, captured, now):
+    from .vision_score_scene import guided_action_present
+    return 0 <= now - captured <= .35 and guided_action_present(choice, screen, scene, bound)
+
+
+def _guided_key(choice, bindings):
+    if choice.kind == "panel" and choice.label == "open_tab_map":
+        return "tab" if bindings.get(9) == choice.label else None
+    if choice.kind != "play":
+        return None
+    keys = set(choice.keys) - _MOVE_KEYS
+    codes = [code for code, name in bindings.items() if name in keys and code not in _MOUSE_KEYS]
+    if len(keys) != 1 or len(codes) != 1:
+        return None
+    code = codes[0]
+    return "Space" if code == 32 else chr(code)
+
+
+def _guided_command_matches(choice, command, params, rect, bindings, sent=()):
+    if command == "vision_release":
+        return True
+    if sent and command != "vision_hold":
         return False
-    l, t, w, h = shot["client"]
-    x = l + round(w * point[0] / 960)
-    y = t + round(h * point[1] / 576)
-    skip_curve = (
-        action.kind == "transfer"
-        and action.label == "buy_t1"
-        and offer.screen == "vendor"
-        and (shot.get("cursorX"), shot.get("cursorY")) == (x, y)
-    )
-    if skip_curve:
-        if _cursor_position() != (x, y):
+    aimed_hold = command == "vision_hold" and params.get("attack")
+    aimed_key = command == "press_key" and (choice.point or "aimX" in params or "aimY" in params)
+    if command in ("mouse_curve", "click") or aimed_hold or aimed_key:
+        if choice.kind not in ("play", "hover", "click", "transfer"):
             return False
-    else:
-        if send("mouse_curve", dict(x=x, y=y, duration=55)).get("ok") is not True:
+        if not choice.point:
             return False
-        if action.kind == "hover":
+        x, y = choice.point
+        left, top, width, height = rect
+        actual_point = (params.get("aimX"), params.get("aimY")) if aimed_hold or aimed_key else (params.get("x"), params.get("y"))
+        if actual_point != (left + round(width*x/960), top + round(height*y/576)):
+            return False
+    if command in ("mouse_curve", "click"):
+        if command == "mouse_curve":
             return True
-        if verify_spend and not visible():
+        if choice.kind in ("click", "transfer"):
+            return (params.get("button") == "left" and bool(params.get("ctrl")) == (choice.kind == "transfer")
+                    and bool(choice.label) and (choice.kind != "transfer" or choice.label == "stone"))
+        if choice.kind != "play" or params.get("ctrl"):
             return False
+        code = _CLICK_BUTTON_BINDINGS.get(params.get("button"), (None,))[0]
+        return code is not None and bindings.get(code) in choice.keys
+    if command == "press_key":
+        key = params.get("keys")
+        if not key or key != _guided_key(choice, bindings):
+            return False
+        return bool(params.get("dodge")) == ("dodge" in choice.keys)
+    if command == "vision_hold" and choice.kind == "play":
+        held = set(_vision_hold_labels(params, bindings))
+        return (bool(held) and held == set(choice.keys).difference(sent)
+                and not set(sent).intersection(_MOVE_KEYS) and set(sent).issubset(choice.keys)
+                and (not params.get("attack") or bool(held - _MOVE_KEYS)))
+    return False
+
+
+def _score_ui(offer, shot, view, send, *, frames=None):
+    from .vision_score_scene import guided_action_present
+
+    action = offer.action
+    if action.kind not in ("click", "hover", "transfer") or not action.label or not action.point:
+        return False
+    if not guided_action_present(action, offer.screen, view(), ()):
+        return False
+    left, top, width, height = shot["client"]
+    x = left + round(width * action.point[0] / 960)
+    y = top + round(height * action.point[1] / 576)
+    if not _command_executed(send("mouse_curve", dict(x=x, y=y, duration=55))):
+        return False
+    if action.kind == "hover":
+        return True
+    if not guided_action_present(action, offer.screen, view(), ()):
+        return False
     params = dict(x=x, y=y, button="left", holdMs=40, aimed=True)
     if action.kind == "transfer":
         params["ctrl"] = True
-    result = send("click", params)
-    return (result.get("ok") is True and not _is_cooldown_result(result)
-            and not any(result.get(k) for k in ("skipped", "redirected", "vetoed", "error")))
+    return _command_executed(send("click", params))
 
 
 def _run_score_ui_choice(choice, selected, shot, view, send, allow, actions, release_held_inputs):
@@ -5140,7 +5222,7 @@ def _play(
             from .vision_score_run import ScoreRun
             score_run = ScoreRun(root_path, predictor, diag.session_id)
             stack.callback(score_run.close)
-            diag.pure_vision_ai = True
+            diag.pure_vision_ai = False
             diag.score_snapshot = score_run.snapshot()
             _placeholder_pol = (0, 0, 0, hashlib.sha256(b"pure_score_run_v1").hexdigest())
             if (isinstance(expected_snapshot, tuple) and expected_snapshot
@@ -5467,8 +5549,12 @@ def _play(
 
             clean_zero_flags()
             guard_fn()
+            _check_pending_releases(Path(bot.WORKER_FILE).parent / "guided_release_failed.flag", bindings)
             diag.stage("worker", "입력 워커 시작")
             session = controller.Session(queue.Queue())
+            session.guided_only = score_run is not None
+            if session.guided_only:
+                session.approved_binding_hash = hashlib.sha256(config_text.encode("utf-8")).hexdigest()
             escape_thread = threading.Thread(target=session.watch_escape, daemon=True)
             escape_thread.start()
             _require(
@@ -5632,21 +5718,27 @@ def _play(
                     skill_frame = frame
                     def available_controls():
                         if resolved_kind in ("field", "combat"):
-                            bound = _score_controls(skill_frame,bindings,slots)
-                            if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
-                                bound["flask"] = ""
-                            return bound
-                        bound = {v: v for v in bindings.values()}
-                        bound.setdefault("flask", "1")
-                        return bound
+                            return _score_controls(skill_frame,bindings,slots)
+                        return {v: v for v in bindings.values()}
                     had_clear = zone_id in score_run.book.cleared
+                    def observe(frame_to_read, raw, position, when, *, recheck=False):
+                        score_run.reader.log_atlas_open = zone_tracker.log_atlas_open
+                        if zone_tracker.log_loading:
+                            return None
+                        scene = score_run.observe_choices(frame_to_read, resolved_kind, zone_id, position,
+                                                          zone_tracker.is_atlas_map, when, raw)
+                        if scene is None:
+                            return None
+                        return _score_map_scene(scene, frame_to_read, raw, tab_map_guard, bot, when, "",
+                                                fresh=recheck)
+
+                    raw = demo.client_view(shot, image, rect, native=True)
                     planning = time.monotonic()
                     decision = _score_decision(score_run,
                         frame, captured=after, zone=zone_id, kind=resolved_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
                         atlas_bound=bool(atlas_binding(config_text)), cursor=cursor,
-                        native_frame=demo.client_view(shot, image, rect, native=True)
-                        if resolved_kind in ("hideout", "town") else None,
+                        native_frame=raw, scene=lambda: observe(frame, raw, cursor, after),
                     )
                     stages = dict(capture=round((reading-after)*1000),observe=round((planning-reading)*1000),
                                   policy=round((time.monotonic()-planning)*1000),worker=0)
@@ -5657,7 +5749,7 @@ def _play(
                             map_clear_verified=new_clear, clear_event_key=zone_id if new_clear else None,
                         )
                         count, bar_count, perf_target_xy = _build_combat_exam_observation(
-                            None, score_run, decision
+                            decision, score_run, decision
                         )
                         perf_events.observe_combat_state(
                             zone_key=_perf_z_name, zone_kind=pre_kind, deaths_delta=_perf_deaths_delta,
@@ -5666,6 +5758,12 @@ def _play(
                         )
                     selected = decision or score_run.pending
                     if selected is None:
+                        release_held_inputs()
+                        return
+                    if selected.zone != zone_id:
+                        release_held_inputs()
+                        score_run.hold_failed(after, zone_id, "selection_zone_changed")
+                        diag.record_drop("selection_zone_changed")
                         return
                     choice = selected.action
                     sustained = bool(choice.keys and (any(k in _MOVE_KEYS for k in choice.keys) or
@@ -5673,6 +5771,14 @@ def _play(
                                          in ("primary", "channel") for k in choice.keys)))
                     if decision is None and not (sustained and _actions_holding(actions)):
                         return
+                    if decision is None:
+                        from .vision_score_scene import guided_action_present
+                        current_scene = observe(frame, raw, cursor, after, recheck=True)
+                        if not guided_action_present(choice, selected.screen, current_scene, available_controls()):
+                            release_held_inputs()
+                            score_run.hold_failed(after, zone_id, "choice_no_longer_available")
+                            diag.record_drop("choice_no_longer_available")
+                            return
                     aim = choice.point or (480, 200)
                     prediction = dict(keys=list(choice.keys), confidence=selected.probability,
                                       cursor=[aim[0]/960, aim[1]/576])
@@ -5682,11 +5788,13 @@ def _play(
                     start = after
                     rejection = "target_shifted"
                     last_frame = frame
+                    latest_native = None
+                    checked_scene = None
                     completed_command = start
                     sent = []
                     wire = getattr(diag, "_walk_wire", None)
                     def fresh():
-                        nonlocal after, last_frame, rejection
+                        nonlocal after, last_frame, latest_native, rejection
                         guard()
                         if rect != demo._client(hwnd):
                             rejection = "geometry_or_stale"
@@ -5699,6 +5807,7 @@ def _play(
                         _capture_ok(current, hwnd, barrier)
                         after = current["captureStart"]
                         last_frame, _ = demo._crop(current, pixels, rect, native=True)
+                        latest_native = demo.client_view(current, pixels, rect, native=True)
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
                         if esc_latch.triggered or demo.physical_esc_triggered():
@@ -5707,7 +5816,19 @@ def _play(
                         return current
 
                     def view():
-                        return None
+                        nonlocal skill_frame, checked_scene
+                        checked_scene = None
+                        current = fresh()
+                        if current is None:
+                            return None
+                        skill_frame = last_frame
+                        current_kind, changed = zone_tracker.poll(force=True)
+                        if changed or current_kind != resolved_kind or zone_tracker.instance_key != zone_id:
+                            return None
+                        live_cursor = (round((current.get("cursorX", rect[0]) - rect[0]) * 960 / rect[2]),
+                                       round((current.get("cursorY", rect[1]) - rect[1]) * 576 / rect[3]))
+                        checked_scene = observe(last_frame, latest_native, live_cursor, after, recheck=True)
+                        return checked_scene
 
                     def allow():
                         nonlocal rejection
@@ -5716,7 +5837,7 @@ def _play(
                         diag.record_liveness(allow_snap)
                         if not allow_snap.allow_play:
                             raise_liveness_block(allow_snap)
-                        if rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
+                        if selected.zone != zone_id or rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
                             rejection = "stale"
                             return False
                         if esc_latch.triggered or demo.physical_esc_triggered():
@@ -5736,7 +5857,7 @@ def _play(
                         diag.record_liveness(work_snap)
                         if not work_snap.allow_play:
                             raise_liveness_block(work_snap)
-                        if rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
+                        if selected.zone != zone_id or rect != demo._client(hwnd) or zone_tracker.instance_key != zone_id:
                             rejection = "stale"
                             return {"ok": False, "vetoed": "stale"}
                         verify_worker_and_read_seq(require_unchanged=True)
@@ -5751,11 +5872,45 @@ def _play(
                             stop_label=stop_label,
                             mode_label=mode_label,
                         )
+                        if not _guided_command_matches(choice, command, params, rect, bindings, sent):
+                            rejection = "command_outside_choice"
+                            return {"ok": False, "vetoed": rejection}
+                        if command != "vision_release":
+                            current_scene = view() if choice.kind in ("play", "panel") else checked_scene
+                            current_controls = available_controls() if choice.kind in ("play", "panel") else ()
+                            if (choice.kind == "play" and choice.keys and selected.skill_name
+                                    and current_controls.get(choice.keys[-1]) != selected.skill_name):
+                                rejection = "skill_changed"
+                                return {"ok": False, "vetoed": rejection}
+                            if not _guided_recheck(choice, selected.screen, current_scene, current_controls,
+                                                    after, time.monotonic()):
+                                rejection = "choice_no_longer_available"
+                                return {"ok": False, "vetoed": rejection}
+                            if not allow():
+                                rejection = "stale_or_unsafe_selection"
+                                return {"ok": False, "vetoed": rejection}
+                            verify_worker_and_read_seq(require_unchanged=True)
+                            if time.monotonic() - after > .35:
+                                rejection = "stale"
+                                return {"ok": False, "vetoed": rejection}
+                            if choice.point and command != "mouse_curve":
+                                x, y = choice.point
+                                expected = rect[0] + round(rect[2]*x/960), rect[1] + round(rect[3]*y/576)
+                                if _cursor_position() != expected:
+                                    rejection = "cursor_moved"
+                                    return {"ok": False, "vetoed": rejection}
                         m4 = command == "click" and params.get("button") == "x1"
                         begin = time.monotonic()
                         if command != "mouse_curve":
                             stages.setdefault("input",round((begin-start)*1000))
-                        result = _dispatch(bot.call_worker, lost, command, params,
+                        approved_action = choice.keys[-1] if choice.keys else choice.label
+                        if approved_action == "mouse_right" and "mouse_right" in slots:
+                            approved_action = f"skill_{slots['mouse_right']}"
+                        elif approved_action == "mouse_left":
+                            approved_action = "skill_1"
+                        result = _dispatch(bot.call_worker, lost, command, params, observed_at=after, observed_client=rect,
+                                           approved_key=_guided_key(choice, bindings) if command == "press_key" else None,
+                                           approved_action=approved_action, approved_gesture=choice.kind,
                                            allow_own_right=_actions_holding_right(actions),allow_m4=m4)
                         at = time.monotonic()
                         completed_command = at
@@ -5763,8 +5918,7 @@ def _play(
                         if wire is not None:
                             wire.record(command, params, result, at)
                         diag.record_attack_response(getattr(session, "worker", None), command, params, result)
-                        if _is_cooldown_result(result) or any(result.get(k) for k in (
-                                "error", "skipped", "redirected", "vetoed", "dropped", "stale", "interrupted")):
+                        if not _command_executed(result):
                             rejection = "worker_rejected"
                             return {"ok": False, "vetoed": "worker_rejected"}
                         labels = _sent_command_labels(command, params, choice, bindings)
@@ -5780,18 +5934,6 @@ def _play(
                             if acked:
                                 tab_map_guard.record_toggle(bot.count_tab_overlay_wall_pixels_bgr(last_frame),after)
                                 diag.record_gate("tab_overlay_map_open")
-                        elif choice.kind == "panel" and choice.label == "open_market":
-                            release_held_inputs()
-                            acked = send("game_panel", dict(panel="market")).get("ok") is True
-                        elif choice.kind == "market_text":
-                            release_held_inputs()
-                            text = "경로석" if choice.label == "waystone_search" else ""
-                            if text:
-                                acked = send("market_text", dict(text=text)).get("ok") is True
-                        elif choice.kind == "panel" and choice.label in ("open_atlas_tree","close_atlas_tree"):
-                            release_held_inputs()
-                            if atlas_binding(config_text):
-                                acked = send("press_key",dict(keys="Ctrl+U",holdMs=45)).get("ok") is True
                         elif choice.kind != "play":
                             acked = _run_score_ui_choice(
                                 choice, selected, shot, view, send, allow, actions, release_held_inputs
@@ -5799,7 +5941,7 @@ def _play(
                         elif choice.keys == ("flask",):
                             release_held_inputs()
                             if allow():
-                                acked = send("press_key", dict(keys="1", holdMs=45)).get("ok") is True
+                                acked = send("press_key", dict(keys=_guided_key(choice, bindings), holdMs=45)).get("ok") is True
                         else:
                             if wire is not None:
                                 wire.begin(

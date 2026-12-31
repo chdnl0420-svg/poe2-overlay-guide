@@ -30,13 +30,14 @@ from .vision_score_scene import (
     STATE_DIM,
     Option,
     Reader,
+    Scene,
     _overlay_crop,
     encode_visual_state,
     map_complete,
     normalize_zone_kind,
     pure_action_groups,
     pure_features,
-    pure_options,
+    guided_options,
     reward_net_action_vec,
 )
 from .vision_survey import remaining_surface
@@ -157,6 +158,7 @@ class Offer:
     offset: tuple | None = None
     stalled: float = 0.0
     blocked_dir: tuple | None = None
+    observed_target: tuple | None = None
 
 
 def _fallback_encode_96(frame):
@@ -218,6 +220,7 @@ class ScoreRun:
         folder = self.root / "score_rl"
         folder.mkdir(parents=True, exist_ok=True)
         self._closed = False
+        self.reader = Reader()
         self.reward_net, self._reward_net_sig = self._load_reward_net_with_sig()
         self._reward_net_last_check = time.monotonic()
         self._reward_net_last_sync = self._reward_net_last_check
@@ -237,6 +240,7 @@ class ScoreRun:
         self.session = session
         self.encoder = encoder
         self.policy = self._load_or_migrate_policy(folder)
+        self.policy.begin_guided_replay()
         self.book = Expedition(folder)
         self.log_path = folder / "decisions.jsonl"
         self.journal = DecisionJournal(self.log_path)
@@ -764,6 +768,7 @@ class ScoreRun:
         with self._audit_condition:
             self._closed = True
         self._audit_writer.shutdown(wait=True)
+        self.reader.close()
         if self._banner_thread is not None and self._banner_thread.is_alive():
             self._banner_thread.join(timeout=0.5)
         if self._ocr_reader is not None:
@@ -833,9 +838,29 @@ class ScoreRun:
                                                          kwargs={"min_batch": 1}, daemon=True)
             self._audit_upload_thread.start()
 
+    def observe_choices(self, frame, kind, zone, cursor, atlas, captured, native_frame=None):
+        from . import demo_recording as demo
+        from .vision_score_scene import inventory_boundary, _confirmation_visible
+        from .vision_session import _score_frame_safety
+        if (kind in ("unknown", "other", "") or not zone or _confirmation_visible(frame)
+                or not isinstance(frame, np.ndarray) or frame.shape != (576, 960, 3)):
+            return Scene("unknown")
+        raw = native_frame if native_frame is not None else frame
+        self.reader.bind(frame, raw, captured)
+        self.reader.desired_tier = self.book.desired_tier
+        observed = self.reader.read(frame, kind, _score_frame_safety(frame), cursor, atlas, False,
+                                    private_hub=str(zone).startswith("Hideout"))
+        if observed is None or (observed.screen in ("field", "town", "hideout") and not demo._panel_hud(frame)):
+            return Scene("unknown")
+        from dataclasses import replace
+        return replace(observed, frame=frame, inventory_left=inventory_boundary(raw.shape[1], raw.shape[0]),
+                       transfer_points=self.reader.transfer_permits(observed, cursor))
+
     def offer(self, frame, *, captured, zone="", kind="other", atlas=False, deaths=0, bound=(),
               atlas_bound=False, cursor=None, encoded=None, scene=None, native_frame=None):
         if captured <= self.last_frame or (self.pending and captured <= self.ack_time):
+            if self.pending is not None and (self.pending.zone != zone or deaths):
+                self.interrupt()
             return None
         self._maybe_hot_reload_reward_net()
         deaths_n = max(0, int(deaths))
@@ -857,10 +882,17 @@ class ScoreRun:
                    and captured - self.ack_time < previous.action.duration)
         if holding:
             return None
-        frame = private_observation(frame)
         controls = bound() if callable(bound) else bound
-        zk = normalize_zone_kind(kind)
-        choices = pure_options(controls, atlas_bound=bool(atlas_bound), zone_kind=zk)
+        if callable(scene):
+            scene = scene()
+        elif scene is None:
+            scene = self.observe_choices(frame, kind, zone, cursor, atlas, captured, native_frame)
+        if scene is None:
+            self.interrupt()
+            return None
+        choices = guided_options(scene, controls, atlas_bound=atlas_bound)
+        zk = normalize_zone_kind(scene.screen)
+        frame = private_observation(frame)
         state = encode_visual_state(
             frame,
             self._prev_frame,
@@ -927,6 +959,8 @@ class ScoreRun:
                     float(rn_unc) if math.isfinite(rn_unc) else 1.0,
                     {
                         "session_id": self.session,
+                        "selection_mode": "observed_choices",
+                        "observed_target": previous.observed_target,
                         "zone": previous.zone,
                         "screen": previous.screen,
                         "action": self._name(previous.action),
@@ -1002,13 +1036,13 @@ class ScoreRun:
             vectors[index],
             self.policy.chosen_probability,
             len(choices),
-            zk,
+            scene.screen,
             zone,
-            (),
-            (),
-            1.0,
-            1.0,
-            (),
+            tuple(t.name for t in scene.targets),
+            scene.signals,
+            scene.mana,
+            scene.life,
+            scene.bars,
             self.xp,
             None,
             None,
@@ -1019,6 +1053,8 @@ class ScoreRun:
             None,
             stalled_sec,
             None,
+            next(((target.name, *target.point) for target in scene.targets
+                  if target.point == action.point and target.name == action.label), None),
         )
         return self.proposal
 
@@ -1067,6 +1103,7 @@ class ScoreRun:
             t=time.time(),
             session=self.session,
             source="score_policy",
+            selection_mode="observed_choices",
             event=event,
             **timing,
             captured=offer.captured,
@@ -1098,7 +1135,8 @@ class ScoreRun:
                          audit_dropped=self._audit_dropped)
         return dict(
             source="score_policy",
-            pure_ai=True,
+            pure_ai=False,
+            selection_mode="observed_choices",
             state_dim=STATE_DIM,
             action_dim=ACTION_DIM,
             updates=self.policy.updates,

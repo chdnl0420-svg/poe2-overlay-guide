@@ -521,6 +521,473 @@ def test_dispatch_failure_rolls_back_all_held_inputs_and_user_clash_prevented(tm
     assert res["okRight"] is True and res["tracksRightOn"] is True and res["tracksQAfter"] is False
 
 
+def test_guided_worker_rejects_equipped_points_independent_of_inventory_detection(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        int wrong = 0;
+        int checkedPoints = 0;
+        foreach (int width in new int[] { 960, 1280, 1920, 2560, 3440 }) {
+            int height = width == 960 ? 576 : width <= 1280 ? 960 : 1080;
+            foreach (int y in new int[] {80, 135, 192, 270, 300}) {
+                foreach (int x in new int[] {665, 715, 742, 803, 910}) {
+                    int px = (int)Math.Round((double)x * width / 960);
+                    int py = (int)Math.Round((double)y * height / 576);
+                    foreach (bool transfer in new bool[] {false, true}) {
+                        if (AgComputerUseNative.GuidedPointAllowed(px, py, width, height, transfer)) wrong++;
+                        checkedPoints++;
+                    }
+                }
+            }
+        }
+        return new {
+            wrong, checkedPoints,
+            world = AgComputerUseNative.GuidedPointAllowed(481, 240, 960, 576, false),
+            stash = AgComputerUseNative.GuidedPointAllowed(198, 235, 960, 576, true),
+            inventory = AgComputerUseNative.GuidedPointAllowed(720, 350, 960, 576, true),
+            unmodified = AgComputerUseNative.GuidedPointAllowed(720, 350, 960, 576, false),
+            worldTransfer = AgComputerUseNative.GuidedPointAllowed(481, 240, 960, 576, true)
+        };
+    """)
+    assert result["wrong"] == 0 and result["checkedPoints"] == 250
+    assert result["world"] and result["stash"] and result["inventory"]
+    assert not result["unmodified"] and not result["worldTransfer"]
+
+
+def test_guided_click_release_failure_stops_input_and_retries_release(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        var trials = new List<object>();
+        foreach (string fail in new[] {"none", "button", "ctrl"}) {
+            AgComputerUseNative.EmergencyStopped = false;
+            var releasedCtrl = 0;
+            var releasedButton = 0;
+            var ok = AgComputerUseNative.RunGuidedClick(
+                () => true,
+                down => down || ++releasedButton > 1 || fail != "button",
+                down => down || ++releasedCtrl > 1 || fail != "ctrl",
+                5);
+            trials.Add(new { ok, releasedCtrl, releasedButton, stopped = AgComputerUseNative.EmergencyStopped });
+        }
+        return new { trials };
+    """)
+    normal, button, ctrl = result["trials"]
+    assert normal == {"ok": True, "releasedCtrl": 1, "releasedButton": 1, "stopped": False}
+    assert button == {"ok": False, "releasedCtrl": 1, "releasedButton": 2, "stopped": True}
+    assert ctrl == {"ok": False, "releasedCtrl": 2, "releasedButton": 1, "stopped": True}
+
+
+def test_stop_during_final_preflight_prevents_new_button_or_modifier_down(tmp_path: Path):
+    data = _run_cs_harness(tmp_path, """
+        var log = new List<string>();
+        for (var stopOn = 1; stopOn <= 2; stopOn++) {
+            AgComputerUseNative.EmergencyStopped = false;
+            var checks = 0;
+            var ok = AgComputerUseNative.RunGuidedClick(
+                () => { if (++checks == stopOn) AgComputerUseNative.EmergencyStopped = true; return true; },
+                down => { log.Add(down ? "click" : "button_up"); return true; },
+                down => { log.Add(down ? "ctrl" : "ctrl_up"); return true; }, 5);
+            if (ok) log.Add("accepted");
+            log.Add("end");
+        }
+        return new { log };
+    """)
+    assert data["log"] == ["end", "ctrl", "ctrl_up", "end"]
+
+
+def test_guided_hold_is_bound_to_observed_point_for_down_keep_and_watchdog(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        const string owner = "abcdabcdabcdabcdabcdabcdabcdabcd";
+        var x = 470;
+        var events = new List<string>();
+        var hooks = new AgComputerUseNative.VisionHoldHooks {
+            SendKey = (vk, up) => true,
+            SendMouseRight = down => { events.Add(down ? "down" : "up"); return true; },
+            IsKeyDown = vk => false,
+            CanHold = (h, p, d) => true,
+            IsCursorInCombatArea = h => true,
+            CursorMatches = (h, aimX, aimY) => aimX == x && aimY == 250,
+            ClientBounds = h => new int[] {0, 0, 960, 576},
+            GetTimestamp = () => 1000000L,
+            TimestampFrequency = 1000000L,
+            IsEmergencyStopped = () => false,
+            IsOwnerAlive = () => true
+        };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        AgComputerUseNative.Observe(1, 1000, new int[] {0, 0, 960, 576});
+        string error;
+        var stale = AgComputerUseNative.VisionHold(owner, 1, "", new ushort[0], "right", true, 0, 350, 1, 2, "", out error, 475, 250);
+        var first = AgComputerUseNative.VisionHold(owner, 2, "", new ushort[0], "right", true, 0, 350, 1, 2, "", out error, 470, 250);
+        x = 495;
+        var keep = AgComputerUseNative.VisionHold(owner, 3, "", new ushort[0], "right", true, 0, 350, 1, 2, "", out error, 470, 250);
+        var held = AgComputerUseNative.VisionHeld;
+        var next = AgComputerUseNative.VisionHold(owner, 4, "", new ushort[0], "right", true, 0, 350, 1, 2, "", out error, 495, 250);
+        x = 478;
+        AgComputerUseNative.WatchVisionHold();
+        return new { stale, first, keep, held, next, events, final = AgComputerUseNative.VisionHeld };
+    """)
+    assert not result["stale"] and result["first"] and not result["keep"]
+    assert not result["held"] and result["next"] and not result["final"]
+    assert result["events"] == ["down", "up", "down", "up"]
+
+
+def test_guided_releases_stay_pending_until_confirmed_and_reject_new_down(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        var ups = 0;
+        var ctrlUps = 0;
+        var downs = 0;
+        var ok = AgComputerUseNative.RunGuidedClick(
+            () => true, down => down || ++ups >= 4, down => down || ++ctrlUps >= 3, 5);
+        var pending = AgComputerUseNative.PendingGuidedReleases;
+        var again = AgComputerUseNative.RunGuidedClick(() => true,
+            down => { if (down) downs++; return true; }, null, 5);
+        AgComputerUseNative.WatchVisionHold();
+        var remaining = AgComputerUseNative.PendingGuidedReleases;
+        AgComputerUseNative.WatchVisionHold();
+        var ctrlPending = AgComputerUseNative.PendingGuidedReleases;
+        AgComputerUseNative.DrainGuidedReleases(120);
+        return new { ok, pending, again, downs, remaining, ctrlPending, ups, ctrlUps,
+            final = AgComputerUseNative.PendingGuidedReleases,
+            stopped = AgComputerUseNative.EmergencyStopped };
+    """)
+    assert not result["ok"] and not result["again"] and result["downs"] == 0
+    assert (result["pending"], result["remaining"], result["ctrlPending"], result["final"]) == (2, 2, 1, 0)
+    assert result["ups"] == 4 and result["ctrlUps"] == 3 and result["stopped"]
+
+
+def test_guided_deadline_expires_during_modifier_delay_and_preserves_key_release(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        long ticks = 1000;
+        var log = new List<string>();
+        var hooks = new AgComputerUseNative.VisionHoldHooks {
+            GetTimestamp = () => ticks,
+            ClientBounds = h => new int[] {0, 0, 960, 576},
+            TimestampFrequency = 1000
+        };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        AgComputerUseNative.Observe(1, 800, new int[] {0, 0, 960, 576});
+        var ok = AgComputerUseNative.RunGuidedClick(
+            () => true, down => { log.Add("mouse"); return true; },
+            down => { log.Add(down ? "ctrl_down" : "ctrl_up"); ticks += 210; return true; }, 5);
+        var stale = AgComputerUseNative.ObservationCurrent();
+        AgComputerUseNative.Observe(1, ticks + 100, new int[] {0, 0, 960, 576});
+        var future = AgComputerUseNative.ObservationCurrent();
+        return new { ok, stale, future, log };
+    """)
+    assert not result["ok"] and not result["stale"] and not result["future"]
+    assert result["log"] == ["ctrl_down", "ctrl_up"]
+
+
+def test_authorized_transfer_loses_permission_after_window_moves_or_resizes(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        int[] bounds = {0, 0, 960, 576};
+        var events = new List<string>();
+        var hooks = new AgComputerUseNative.VisionHoldHooks {
+            GetTimestamp = () => 1000,
+            TimestampFrequency = 1000,
+            ClientBounds = h => bounds
+        };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        AgComputerUseNative.Observe(1, 990, new int[] {0, 0, 960, 576});
+        var click = AgComputerUseNative.RunGuidedClick(
+            () => true, down => { events.Add("mouse"); return true; },
+            down => { events.Add(down ? "ctrl_down" : "ctrl_up"); bounds[0] = 500; return true; }, 5);
+        var moved = AgComputerUseNative.ObservationCurrent();
+        bounds[0] = 0;
+        bounds[2] = 1280;
+        var resized = AgComputerUseNative.ObservationCurrent();
+        return new { click, moved, resized, events };
+    """)
+    assert not result["click"] and not result["moved"] and not result["resized"]
+    assert result["events"] == ["ctrl_down", "ctrl_up"]
+
+
+def test_worker_reports_unresolved_release_after_shutdown_budget(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        var canRelease = false;
+        var clicked = AgComputerUseNative.RunGuidedClick(
+            () => true, down => down || canRelease, down => down || canRelease, 5);
+        var drained = AgComputerUseNative.DrainGuidedReleases(20);
+        var count = AgComputerUseNative.PendingGuidedReleases;
+        var pending = AgComputerUseNative.PendingGuidedKeys;
+        canRelease = true;
+        var final = AgComputerUseNative.DrainGuidedReleases(100);
+        return new { clicked, drained, count, pending, final, stopped = AgComputerUseNative.EmergencyStopped };
+    """)
+    assert not result["clicked"] and not result["drained"] and result["count"] == 2
+    assert result["final"] and result["stopped"]
+    assert sorted(result["pending"]) == [1, 17]
+
+
+def test_control_release_waits_for_pending_mouse_up(tmp_path: Path):
+    data = _run_cs_harness(tmp_path, """
+        var events = new List<string>();
+        var ready = false;
+        var ok = AgComputerUseNative.RunGuidedClick(
+            () => true,
+            down => { if (down || ready) events.Add(down ? "button_down" : "button_up"); return down || ready; },
+            down => { events.Add(down ? "ctrl_down" : "ctrl_up"); return true; }, 5);
+        AgComputerUseNative.RetryGuidedReleases();
+        var pending = AgComputerUseNative.PendingGuidedReleases;
+        ready = true;
+        var drained = AgComputerUseNative.DrainGuidedReleases(120);
+        return new { ok, pending, drained, events };
+    """)
+    assert not data["ok"] and data["pending"] == 2 and data["drained"]
+    assert data["events"] == ["ctrl_down", "button_down", "button_up", "ctrl_up"]
+
+
+def test_final_mouse_dispatch_preserves_aim_and_transfer_purpose():
+    source = _read_worker_source()
+    assert "SendMouseFlagVerified(pressed ? down : up, data, x, y, transfer)" in source
+    assert "SendVerifiedInput(inp, release, aimX, aimY, transfer)" in source
+    assert "GuidedDownAllowed(aimX, aimY, transfer)" in source
+    assert "DispatchVisionAttackLocked(0, true, aimX, aimY)" in source
+    assert "DispatchVisionAttackLocked(pressAttackVk, true, aimX, aimY)" in source
+
+
+def test_final_physical_checks_run_inside_dispatch_lock(tmp_path, monkeypatch):
+    import sys
+
+    source = _read_worker_source()
+    original = "return SendInput(1, input, size);"
+    assert source.count(original) == 1
+    source = source.replace(original, "return 1;")
+    source = source.replace("public static bool GuidedOnly { get; set; }", """
+        public static bool GuidedOnly { get; set; }
+        public static bool InGate() { return Monitor.IsEntered(inputGate); }
+        public static uint MockDown() {
+            var input = new INPUT[1];
+            input[0].type = INPUT_MOUSE;
+            return SendVerifiedInput(input, false, 410, 220, true);
+        }
+    """)
+    monkeypatch.setattr(sys.modules[__name__], "_read_worker_source", lambda: source)
+    result = _run_cs_harness(tmp_path, """
+        var change = "";
+        var hooks = new AgComputerUseNative.VisionHoldHooks {
+            GetTimestamp = () => AgComputerUseNative.InGate() && change == "time" ? 2000 : 1000,
+            TimestampFrequency = 1000,
+            ClientBounds = h => new int[] {0, 0, 960, 576},
+            IsCursorInCombatArea = h => true,
+            CursorMatches = (h,x,y) => !(AgComputerUseNative.InGate() && change == "cursor"),
+            IsKeyDown = key => key == 17 && !(AgComputerUseNative.InGate() && change == "ctrl")
+        };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        AgComputerUseNative.Observe(1, 999, new int[] {0, 0, 960, 576});
+        var eligible = AgComputerUseNative.MockDown();
+        change = "cursor";
+        var cursor = AgComputerUseNative.MockDown();
+        change = "ctrl";
+        var ctrl = AgComputerUseNative.MockDown();
+        change = "time";
+        var time = AgComputerUseNative.MockDown();
+        return new { eligible, cursor, ctrl, time };
+    """)
+    assert result == {"eligible": 1, "cursor": 0, "ctrl": 0, "time": 0}
+
+
+def test_guided_click_losing_control_does_not_fall_back_to_left_click(tmp_path):
+    data = _run_cs_harness(tmp_path, """
+        var ctrl = true;
+        var hooks = new AgComputerUseNative.VisionHoldHooks { IsKeyDown = vk => vk == 17 && ctrl };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        var expected = AgComputerUseNative.ModifiersMatch(true);
+        var plain = AgComputerUseNative.ModifiersMatch(false);
+        ctrl = false;
+        return new { expected, plain, lost = AgComputerUseNative.ModifiersMatch(true) };
+    """)
+    assert data == {"expected": True, "plain": False, "lost": False}
+
+
+def test_running_hold_keeps_its_own_window_geometry_after_new_observation(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        var bounds = new int[] { 0, 0, 960, 576 };
+        var events = new List<string>();
+        var hooks = new AgComputerUseNative.VisionHoldHooks {
+            SendKey = (vk, up) => { events.Add(up ? "KU" : "KD"); return true; },
+            SendMouseRight = down => { events.Add(down ? "MD" : "MU"); return true; },
+            IsKeyDown = vk => false,
+            CanHold = (h, p, d) => true,
+            IsCursorInCombatArea = h => true,
+            ClientBounds = h => bounds,
+            CursorMatches = (h, x, y) => true,
+            GetTimestamp = () => 1000000L,
+            TimestampFrequency = 1000000L,
+            IsEmergencyStopped = () => false,
+            IsOwnerAlive = () => true
+        };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        string error;
+        const string owner = "0123456789abcdef0123456789abcdef";
+        AgComputerUseNative.Observe(1, 1000, bounds);
+        var moving = AgComputerUseNative.VisionHold(owner, 1, "up", new ushort[] {87}, "", false, 0, 350, 1, 2, "", out error);
+        bounds[0] += 50;
+        AgComputerUseNative.Observe(1, 1000, bounds);
+        AgComputerUseNative.WatchVisionHold();
+        var afterMove = AgComputerUseNative.VisionHeld;
+        var attacking = AgComputerUseNative.VisionHold(owner, 2, "", new ushort[0], "right", true, 0, 350, 1, 2, "", out error, 300, 300);
+        bounds[3] += 100;
+        AgComputerUseNative.WatchVisionHold();
+        return new { moving, attacking, afterMove, afterAttack = AgComputerUseNative.VisionHeld, events };
+    """)
+    assert result["moving"] and result["attacking"]
+    assert not result["afterMove"] and not result["afterAttack"]
+    assert result["events"] == ["KD", "KU", "MD", "MU"]
+
+
+def test_guided_hold_releases_when_modifier_changes_without_a_new_down(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        var modifier = -1;
+        var events = new List<string>();
+        var hooks = new AgComputerUseNative.VisionHoldHooks {
+            SendKey = (vk, up) => true,
+            SendMouseRight = down => { events.Add(down ? "down" : "up"); return true; },
+            IsKeyDown = vk => vk == modifier,
+            CanHold = (h, p, d) => true,
+            IsCursorInCombatArea = h => true,
+            ClientBounds = h => new int[] {0, 0, 960, 576},
+            CursorMatches = (h, x, y) => true,
+            GetTimestamp = () => 1000000L, TimestampFrequency = 1000000L,
+            IsEmergencyStopped = () => false, IsOwnerAlive = () => true
+        };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        AgComputerUseNative.Observe(1, 1000, new int[] {0, 0, 960, 576});
+        string error;
+        var prevented = 0;
+        foreach (var key in new int[] {16, 17, 18}) {
+            modifier = -1;
+            AgComputerUseNative.VisionHold("0123456789abcdef0123456789abcdef", key, "", new ushort[0],
+                "right", true, 0, 350, 1, 2, "", out error, 300, 300);
+            modifier = key;
+            AgComputerUseNative.WatchVisionHold();
+            if (!AgComputerUseNative.VisionHeld) prevented++;
+        }
+        return new { prevented, events };
+    """)
+    assert result == {"prevented": 3, "events": ["down", "up"] * 3}
+
+
+def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):
+    source = _read_worker_source()
+    validator = re.search(r"(?s)(function Test-GuidedBinding\b.*?\r?\n\})", source)
+    assert validator
+    config = tmp_path / "test.ini"
+    config.write_text("[GENERAL]\nlast_selected_KBM_input_mode=wasd\nuser_input_mode=wasd\n"
+                      "[ACTION_KEYS]\nuse_flask_in_slot1=49\n"
+                      "[WASD_ACTION_KEYS]\nuse_flask_in_slot1=51\nopen_map=9\nuse_bound_skill4=81\n"
+                      "use_bound_skill3=2\nuse_dodge_roll=32\nclose_panels=32\n", encoding="utf-8")
+    script = tmp_path / "test_binding.ps1"
+    script.write_text(validator[1] + f"\n$path = '{config}'\n" + """
+@(
+    (Test-GuidedBinding '3' 'flask' $path)
+    (Test-GuidedBinding '1' 'flask' $path)
+    (Test-GuidedBinding 'Q' 'flask' $path)
+    (Test-GuidedBinding 'Q' 'skill_4' $path)
+    (Test-GuidedBinding 'tab' 'open_tab_map' $path)
+    (Test-GuidedBinding 'Space' 'dodge' $path)
+    (Test-GuidedBinding 'Q' 'skill_5' $path)
+    (Test-GuidedBinding 'right' 'skill_3' $path)
+    (Test-GuidedBinding 'right' 'skill_4' $path)
+) | ConvertTo-Json -Compress
+""", encoding="utf-8-sig")
+    result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                             "-File", str(script)], capture_output=True, check=True, timeout=20)
+    assert json.loads(result.stdout) == [True, False, False, True, True, True, False, True, False]
+
+
+def test_final_check_blocks_moved_key_aim_and_stop_during_geometry_read(tmp_path: Path):
+    result = _run_cs_harness(tmp_path, """
+        var currentX = 520;
+        var stopping = false;
+        var hooks = new AgComputerUseNative.VisionHoldHooks {
+            GetTimestamp = () => 1000,
+            TimestampFrequency = 1000,
+            IsCursorInCombatArea = h => currentX < 600,
+            CursorMatches = (h, x, y) => x == currentX && y == 205,
+            ClientBounds = h => {
+                if (stopping) AgComputerUseNative.EmergencyStopped = true;
+                return new int[] {0, 0, 960, 576};
+            }
+        };
+        AgComputerUseNative.ConfigureVisionHoldHooks(hooks);
+        AgComputerUseNative.GuidedOnly = true;
+        AgComputerUseNative.Observe(1, 999, new int[] {0, 0, 960, 576});
+        var eligible = AgComputerUseNative.GuidedDownAllowed(520, 205);
+        currentX = 523;
+        var drifted = AgComputerUseNative.GuidedDownAllowed(520, 205);
+        currentX = 721;
+        var equipment = AgComputerUseNative.GuidedDownAllowed(721, 205);
+        stopping = true;
+        var late = AgComputerUseNative.GuidedDownAllowed();
+        return new { eligible, drifted, equipment, late };
+    """)
+    assert result == {"eligible": True, "drifted": False, "equipment": False, "late": False}
+
+
+def test_cursor_emergency_stop_and_position_change_share_one_gate(tmp_path, monkeypatch):
+    import sys
+    source = _read_worker_source()
+    assert source.count("return SetCursorPos(x, y);") == 1
+    source = source.replace("return SetCursorPos(x, y);", "return Monitor.IsEntered(inputGate);")
+    source = source.replace("private static bool BotSetCursorPos", "public static bool BotSetCursorPos")
+    monkeypatch.setattr(sys.modules[__name__], "_read_worker_source", lambda: source)
+    result = _run_cs_harness(tmp_path, """
+        var running = AgComputerUseNative.BotSetCursorPos(420, 240);
+        AgComputerUseNative.EmergencyStopped = true;
+        var stopped = AgComputerUseNative.BotSetCursorPos(420, 240);
+        return new { running, stopped };
+    """)
+    assert result == {"running": True, "stopped": False}
+
+
+def test_emergency_request_is_visible_during_a_locked_preflight(tmp_path, monkeypatch):
+    import sys
+    source = _read_worker_source().replace("public static bool GuidedOnly { get; set; }", """
+        public static bool GuidedOnly { get; set; }
+        public static bool CheckStopFromAnotherThread() {
+            var ready = new ManualResetEvent(false);
+            var watcher = new Thread(() => { ready.Set(); EmergencyStopped = true; });
+            bool published;
+            lock (inputGate) {
+                watcher.Start();
+                ready.WaitOne(1000);
+                published = SpinWait.SpinUntil(() => EmergencyStopped, 500);
+            }
+            watcher.Join(1000);
+            return published;
+        }
+    """)
+    monkeypatch.setattr(sys.modules[__name__], "_read_worker_source", lambda: source)
+    result = _run_cs_harness(tmp_path, "return new { published = AgComputerUseNative.CheckStopFromAnotherThread() };")
+    assert result["published"]
+
+
+def test_guided_snapshot_rejects_changes_to_mouse_and_movement_in_same_session(tmp_path):
+    source = _read_worker_source()
+    verifier = re.search(r"(?s)(function Test-GuidedSnapshot\b.*?\r?\n\})", source)
+    assert verifier
+    import hashlib
+    initial = "[GENERAL]\nuser_input_mode=wasd\nlast_selected_KBM_input_mode=wasd\n[WASD_ACTION_KEYS]\nmove_up=87\nuse_bound_skill2=5\n"
+    expected = hashlib.sha256(initial.encode()).hexdigest()
+    paths = []
+    for i, value in enumerate((initial, initial.replace("move_up=87","move_up=70"),
+                                initial.replace("skill2=5","skill3=5"), initial.replace("=wasd", "=mouse"))):
+        path = tmp_path / f"layout-{i}.ini"
+        path.write_bytes(value.replace("\n", "\r\n").encode("utf-8-sig"))
+        paths.append(path)
+    script = tmp_path / "test_snapshot.ps1"
+    calls = "\n".join(f"  (Test-GuidedSnapshot '{expected}' '{path}')" for path in paths)
+    script.write_text(verifier[1] + "\n@(\n" + calls + "\n) | ConvertTo-Json -Compress\n", encoding="utf-8-sig")
+    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                          "-File", str(script)], capture_output=True, check=True, timeout=20)
+    assert json.loads(out.stdout) == [True, False, False, False]
+
+
 def test_attack_cursor_allowed_combat_play_area_and_validation(tmp_path: Path) -> None:
     res = _run_cs_harness(
         tmp_path,
@@ -709,6 +1176,7 @@ def test_handle_action_vision_hold_and_release_api_contract(tmp_path: Path) -> N
     script = tmp_path / "handle_action_harness.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
         "$cs = @'\n"
         + cs_code
         + "\n'@\n"
@@ -771,12 +1239,12 @@ def test_handle_action_vision_hold_and_release_api_contract(tmp_path: Path) -> N
         "  conflictReleaseEvents = $conflictReleaseEvents\n"
         "  curveThrewReleased = $curveThrewReleased\n"
         "} | ConvertTo-Json -Depth 6 -Compress\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=30,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"

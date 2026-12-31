@@ -560,6 +560,9 @@ def pending_gem_review(log):
 
 
 class Session(threading.Thread):
+    guided_only = False
+    approved_binding_hash = ""
+
     def __init__(self, events, *, resuming=False):
         super().__init__(daemon=True)
         self.resuming = resuming
@@ -619,7 +622,9 @@ class Session(threading.Thread):
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         self.worker = self.spawn([str(shell), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                                   "-File", str(ASSETS / "game_worker.ps1"), "-StateDir", str(ROOT),
-                                  "-GameHwnd", str(hwnd), "-GamePid", str(pid), "-OwnerPid", str(os.getpid())])
+                                  "-GameHwnd", str(hwnd), "-GamePid", str(pid), "-OwnerPid", str(os.getpid()),
+                                  *(["-GuidedOnly", "-ApprovedBindingHash", self.approved_binding_hash]
+                                    if self.guided_only else [])])
         for _ in range(120):
             if self.worker.poll() is not None or self.stop_event.wait(.1):
                 break

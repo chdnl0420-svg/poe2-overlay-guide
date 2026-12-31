@@ -1,3 +1,4 @@
+from play_runtime.vision_score_scene import Scene
 import time
 
 import numpy as np
@@ -69,13 +70,13 @@ def test_v11509_town_treats_zone_as_hideout_without_map_overtime(tmp_path):
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
     bound = {"move_up": "w", "flask": "1"}
 
-    p_hub = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    p_hub = run.offer(frame, scene=Scene("hideout", inventory_closed=True), captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
     assert p_hub.screen == "hideout"
     assert p_hub.state[1426] == 1.0
     run.ack(p_hub, True, 10.1)
 
-    p_town = run.offer(frame, captured=12.0, zone="G_Endgame_Town:1", kind="town", atlas=False, bound=bound)
-    assert p_town.screen == "hideout"
+    p_town = run.offer(frame, captured=12.0, zone="G_Endgame_Town:1", kind="town", atlas=False, bound=bound, scene=Scene("town", inventory_closed=True))
+    assert p_town.screen == "town" and p_town.state[1416] == 1.0
     assert p_town.state[1426] == 1.0
     assert p_town.state[1438] == 0.0
     assert p_town.state[1439] == 0.0

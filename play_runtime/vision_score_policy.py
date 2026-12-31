@@ -388,7 +388,7 @@ class ReplayCandidates:
 DEFAULT_HIDDEN_DIM = 384
 _POLICY_FIELDS = frozenset(("arr_0", "arr_1", "arr_2", "arr_3", "updates", "pretrained", "states", "actions",
                             "following", "rewards", "sizes", "choices", "geometry", "geometry_sizes", "geometry_ids",
-                            "pixel_choices"))
+                            "pixel_choices", "guided_replay"))
 _POLICY_MEMBERS = frozenset(name.encode("ascii") + b".npy" for name in _POLICY_FIELDS | {"gram", "cross", "samples", "timed"})
 _MAX_POLICY_MEMBERS = len(_POLICY_MEMBERS)
 _MAX_POLICY_DIRECTORY_BYTES = 16 * 1024
@@ -520,6 +520,7 @@ class ScorePolicy:
         self.updates = 0
         self.last_saved_sha256 = None
         self.replay = deque(maxlen=2048)
+        self._persist_replay = True
         self._save_lock = threading.Lock()
         self._save_state_lock = threading.Lock()
         self._save_thread = None
@@ -545,6 +546,11 @@ class ScorePolicy:
     def begin_area(self):
         self.trace_start=self.updates
         self.episode_start=self.updates
+
+    def begin_guided_replay(self):
+        self.replay.clear()
+        self.skips.clear()
+        self._persist_replay = False
 
     def values(self, state, actions):
         x = _matrix([state], self.state_dim)
@@ -809,7 +815,7 @@ class ScorePolicy:
     def _snapshot_payload(self):
         params = tuple(p.copy() for p in self._parameters())
         updates = int(self.updates)
-        rows = list(self.replay)
+        rows = list(self.replay) if self._persist_replay else []
         return self.path, params, updates, rows
 
     def _write_snapshot(self, payload):
@@ -984,7 +990,7 @@ class ScorePolicy:
             headers = {key: _checkpoint_header(data.zip, key) for key in _POLICY_FIELDS.intersection(data.files)}
             if not {"arr_0", "arr_1", "arr_2", "arr_3"}.issubset(headers):
                 raise ValueError("policy npz missing weights")
-            if any(headers[key].shape not in ((), (1,)) for key in ("updates", "pretrained") if key in headers):
+            if any(headers[key].shape not in ((), (1,)) for key in ("updates", "pretrained", "guided_replay") if key in headers):
                 raise ValueError("invalid policy metadata")
             encoder_shape = headers["arr_0"].shape
             if len(encoder_shape) != 2 or encoder_shape[1] != self.hidden_dim:

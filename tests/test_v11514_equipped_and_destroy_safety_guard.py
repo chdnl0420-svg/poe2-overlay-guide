@@ -157,6 +157,5 @@ def test_v11514_click_and_transfer_enforced_by_allow_and_nonfatal_veto():
         actions,
         lambda: released.append("released"),
     )
-    assert allowed is True
-    assert [cmd for cmd, _ in dispatched] == ["mouse_curve", "click"]
-    assert dispatched[-1][1]["x"] == 420 and dispatched[-1][1]["y"] == 309
+    assert allowed is False
+    assert dispatched == []

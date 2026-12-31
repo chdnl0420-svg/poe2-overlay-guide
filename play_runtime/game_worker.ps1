@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid)
+﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid, [switch]$GuidedOnly, [string]$ApprovedBindingHash)
 $PreferredPort = 47842
 $ErrorActionPreference = 'Stop'
 $owner = Get-Process -Id $OwnerPid
@@ -24,7 +24,17 @@ using Microsoft.Win32;
 
 public static class AgComputerUseNative
 {
-    public static volatile bool EmergencyStopped = false;
+    private static readonly object inputGate = new object();
+    private static volatile bool emergencyStopped;
+    public static bool EmergencyStopped
+    {
+        get { return emergencyStopped; }
+        set
+        {
+            if (value) emergencyStopped = true;
+            lock (inputGate) emergencyStopped = value;
+        }
+    }
     public static volatile bool OverlayActive = false;
     public static volatile bool CursorApplied = false;
     public static long IgnoreEscUntilTicks = 0;
@@ -83,6 +93,12 @@ public static class AgComputerUseNative
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr hWnd, ref POINT point);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -501,7 +517,17 @@ public static class AgComputerUseNative
     private static bool BotSetCursorPos(int x, int y)
     {
         BeginBotInput();
-        try { return SetCursorPos(x, y); }
+        try
+        {
+            lock (inputGate)
+            {
+                if (!ObservationCurrent() || emergencyStopped) return false;
+                if (GuidedOnly && visionHooks == null && GetForegroundWindow().ToInt64() != observedWindow)
+                    return false;
+                if (emergencyStopped) return false;
+                return SetCursorPos(x, y);
+            }
+        }
         finally { EndBotInput(true); }
     }
 
@@ -997,6 +1023,11 @@ public static class AgComputerUseNative
 
     public static bool MoveCurve(int x, int y, int duration, long hwnd, uint pid, string dir)
     {
+        if (GuidedOnly && VisionAttack.Length > 0)
+        {
+            ReleaseVisionHold();
+            return false;
+        }
         POINT start;
         if (!GetCursorPos(out start)) return false;
         double dx = x - start.X, dy = y - start.Y;
@@ -1446,6 +1477,189 @@ public static class AgComputerUseNative
         finally { EndBotInput(false); }
     }
 
+    public static bool GuidedOnly { get; set; }
+    private static long observedMs;
+    private static long observedWindow;
+    private static int[] observedClient;
+
+    public static void Observe(long hwnd, long timeMs, int[] client)
+    {
+        lock (visionLock)
+        {
+            observedWindow = hwnd;
+            observedMs = timeMs;
+            observedClient = client != null && client.Length == 4 ? (int[])client.Clone() : null;
+        }
+    }
+
+    private static bool SameClient(long hwndValue, int[] expected)
+    {
+        if (expected == null || hwndValue == 0) return false;
+        var hooks = visionHooks;
+        if (hooks != null && hooks.ClientBounds != null)
+        {
+            var bounds = hooks.ClientBounds(hwndValue);
+            return bounds != null && bounds.Length == 4 && bounds[0] == expected[0]
+                && bounds[1] == expected[1] && bounds[2] == expected[2] && bounds[3] == expected[3];
+        }
+        var origin = new POINT { X = expected[0], Y = expected[1] };
+        var hwnd = new IntPtr(hwndValue);
+        RECT rect;
+        return GetClientRect(hwnd, out rect) && expected[2] == rect.Right && expected[3] == rect.Bottom
+            && ScreenToClient(hwnd, ref origin) && origin.X == 0 && origin.Y == 0;
+    }
+
+    public static bool ObservationCurrent()
+    {
+        if (!GuidedOnly) return true;
+        var nowMs = (long)(VisionNowTicks() * 1000.0 / VisionTickFrequency());
+        return observedMs > 0 && observedMs <= nowMs && nowMs - observedMs <= VisionHoldMaxLeaseMs
+            && SameClient(observedWindow, observedClient);
+    }
+
+    public static bool GuidedDownAllowed(int aimX = int.MinValue, int aimY = int.MinValue, bool transfer = false)
+    {
+        if (EmergencyStopped || !ObservationCurrent()) return false;
+        if (GuidedOnly && (aimX != int.MinValue || aimY != int.MinValue)
+            && !IsVisionCursorAllowedLocked(observedWindow, aimX, aimY, transfer)) return false;
+        return !EmergencyStopped;
+    }
+
+    public static bool GuidedPointAllowed(int x, int y, int width, int height, bool transfer)
+    {
+        if (width < 320 || height < 200 || x < 0 || y < 0 || x >= width || y >= height)
+            return false;
+        var panelLeft = Math.Min(width * 615.0 / 960, width - height * .66);
+        var vertical = (double)y / height;
+        if (transfer)
+        {
+            var bag = x >= panelLeft && vertical >= .55 && vertical <= .81;
+            var stash = x < Math.Min(panelLeft, width * .35) && vertical >= .3 && vertical <= .71;
+            return bag || stash;
+        }
+        return x < panelLeft || vertical < .08 || vertical >= .83;
+    }
+
+    private static bool GuidedCursorAllowed(long hwnd, POINT cursor, bool transfer)
+    {
+        var window = new IntPtr(hwnd);
+        RECT bounds;
+        return GetClientRect(window, out bounds) && ScreenToClient(window, ref cursor)
+            && GuidedPointAllowed(cursor.X, cursor.Y, bounds.Right, bounds.Bottom, transfer);
+    }
+
+    public static bool TryGuidedClick(int x, int y, string button, int holdMs, bool transfer, long hwnd, uint pid, string dir)
+    {
+        if (!GuidedOnly || MoveHeld || !CanMove(hwnd, pid, dir) || (transfer && button != "left"))
+            return false;
+        if (button != "left" && button != "right" && button != "x1")
+            return false;
+        EnsurePostReleaseDelay(button == "right");
+        var down = button == "left" ? MOUSEEVENTF_LEFTDOWN : button == "right" ? MOUSEEVENTF_RIGHTDOWN : 0x0080u;
+        var up = button == "left" ? MOUSEEVENTF_LEFTUP : button == "right" ? MOUSEEVENTF_RIGHTUP : 0x0100u;
+        var data = button == "x1" ? 1u : 0u;
+        Func<bool> eligible = () =>
+        {
+            POINT cursor;
+            return CanMove(hwnd, pid, dir) && GetCursorPos(out cursor) && cursor.X == x && cursor.Y == y
+                && GuidedCursorAllowed(hwnd, cursor, transfer);
+        };
+        Func<bool, bool> control = null;
+        if (transfer) control = pressed => SendVkVerified(0x11, !pressed, x, y, true);
+        var buttonCode = (ushort)(button == "left" ? 1 : button == "right" ? 2 : 5);
+        return RunGuidedClick(eligible, pressed => SendMouseFlagVerified(pressed ? down : up, data, x, y, transfer),
+            control, Math.Min(holdMs, button == "right" ? 26 : 45), buttonCode);
+    }
+
+    private static readonly Dictionary<ushort, Func<bool, bool>> pendingGuidedReleases =
+        new Dictionary<ushort, Func<bool, bool>>();
+
+    public static ushort[] PendingGuidedKeys
+    {
+        get { lock (visionLock) return new List<ushort>(pendingGuidedReleases.Keys).ToArray(); }
+    }
+
+    public static int PendingGuidedReleases
+    {
+        get { lock (visionLock) return pendingGuidedReleases.Count; }
+    }
+
+    public static void RetryGuidedReleases()
+    {
+        lock (visionLock)
+        {
+            foreach (var key in PendingGuidedKeys)
+            {
+                if (key == 0x11) continue;
+                if (pendingGuidedReleases[key](false)) pendingGuidedReleases.Remove(key);
+            }
+            Func<bool, bool> ctrl;
+            if (pendingGuidedReleases.Count == 1 && pendingGuidedReleases.TryGetValue(0x11, out ctrl) && ctrl(false))
+                pendingGuidedReleases.Remove(0x11);
+        }
+    }
+
+    public static bool DrainGuidedReleases(int timeoutMs)
+    {
+        var timer = Stopwatch.StartNew();
+        while (PendingGuidedReleases > 0 && timer.ElapsedMilliseconds < timeoutMs)
+        {
+            RetryGuidedReleases();
+            if (PendingGuidedReleases > 0) Thread.Sleep(10);
+        }
+        return PendingGuidedReleases == 0;
+    }
+
+    private static bool ReleaseGuidedInput(ushort key, Func<bool, bool> send)
+    {
+        if (send(false)) return true;
+        EmergencyStopped = true;
+        if (!send(false))
+        {
+            lock (visionLock) pendingGuidedReleases[key] = send;
+        }
+        ReleaseVisionHold();
+        return false;
+    }
+
+    public static bool RunGuidedClick(Func<bool> eligible, Func<bool, bool> button,
+        Func<bool, bool> control, int duration, ushort buttonCode = 1)
+    {
+        if (EmergencyStopped || PendingGuidedReleases > 0 || !eligible() || !ObservationCurrent() || EmergencyStopped)
+            return false;
+        if (control != null && !control(true)) return false;
+        var released = false;
+        try
+        {
+            if (control != null) Thread.Sleep(15);
+            if (EmergencyStopped || !eligible() || !ObservationCurrent() || EmergencyStopped || !button(true)) return false;
+            try
+            {
+                Thread.Sleep(duration);
+            }
+            finally
+            {
+                released = ReleaseGuidedInput(buttonCode, button);
+            }
+        }
+        finally
+        {
+            if (control != null)
+            {
+                lock (visionLock)
+                {
+                    if (pendingGuidedReleases.ContainsKey(buttonCode))
+                    {
+                        pendingGuidedReleases[0x11] = control;
+                        released = false;
+                    }
+                    else if (!ReleaseGuidedInput(0x11, control)) released = false;
+                }
+            }
+        }
+        return released && !EmergencyStopped;
+    }
+
     public static bool ClickAimed(int x, int y, int holdMs, long hwnd, uint pid, string dir)
     {
         if (MoveHeld)
@@ -1788,7 +2002,8 @@ public static class AgComputerUseNative
         }
     }
 
-    public static bool PressKeys(string combo, int holdMs, long hwnd, uint pid, string dir)
+    public static bool PressKeys(string combo, int holdMs, long hwnd, uint pid, string dir,
+        int aimX = int.MinValue, int aimY = int.MinValue)
     {
         if (string.IsNullOrWhiteSpace(combo) || EmergencyStopped || !IsGame(hwnd, pid))
             return false;
@@ -1812,7 +2027,11 @@ public static class AgComputerUseNative
                     File.Exists(Path.Combine(dir, "debug_overlay_stop.flag")) ||
                     File.Exists(Path.Combine(dir, "reflex_pause.flag")))
                     return false;
-                SendVk(vk, false);
+                if (GuidedOnly)
+                {
+                    if (!SendVkVerified(vk, false, aimX, aimY)) return false;
+                }
+                else SendVk(vk, false);
                 pressed++;
                 Thread.Sleep(10);
             }
@@ -1832,7 +2051,11 @@ public static class AgComputerUseNative
         finally
         {
             for (var i = pressed - 1; i >= 0; i--)
-                SendVk(keys[i], true);
+            {
+                var key = keys[i];
+                if (GuidedOnly) ReleaseGuidedInput(key, down => SendVkVerified(key, !down));
+                else SendVk(key, true);
+            }
         }
     }
 
@@ -1863,6 +2086,8 @@ public static class AgComputerUseNative
         public Func<int, bool> IsKeyDown;
         public Func<long, uint, string, bool> CanHold;
         public Func<long, bool> IsCursorInCombatArea;
+        public Func<long, int, int, bool> CursorMatches;
+        public Func<long, int[]> ClientBounds;
         public Func<long> GetTimestamp;
         public long TimestampFrequency;
         public Func<bool> IsEmergencyStopped;
@@ -1884,6 +2109,9 @@ public static class AgComputerUseNative
     private static uint visionPid = 0;
     private static string visionDir = null;
     private static long visionDeadline = 0;
+    private static int visionAimX;
+    private static int visionAimY;
+    private static int[] heldClient;
     private static readonly Dictionary<string, long> visionLastSeqByOwner = new Dictionary<string, long>(StringComparer.Ordinal);
     private static readonly Queue<string> visionOwnerHistory = new Queue<string>();
     private static int visionHeldMoveVk0 = 0;
@@ -1911,9 +2139,9 @@ public static class AgComputerUseNative
         }
     }
 
-    private static bool DispatchVisionAttackLocked(ushort vk, bool down)
+    private static bool DispatchVisionAttackLocked(ushort vk, bool down, int aimX = int.MinValue, int aimY = int.MinValue)
     {
-        var sent = vk == 0 ? DispatchVisionMouseRight(down) : DispatchVisionKey(vk, !down);
+        var sent = vk == 0 ? DispatchVisionMouseRight(down, aimX, aimY) : DispatchVisionKey(vk, !down, aimX, aimY);
         if (!sent) return false;
         if (down)
         {
@@ -2036,17 +2264,42 @@ public static class AgComputerUseNative
         return cx >= left + 5 && cx < left + width - 5 && cy >= top + 35 && cy < top + height - 5;
     }
 
-    private static bool SendVkVerified(ushort vk, bool keyUp)
+    public static bool ModifiersMatch(bool transfer)
+    {
+        return IsVisionPhysicallyDown(0x11) == transfer
+            && !IsVisionPhysicallyDown(0x10) && !IsVisionPhysicallyDown(0x12);
+    }
+
+    private static uint SendVerifiedInput(INPUT[] input, bool release, int aimX, int aimY, bool transfer)
+    {
+        var size = Marshal.SizeOf(typeof(INPUT));
+        if (!release && GuidedOnly && (input[0].type == INPUT_MOUSE || transfer)
+            && (aimX == int.MinValue || aimY == int.MinValue)) return 0;
+        lock (inputGate)
+        {
+            if (!release)
+            {
+                if (!GuidedDownAllowed(aimX, aimY, transfer)) return 0;
+                if (GuidedOnly && !ModifiersMatch(input[0].type == INPUT_MOUSE && transfer)) return 0;
+                if (GuidedOnly && visionHooks == null && GetForegroundWindow().ToInt64() != observedWindow) return 0;
+                if (emergencyStopped) return 0;
+            }
+            return SendInput(1, input, size);
+        }
+    }
+
+    private static bool SendVkVerified(ushort vk, bool keyUp, int aimX = int.MinValue, int aimY = int.MinValue, bool transfer = false)
     {
         INPUT[] inp = new INPUT[1];
         inp[0].type = INPUT_KEYBOARD;
         inp[0].U.ki = BuildKeyInput(vk, keyUp);
         BeginBotInput();
-        try { return SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))) == 1; }
+        try { return SendVerifiedInput(inp, keyUp, aimX, aimY, transfer) == 1; }
         finally { EndBotInput(false); }
     }
 
-    private static bool SendMouseFlagVerified(uint flag, uint data = 0)
+    private static bool SendMouseFlagVerified(uint flag, uint data = 0, int aimX = int.MinValue,
+        int aimY = int.MinValue, bool transfer = false)
     {
         INPUT[] inp = new INPUT[1];
         inp[0].type = INPUT_MOUSE;
@@ -2055,25 +2308,26 @@ public static class AgComputerUseNative
         BeginBotInput();
         try
         {
-            uint sent = SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+            var release = flag == MOUSEEVENTF_LEFTUP || flag == MOUSEEVENTF_RIGHTUP || flag == 0x0100u;
+            var sent = SendVerifiedInput(inp, release, aimX, aimY, transfer);
             RecordRightDown(flag, sent);
             return sent == 1;
         }
         finally { EndBotInput(false); }
     }
 
-    private static bool DispatchVisionKey(ushort vk, bool keyUp)
+    private static bool DispatchVisionKey(ushort vk, bool keyUp, int aimX = int.MinValue, int aimY = int.MinValue)
     {
         var hooks = visionHooks;
         if (hooks != null && hooks.SendKey != null) return hooks.SendKey(vk, keyUp);
-        return SendVkVerified(vk, keyUp);
+        return SendVkVerified(vk, keyUp, aimX, aimY);
     }
 
-    private static bool DispatchVisionMouseRight(bool down)
+    private static bool DispatchVisionMouseRight(bool down, int aimX, int aimY)
     {
         var hooks = visionHooks;
         if (hooks != null && hooks.SendMouseRight != null) return hooks.SendMouseRight(down);
-        return SendMouseFlagVerified(down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP);
+        return SendMouseFlagVerified(down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP, 0, aimX, aimY);
     }
 
     private static bool IsVisionPhysicallyDown(int vk)
@@ -2134,6 +2388,7 @@ public static class AgComputerUseNative
     private static bool CanVisionHoldLocked(long hwnd, uint pid, string dir)
     {
         if (IsVisionEmergencyStopped() || !IsVisionOwnerAlive()) return false;
+        if (GuidedOnly && !ModifiersMatch(false)) return false;
         var hooks = visionHooks;
         if (hooks != null && hooks.CanHold != null) return hooks.CanHold(hwnd, pid, dir);
         if (!IsVisionStateDirHealthy(dir)) return false;
@@ -2141,15 +2396,18 @@ public static class AgComputerUseNative
         return true;
     }
 
-    private static bool IsVisionCursorAllowedLocked(long hwnd)
+    private static bool IsVisionCursorAllowedLocked(long hwnd, int aimX, int aimY, bool transfer = false)
     {
         var hooks = visionHooks;
-        if (hooks != null && hooks.IsCursorInCombatArea != null) return hooks.IsCursorInCombatArea(hwnd);
+        if (hooks != null && hooks.IsCursorInCombatArea != null)
+            return hooks.IsCursorInCombatArea(hwnd) && (!GuidedOnly ||
+                (hooks.CursorMatches != null && hooks.CursorMatches(hwnd, aimX, aimY)));
         int left, top, width, height;
         if (!GetWindowBounds(hwnd, "", out left, out top, out width, out height)) return false;
         POINT cursor;
         if (!GetCursorPos(out cursor)) return false;
-        return IsAttackCursorInAllowedCombatArea(cursor.X, cursor.Y, left, top, width, height);
+        return IsAttackCursorInAllowedCombatArea(cursor.X, cursor.Y, left, top, width, height)
+            && (!GuidedOnly || (cursor.X == aimX && cursor.Y == aimY && GuidedCursorAllowed(hwnd, cursor, transfer)));
     }
 
     private static void SyncVisionHeldMoveVksLocked()
@@ -2218,6 +2476,7 @@ public static class AgComputerUseNative
             visionPid = 0;
             visionDir = null;
             visionDeadline = 0;
+            heldClient = null;
             System.Threading.Volatile.Write(ref visionHeldMoveVk0, 0);
             System.Threading.Volatile.Write(ref visionHeldMoveVk1, 0);
             System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
@@ -2239,7 +2498,9 @@ public static class AgComputerUseNative
         if (IsVisionEmergencyStopped()
             || !IsVisionOwnerAlive()
             || VisionNowTicks() >= visionDeadline
-            || !CanVisionHoldLocked(visionWindow, visionPid, visionDir))
+            || !CanVisionHoldLocked(visionWindow, visionPid, visionDir)
+            || (GuidedOnly && !SameClient(visionWindow, heldClient))
+            || (GuidedOnly && visionAttack.Length > 0 && !IsVisionCursorAllowedLocked(visionWindow, visionAimX, visionAimY)))
         {
             ReleaseVisionHoldLocked();
         }
@@ -2247,6 +2508,7 @@ public static class AgComputerUseNative
 
     public static void WatchVisionHold()
     {
+        RetryGuidedReleases();
         lock (visionLock)
         {
             WatchVisionHoldLocked();
@@ -2318,7 +2580,9 @@ public static class AgComputerUseNative
         long hwnd,
         uint pid,
         string dir,
-        out string error)
+        out string error,
+        int aimX = int.MinValue,
+        int aimY = int.MinValue)
     {
         error = null;
         if (!IsValidVisionOwner(owner))
@@ -2426,7 +2690,7 @@ public static class AgComputerUseNative
                 error = "STALE_SEQ";
                 return false;
             }
-            if (!CanVisionHoldLocked(hwnd, pid, dir))
+            if (!CanVisionHoldLocked(hwnd, pid, dir) || !ObservationCurrent())
             {
                 ReleaseVisionHoldLocked();
                 error = IsVisionEmergencyStopped() ? "EMERGENCY_STOPPED" : "UNSAFE_HOLD";
@@ -2461,10 +2725,11 @@ public static class AgComputerUseNative
             bool pressRight = attackIsRight && !visionAttackIsRight;
             ushort pressAttackVk = (attackVk != 0 && attackVk != visionAttackVk) ? attackVk : (ushort)0;
 
-            if (pressRight || pressAttackVk != 0)
+            if (pressRight || pressAttackVk != 0 || (GuidedOnly && keepAttack))
             {
-                if (!IsVisionCursorAllowedLocked(hwnd))
+                if (!IsVisionCursorAllowedLocked(hwnd, aimX, aimY))
                 {
+                    ReleaseVisionHoldLocked();
                     error = "ATTACK_CURSOR_BLOCKED";
                     return false;
                 }
@@ -2544,10 +2809,16 @@ public static class AgComputerUseNative
                     return false;
                 }
             }
+            if (GuidedOnly && attack.Length > 0 && (!IsVisionCursorAllowedLocked(hwnd, aimX, aimY) || !ObservationCurrent() || EmergencyStopped))
+            {
+                ReleaseVisionHoldLocked();
+                error = EmergencyStopped ? "EMERGENCY_STOPPED" : "ATTACK_CURSOR_BLOCKED";
+                return false;
+            }
             if (pressRight)
             {
                 visionHeldRight = true;
-                if (!DispatchVisionAttackLocked(0, true))
+                if (!DispatchVisionAttackLocked(0, true, aimX, aimY))
                 {
                     visionHeldRight = false;
                     ReleaseVisionHoldLocked();
@@ -2559,7 +2830,7 @@ public static class AgComputerUseNative
             if (pressAttackVk != 0)
             {
                 System.Threading.Volatile.Write(ref visionHeldAttackVk, (int)pressAttackVk);
-                if (!DispatchVisionAttackLocked(pressAttackVk, true))
+                if (!DispatchVisionAttackLocked(pressAttackVk, true, aimX, aimY))
                 {
                     System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
                     ReleaseVisionHoldLocked();
@@ -2581,7 +2852,12 @@ public static class AgComputerUseNative
                 visionWindow = hwnd;
                 visionPid = pid;
                 visionDir = dir;
+                visionAimX = aimX;
+                visionAimY = aimY;
+                heldClient = observedClient;
                 visionDeadline = VisionNowTicks() + (long)(VisionTickFrequency() * effectiveLease / 1000.0);
+                if (GuidedOnly)
+                    visionDeadline = Math.Min(visionDeadline, (long)((observedMs + VisionHoldMaxLeaseMs) * (VisionTickFrequency() / 1000.0)));
                 if (keepAttack && visionAttackKeep < long.MaxValue) visionAttackKeep++;
             }
             else
@@ -2605,6 +2881,7 @@ public static class AgComputerUseNative
 Add-Type -TypeDefinition $csCode -ReferencedAssemblies System.Drawing, System.Windows.Forms
 [AgComputerUseNative]::Init()
 [AgComputerUseNative]::SetOwnerPid($OwnerPid)
+[AgComputerUseNative]::GuidedOnly = [bool]$GuidedOnly
 
 $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
 $tokBytes = New-Object byte[] 24
@@ -2777,6 +3054,64 @@ function Test-VisionSkillKey([string]$Key, [string]$ConfigPath = '') {
   }
   return $boundSkill
 }
+function Test-GuidedSnapshot([string]$Expected, [string]$ConfigPath = '') {
+  if ($Expected -cnotmatch '^[a-f0-9]{64}$') { return $false }
+  if (-not $ConfigPath) {
+    $ConfigPath = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Path of Exile 2\poe2_production_Config.ini'
+  }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $content = [IO.File]::ReadAllText($ConfigPath).Replace("`r`n", "`n").Replace("`r", "`n")
+    $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($content))
+    return [BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant() -ceq $Expected
+  } catch {
+    return $false
+  } finally {
+    $sha.Dispose()
+  }
+}
+
+function Test-GuidedBinding([string]$Key, [string]$LogicalAction, [string]$ConfigPath = '') {
+  if ($Key -cnotmatch '^(?:[A-Z0-9]|Space|tab|right|left|x1)$') { return $false }
+  $code = switch -CaseSensitive ($Key) {
+    'Space' { 32 }
+    'tab' { 9 }
+    'right' { 2 }
+    'left' { 1 }
+    'x1' { 5 }
+    default { [int][char]$Key }
+  }
+  $name = switch -CaseSensitive -Regex ($LogicalAction) {
+    '^flask$' { 'use_flask_in_slot1' }
+    '^open_tab_map$' { 'open_map' }
+    '^dodge$' { 'use_dodge_roll' }
+    '^skill_([1-8])$' { 'use_bound_skill' + $Matches[1] }
+    default { return $false }
+  }
+  if (-not $ConfigPath) {
+    $ConfigPath = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Path of Exile 2\poe2_production_Config.ini'
+  }
+  if (-not [IO.File]::Exists($ConfigPath)) { return $false }
+  $section = ''
+  $selected = $false
+  $mode = $false
+  $matched = $false
+  foreach ($rawLine in [IO.File]::ReadAllLines($ConfigPath)) {
+    $line = $rawLine.Trim()
+    if ($line.StartsWith('[')) { $section = $line; continue }
+    if ($section -ceq '[GENERAL]') {
+      if ($line -ceq 'last_selected_KBM_input_mode=wasd') { $selected = $true }
+      if ($line -ceq 'user_input_mode=wasd') { $mode = $true }
+    }
+    if ($section -cne '[WASD_ACTION_KEYS]' -or $line -cnotmatch '^([a-zA-Z0-9_]+)\s*=\s*(\d+)(?:\s+0)?$') { continue }
+    if ([int]$Matches[2] -ne $code) { continue }
+    if ($code -eq 32 -and $LogicalAction -ceq 'dodge' -and $Matches[1] -ceq 'close_panels') { continue }
+    if ($matched -or $Matches[1] -cne $name) { return $false }
+    $matched = $true
+  }
+  return $selected -and $mode -and $matched
+}
+
 function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
   if (-not $Dodge -and ($Key -cin @('1','2','Space') -or $Key -ieq 'tab' -or $Key -ieq 't' -or $Key -ieq 'esc')) { return $true }
   if ($Dodge -and $Key -cnotmatch '^(Space|[A-Z])$') { return $false }
@@ -2958,6 +3293,25 @@ function Get-HoldStateSnapshot {
 }
 
 function Handle-Action([string]$action, $p) {
+  if ($GuidedOnly -and $action -in $MUTATING_ACTIONS) {
+    if (-not (Test-GuidedSnapshot $ApprovedBindingHash)) {
+      [AgComputerUseNative]::ReleaseVisionHold()
+      return @{ok=$false;vetoed='binding_changed'}
+    }
+    if (-not (Test-StrictInt $p.observedMs) -or @($p.observedClient).Count -ne 4) {
+      [AgComputerUseNative]::ReleaseVisionHold()
+      return @{ok=$true;vetoed='missing_observation'}
+    }
+    [AgComputerUseNative]::Observe($GameHwnd, [long]$p.observedMs, [int[]]$p.observedClient)
+    if (-not [AgComputerUseNative]::ObservationCurrent()) {
+      [AgComputerUseNative]::ReleaseVisionHold()
+      return @{ok=$true;vetoed='stale_observation'}
+    }
+  }
+  if ($GuidedOnly -and $action -in $MUTATING_ACTIONS -and $action -notin 'vision_hold','mouse_curve','click','press_key') {
+    [AgComputerUseNative]::ReleaseVisionHold()
+    return @{ok=$false;vetoed='unsupported_guided_action'}
+  }
   if ($action -eq 'ice_release') {
     $reqSeq = 0
     if ($null -ne $p) {
@@ -3022,7 +3376,15 @@ function Handle-Action([string]$action, $p) {
     foreach ($stop in 'reflex_stop.flag','reflex_pause.flag','continuous_stream_stop.flag','debug_overlay_stop.flag') {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { [AgComputerUseNative]::ReleaseVisionHold(); throw 'STOPPED' }
     }
-    if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys) ($p.PSObject.Properties.Name -contains 'dodge' -and $p.dodge -eq $true))) { throw 'INVALID_KEY' }
+    if ($action -eq 'press_key') {
+      if ($GuidedOnly) {
+        if (-not (Test-GuidedBinding ([string]$p.keys) ([string]$p.approvedAction))) {
+          return @{ok=$false;vetoed='binding_changed'}
+        }
+      } elseif (-not (Test-SkillBinding ([string]$p.keys) ($p.PSObject.Properties.Name -contains 'dodge' -and $p.dodge -eq $true))) {
+        throw 'INVALID_KEY'
+      }
+    }
     if ($action -eq 'channel_start' -and -not (Test-SkillBinding ([string]$p.keys) $false)) { throw 'INVALID_KEY' }
     if ($action -in 'transfer_boots','ice_start','ice_step','move_start','move_keep','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor' -or ($action -in 'channel_start','channel_keep' -and $null -ne $p.x -and $null -ne $p.y)) {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
@@ -3204,6 +3566,26 @@ function Handle-Action([string]$action, $p) {
       $clicks = 1
       $holdMs = if ($null -ne $p.holdMs) { [int]$p.holdMs } else { 10 }
       if ($holdMs -lt 5) { $holdMs = 5 } elseif ($holdMs -gt 200) { $holdMs = 200 }
+      if ($GuidedOnly) {
+        if (-not $hasPos -or $p.aimed -ne $true) { return @{ok=$false;vetoed='unaimed_click'} }
+        $transfer = ($p.PSObject.Properties.Name -contains 'ctrl') -and $p.ctrl -eq $true
+        if ($p.approvedGesture -ceq 'play') {
+          if ($transfer -or $p.approvedAction -cnotmatch '^skill_[1-8]$' -or
+              -not (Test-GuidedBinding $btn ([string]$p.approvedAction))) {
+            return @{ok=$false;vetoed='binding_changed'}
+          }
+        } elseif ($btn -cne 'left' -or $p.approvedGesture -cnotin 'click','transfer' -or
+                  $transfer -ne ($p.approvedGesture -ceq 'transfer') -or
+                  ($transfer -and $p.approvedAction -cne 'stone')) {
+          return @{ok=$false;vetoed='unexpected_click'}
+        }
+        $ok = [AgComputerUseNative]::TryGuidedClick($x,$y,$btn,$holdMs,$transfer,$GameHwnd,$GamePid,$StateDir)
+        if ([AgComputerUseNative]::EmergencyStopped) {
+          return @{ok=$false; error='EMERGENCY_STOPPED'; pendingReleases=[AgComputerUseNative]::PendingGuidedReleases}
+        }
+        if (-not $ok) { return @{ok=$true;vetoed='guarded_click'} }
+        return @{ok=$true;button=$btn;clicks=1;ctrl=$transfer;holdMs=$holdMs}
+      }
       if ($btn -eq 'right' -and $hasPos -and ($p.PSObject.Properties.Name -contains 'aimed') -and $p.aimed) {
         $ok = [AgComputerUseNative]::ClickAimed($x,$y,$holdMs,$GameHwnd,$GamePid,$StateDir)
         if (-not $ok) { return @{ ok = $false; error = 'INPUT_BLOCKED' } }
@@ -3234,10 +3616,24 @@ function Handle-Action([string]$action, $p) {
     }
     'press_key' {
       $keys = [string]$p.keys
+      if ($GuidedOnly -and ($p.approvedKey -isnot [string] -or $p.approvedKey -cne $keys -or
+          $keys -cnotmatch '^(?:[A-Z0-9]|Space|tab)$')) {
+        return @{ok=$false;vetoed='key_not_approved'}
+      }
       $hold = [Math]::Max(0, [Math]::Min(1500, [int]$p.holdMs))
-      if (-not [AgComputerUseNative]::PressKeys($keys,$hold,$GameHwnd,$GamePid,$StateDir)) {
+      $aimX = [int]::MinValue
+      $aimY = [int]::MinValue
+      if ($GuidedOnly -and ($p.approvedAction -notin 'flask','open_tab_map' -or $null -ne $p.aimX -or $null -ne $p.aimY)) {
+        if (-not (Test-StrictInt $p.aimX) -or -not (Test-StrictInt $p.aimY)) {
+          return @{ok=$false; vetoed='unverified_aim'}
+        }
+        $aimX = [int]$p.aimX
+        $aimY = [int]$p.aimY
+      }
+      if (-not [AgComputerUseNative]::PressKeys($keys,$hold,$GameHwnd,$GamePid,$StateDir,$aimX,$aimY)) {
           return @{ok=$false}
       }
+      if ([AgComputerUseNative]::EmergencyStopped) { return @{ok=$false; error='EMERGENCY_STOPPED'} }
       return @{ok=$true;keys=$keys;holdMs=$hold}
     }
     'vision_hold' {
@@ -3296,7 +3692,25 @@ function Handle-Action([string]$action, $p) {
         return @{ ok = $false; error = 'INVALID_ATTACK' }
       }
       [string]$holdErr = ''
-      $ok = [AgComputerUseNative]::VisionHold($ownerVal, $seqVal, $dirVal, $moveVks, $atkVal, $attackIsRight, $attackVk, $leaseVal, $GameHwnd, $GamePid, $StateDir, [ref]$holdErr)
+      if ($GuidedOnly -and $atkVal.Length -gt 0) {
+        $attackKey = if ($attackIsRight) { 'right' } else { [string][char]$attackVk }
+        if ($p.approvedAction -cnotmatch '^skill_[1-8]$' -or
+            -not (Test-GuidedBinding $attackKey ([string]$p.approvedAction))) {
+          [AgComputerUseNative]::ReleaseVisionHold()
+          return @{ok=$false;vetoed='binding_changed'}
+        }
+      }
+      $aimX = [int]::MinValue
+      $aimY = [int]::MinValue
+      if ($GuidedOnly -and $atkVal.Length -gt 0) {
+        if (-not (Test-StrictInt $p.aimX) -or -not (Test-StrictInt $p.aimY)) {
+          [AgComputerUseNative]::ReleaseVisionHold()
+          return @{ok=$false;error='ATTACK_CURSOR_BLOCKED'}
+        }
+        $aimX = [int]$p.aimX
+        $aimY = [int]$p.aimY
+      }
+      $ok = [AgComputerUseNative]::VisionHold($ownerVal, $seqVal, $dirVal, $moveVks, $atkVal, $attackIsRight, $attackVk, $leaseVal, $GameHwnd, $GamePid, $StateDir, [ref]$holdErr, $aimX, $aimY)
       if (-not $ok) {
         return @{ ok = $false; error = $holdErr }
       }
@@ -3369,7 +3783,12 @@ try {
         if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'vision_release', 'vision_hold', 'mouse_curve', 'ice_start', 'ice_keep', 'ice_step', 'walk_pulse', 'click', 'press_key')) { Complete-WorkerCaptures -Wait }
         if ($act -eq 'shutdown') {
           [AgComputerUseNative]::ReleaseVisionHold()
-          Write-HttpJson $stream 200 @{ ok = $true; shutdown = $true }
+          $drained = [AgComputerUseNative]::DrainGuidedReleases(250)
+          if (-not $drained) {
+            [IO.File]::WriteAllText((Join-Path $StateDir 'guided_release_failed.flag'),
+              ('vk:' + ([AgComputerUseNative]::PendingGuidedKeys -join ',')))
+          }
+          Write-HttpJson $stream 200 @{ ok = $drained; shutdown = $true; pendingReleases = [AgComputerUseNative]::PendingGuidedReleases }
           break
         }
         $receivedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -3394,6 +3813,10 @@ try {
   Complete-WorkerCaptures -Wait
   $capturePool.Dispose()
 
+  if (-not [AgComputerUseNative]::DrainGuidedReleases(800)) {
+    $failure = Join-Path $StateDir 'guided_release_failed.flag'
+    [IO.File]::WriteAllText($failure, ('vk:' + ([AgComputerUseNative]::PendingGuidedKeys -join ',')))
+  }
   [AgComputerUseNative]::StopMonitor()
 
   try { $Listener.Stop() } catch {}

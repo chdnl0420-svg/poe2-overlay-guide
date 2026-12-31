@@ -127,16 +127,17 @@ def test_sampled_attack_reaim_aborts_when_release_fails(sustained_ctx):
     sustained_ctx["worker"].assert_not_called()
 
 
-def test_sampled_small_aim_correction_checks_again_without_releasing(sustained_ctx, monkeypatch):
+def test_sampled_small_aim_correction_releases_before_moving(sustained_ctx, monkeypatch):
     monkeypatch.setattr(vision_actions, "monotonic", lambda: 10.)
     adapter = vision_actions.VisionActions()
     worker = sustained_ctx["worker"]
+    sustained_ctx["release_worker"] = worker
     assert _sample(adapter, sustained_ctx, ("mouse_right",), (490, 210))
     worker.reset_mock()
     sustained_ctx["allow"] = Mock(side_effect=[True, False])
     assert not _sample(adapter, sustained_ctx, ("mouse_right",), (494, 210))
-    assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve"]
-    assert sustained_ctx["release_worker"].call_count == 1
+    assert [c.args[0] for c in worker.call_args_list] == ["vision_release", "mouse_curve"]
+    assert not adapter.holding
 
 
 @pytest.mark.parametrize("duration", [.95, 1.45])
@@ -208,7 +209,7 @@ def test_only_sampled_single_bound_m4_buff_is_a_side_click(sustained_ctx, sample
     sustained_ctx["bindings"][5] = "skill_2"
     sustained_ctx["role_by_key"]["skill_2"] = role
     if sampled:
-        result = _sample(adapter, sustained_ctx, keys)
+        result = _sample(adapter, sustained_ctx, keys, point=(480, 200))
     else:
         result = adapter.step_sustained(_pred(*keys), **sustained_ctx)
     assert result is allowed

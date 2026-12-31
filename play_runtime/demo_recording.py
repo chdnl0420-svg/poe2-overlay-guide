@@ -902,6 +902,10 @@ def _rearm_count(stable, actions):
 def _panel_hud(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     strip = gray[-20:, 307:652]
+    visible = strip.max(axis=0) > 0
+    if visible.sum() * 2 < strip.shape[1]:
+        return False
+    strip = strip[:, visible]
     if (np.ptp(strip.mean(axis=1)) < 32 or strip.mean(axis=1).max() < 64
             or (np.ptp(strip, axis=0) >= 40).mean() < .65):
         return False

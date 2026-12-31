@@ -106,6 +106,16 @@ def store_policy_input(root, sample, state, action, *, before_frame, after_frame
             raise ValueError("audit image does not match policy observation")
         digests.append(saved)
     identity = _audit_identity(sample_id, session_id, transition_id, *digests, vec64)
+    meta = record.get("action_meta", {})
+    if meta.get("selection_mode") == "observed_choices":
+        identity.update(schema="v11521-observed-input-1", selection_mode="observed_choices")
+        kind, _, label = str(meta.get("action", "")).partition("/")
+        if kind in ("click", "transfer", "hover"):
+            point = meta.get("point")
+            if (not label or not isinstance(point, list) or len(point) != 2
+                    or meta.get("observed_target") != [label, *point]):
+                raise ValueError("missing or differing observed target")
+            identity.update(gesture=kind, observed_target=[label, *point])
     if not np.array_equal(np.asarray(record.get("vec_64"), dtype="<f4"), np.asarray(vec64, dtype="<f4")):
         raise ValueError("audit reward vector mismatch")
     previous = []
@@ -121,7 +131,8 @@ def store_policy_input(root, sample, state, action, *, before_frame, after_frame
                 dict(state=state, action=action, manifest=manifest, checksum=_input_checksum(manifest, state, action)))
 
 
-def load_policy_input(root, sample_id, *, before_sha256, after_sha256, vec64, session_id, transition_id):
+def load_policy_input(root, sample_id, *, before_sha256, after_sha256, vec64, session_id, transition_id,
+                      observed_action=None, source_mode=None):
     if not isinstance(sample_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", sample_id):
         return None
     path = Path(root) / "audit_policy_inputs" / (sample_id + ".npz")
@@ -145,7 +156,26 @@ def load_policy_input(root, sample_id, *, before_sha256, after_sha256, vec64, se
     if (not isinstance(previous, list) or len(previous) not in (0, 3)
             or not all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{64}", item) for item in previous)):
         raise ValueError("invalid policy predecessor fingerprints")
-    if binding != _audit_identity(sample_id, session_id, transition_id, before_sha256, after_sha256, vec64):
+    expected = _audit_identity(sample_id, session_id, transition_id, before_sha256, after_sha256, vec64)
+    guided = binding.get("schema") == "v11521-observed-input-1"
+    if source_mode is not None and source_mode != ("observed_choices" if guided else "legacy"):
+        raise ValueError("capture and policy input modes differ")
+    if guided:
+        expected.update(schema="v11521-observed-input-1", selection_mode="observed_choices")
+    if observed_action is not None and observed_action.kind in ("click", "transfer", "hover"):
+        if source_mode == "legacy" and observed_action.label:
+            from .vision_score_scene import _KEYS, _TARGETS, _TYPES
+            offset = len(_TYPES) + len(_KEYS)
+            targets = np.asarray(vec64)[offset:offset + len(_TARGETS)]
+            if (vec64[_TYPES.index(observed_action.kind)] != 1
+                    or targets[_TARGETS.index(observed_action.label)] != 1 or np.count_nonzero(targets) != 1):
+                raise ValueError("unverified legacy target identity")
+        elif observed_action.label or guided:
+            if not observed_action.label or len(observed_action.point) != 2:
+                raise ValueError("missing observed target")
+            expected.update(gesture=observed_action.kind,
+                            observed_target=[observed_action.label, *observed_action.point])
+    if binding != expected:
         raise ValueError("policy input belongs to a different audit transition")
     return state, action, tuple(bytes.fromhex(item) for item in previous)
 
