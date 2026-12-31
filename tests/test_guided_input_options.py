@@ -224,6 +224,97 @@ def test_input_errors_report_step_and_age_not_raw_server_data():
     assert "secret" not in input_error("click","exception with secret and filename",.03)
 
 
+def test_dropdown_does_not_use_wasd_from_aim_or_cursor_help():
+    from play_runtime.input_options import dropdown_item
+    import numpy as np
+    selector = (420,237,328,42)
+    base=np.full((300,328,3),68,np.uint8)
+    help_text=dict(x=18,y=108,w=220,h=16,text="WASD 사용 시에만 커서 대상")
+    item=dict(x=32,y=82,w=54,h=16,text="WASD")
+    reader=Mock()
+    reader.recognize_bgr.return_value=[help_text, item]
+    assert dropdown_item(base,base.copy(),selector,reader) is None
+    opened=base.copy()
+    opened[42:158,2:326]=9
+    opened[82:98,32:86]=211
+    reader.recognize_bgr.return_value=[help_text]
+    assert dropdown_item(base,opened,selector,reader) is None
+    reader.recognize_bgr.return_value=[help_text,item]
+    assert dropdown_item(base,opened,selector,reader)==(479,327)
+    assert dropdown_item(base,opened,selector,Mock(recognize_bgr=lambda *a:[item,dict(item,y=130)])) is None
+
+
+def test_wasd_save_requires_an_uninterrupted_authorized_selection():
+    from play_runtime.input_options import next_step
+    prior=dict(step="wasd",target=(1,2,3),tick=43,config="old",until=120.)
+    assert next_step("apply",prior,(1,2,3),43,"old",90)
+    for changed in ({"step":"selector"},{"target":(2,3,4)},{"tick":42},{"config":"other"},{"until":70}):
+        assert not next_step("apply",dict(prior,**changed),(1,2,3),43,"old",90)
+    assert not next_step("apply",None,(1,2,3),43,"old",90)
+    assert not next_step("wasd",None,(1,2,3),43,"old",90)
+    assert not next_step("apply",dict(prior,step="apply"),(1,2,3),43,"old",90)
+
+
+def test_save_button_must_be_in_the_actual_footer():
+    from play_runtime.input_options import footer_controls
+    boxes=[(70,987,213,37),(307,987,214,37),(544,987,213,37)]
+    rows=[dict(text=t,x=x,y=1002,w=40,h=20)for t,x in zip(("저장","기본값","닫기"),(159,387,633))]
+    assert footer_controls(rows,boxes)==((179,1012),(653,1012))
+    assert footer_controls([dict(rows[0],x=20,y=400)]+rows[1:],boxes) is None
+    assert footer_controls([rows[2],rows[1],dict(rows[0],x=630)],boxes) is None
+    assert footer_controls(rows+rows[:1],boxes) is None
+
+
+@pytest.mark.parametrize("step", ["wasd","apply"])
+def test_ui_steps_cannot_advance_with_a_forged_or_missing_selection(monkeypatch,step):
+    from play_runtime import input_options as setup
+    from play_runtime import guide_control
+    assert step in guide_control.WASD_STEPS
+    target=(1,2,3)
+    monkeypatch.setattr(setup,"game_identity",lambda:target)
+    monkeypatch.setattr(setup.demo,"_last_input_tick",lambda:1234)
+    page=SimpleNamespace(_job=None,_closing=False,_recording=False,block_play=lambda:False,
+                         _consume_mcp_request=lambda _:True,_launch=Mock(),_reset_cancel=Mock())
+    payload=dict(step=step,request_id="a"*32,issued_at=time.time(),confirmed=True)
+    assert "error" in setup.request(page,payload)
+    assert "error" in setup.request(page,dict(payload,flow={"step":"wasd"}))
+    page._launch.assert_not_called()
+
+
+def test_selector_only_in_verified_input_menu_without_existing_unsaved_changes(monkeypatch):
+    from play_runtime import input_options as setup
+    import numpy as np
+    img=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(setup,"settings_header",lambda *_:(100,15,162,44))
+    box=(161,90,124,25)
+    footer=((79,415),(238,415))
+    monkeypatch.setattr(setup,"_footer_and_selector",lambda *a:(box,footer,True))
+    monkeypatch.setattr(setup,"_mode",lambda *a:"mouse")
+    assert setup.setting_control(img,None,"selector",None,{}) is None
+    monkeypatch.setattr(setup,"_footer_and_selector",lambda *a:(box,footer,False))
+    record={}
+    assert setup.setting_control(img,None,"selector",None,record)==(223,102)
+    assert setup.setting_control(img,None,"apply",record,{}) is None
+    monkeypatch.setattr(setup,"_mode",lambda *a:"wasd")
+    assert setup.setting_control(img,None,"apply",record,{}) is None
+    monkeypatch.setattr(setup,"_footer_and_selector",lambda *a:(box,footer,True))
+    assert setup.setting_control(img,None,"apply",record,{})==footer[0]
+    assert setup.setting_control(img,None,"apply",dict(record,field=(101,26,1,2)),{}) is None
+    monkeypatch.setattr(setup,"_footer_and_selector",lambda *a:((161,90,124,24),footer,True))
+    assert setup.setting_control(img,None,"apply",record,{})==footer[0]
+
+
+def test_guide_click_must_match_immediate_native_release_receipt(monkeypatch):
+    from play_runtime import input_options as options
+    monkeypatch.setattr(options.demo,"_last_input_tick",lambda:251)
+    assert options.click_receipt({"releasedAtTick":251,"clicks":1}) == 251
+    for bad in (None,0,True,200,252):
+        with pytest.raises(RuntimeError):
+            options.click_receipt({"releasedAtTick":bad,"clicks":1})
+    with pytest.raises(RuntimeError):
+        options.click_receipt({"releasedAtTick":251,"clicks":0})
+
+
 def test_foreground_can_arrive_after_window_api_returns_false(monkeypatch):
     from play_runtime import input_options as setup,controller,vision_session as vs
     import threading

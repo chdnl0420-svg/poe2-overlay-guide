@@ -1,5 +1,5 @@
 ﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid, [switch]$GuidedOnly, [string]$ApprovedBindingHash, [string]$InputOptionStep)
-if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input')) { throw 'INVALID_OPTION_MODE' }
+if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input','selector','wasd','apply','close')) { throw 'INVALID_OPTION_MODE' }
 $PreferredPort = 47842
 $ErrorActionPreference = 'Stop'
 $owner = Get-Process -Id $OwnerPid
@@ -2299,6 +2299,8 @@ public static class AgComputerUseNative
         finally { EndBotInput(false); }
     }
 
+    public static uint LastGuidedLeftUpTick { get; private set; }
+
     private static bool SendMouseFlagVerified(uint flag, uint data = 0, int aimX = int.MinValue,
         int aimY = int.MinValue, bool transfer = false)
     {
@@ -2311,6 +2313,8 @@ public static class AgComputerUseNative
         {
             var release = flag == MOUSEEVENTF_LEFTUP || flag == MOUSEEVENTF_RIGHTUP || flag == 0x0100u;
             var sent = SendVerifiedInput(inp, release, aimX, aimY, transfer);
+            if (GuidedOnly && flag == MOUSEEVENTF_LEFTUP)
+                LastGuidedLeftUpTick = sent == 1 ? GetLastInputTick() : 0u;
             RecordRightDown(flag, sent);
             return sent == 1;
         }
@@ -3299,7 +3303,7 @@ function Test-InputOptionCommand([string]$step, [string]$action, $p) {
     return ($action -ceq 'press_key' -and $p.keys -ceq 'O' -and $p.approvedKey -ceq 'O' -and
             $p.approvedAction -ceq 'open_options' -and $p.holdMs -eq 40)
   }
-  if ($step -cne 'input' -or $p.approvedAction -cne $step) { return $false }
+  if ($step -cnotin 'input','selector','wasd','apply','close' -or $p.approvedAction -cne $step) { return $false }
   if ($action -ceq 'mouse_curve') { return $p.duration -eq 90 }
   return ($action -ceq 'click' -and $p.approvedGesture -ceq 'click' -and $p.aimed -eq $true -and
           $p.button -ceq 'left' -and -not $p.ctrl -and $p.holdMs -eq 40)
@@ -3609,6 +3613,9 @@ function Handle-Action([string]$action, $p) {
           return @{ok=$false; error='EMERGENCY_STOPPED'; pendingReleases=[AgComputerUseNative]::PendingGuidedReleases}
         }
         if (-not $ok) { return @{ok=$true;vetoed='guarded_click'} }
+        if ($InputOptionStep) {
+          return @{ok=$true;button=$btn;clicks=1;ctrl=$false;holdMs=$holdMs;releasedAtTick=[AgComputerUseNative]::LastGuidedLeftUpTick}
+        }
         return @{ok=$true;button=$btn;clicks=1;ctrl=$transfer;holdMs=$holdMs}
       }
       if ($btn -eq 'right' -and $hasPos -and ($p.PSObject.Properties.Name -contains 'aimed') -and $p.aimed) {
