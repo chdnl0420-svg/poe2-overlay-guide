@@ -201,17 +201,36 @@ def flat_drop_plates(hsv,frame_height=None):
             yield tuple(map(int,(left,top,width,height)))
 
 
+def _banner_integral(gold):
+    padded = cv2.copyMakeBorder(gold, 0, 3, 0, 3, cv2.BORDER_CONSTANT)
+    return cv2.integral((padded != 0).astype(np.uint8))
+
+
+def _possible_banner(integral, width, height):
+    dx, dy = width + 3, height + 3
+    if dx >= integral.shape[1] or dy >= integral.shape[0]:
+        return False
+    mass = (integral[dy::4, dx::4] - integral[:-dy:4, dx::4]
+            - integral[dy::4, :-dx:4] + integral[:-dy:4, :-dx:4])
+    return int(mass.max()) * 4 >= width * height
+
+
+def _gold_band(key, width, height):
+    top, bottom = _GOLD_BANDS_CACHE.get(key, (0.15, 0.85))
+    return round(width * .08), round(height * top), round(width * .92), round(height * bottom)
+
+
 def _gold_banner_ratio(strip_hsv: Optional[np.ndarray], key: str, box: Tuple[int, int, int, int]) -> float:
     """매칭 박스 내 금색 배너 바 영역에서 실제 금색(HSV H 10~42, S>=45, V>=115) 픽셀 비율을 반환합니다."""
     if strip_hsv is None:
         return 1.0
     sh, sw = strip_hsv.shape[:2]
     bx, by, bw, bh = box
-    gy0_r, gy1_r = _GOLD_BANDS_CACHE.get(key, (0.15, 0.85))
-    y0 = max(0, min(sh, by + int(round(bh * gy0_r))))
-    y1 = max(y0 + 1, min(sh, by + int(round(bh * gy1_r))))
-    x0 = max(0, min(sw, bx + int(round(bw * 0.08))))
-    x1 = max(x0 + 1, min(sw, bx + int(round(bw * 0.92))))
+    left, top, right, bottom = _gold_band(key, bw, bh)
+    y0 = max(0, min(sh, by + top))
+    y1 = max(y0 + 1, min(sh, by + bottom))
+    x0 = max(0, min(sw, bx + left))
+    x1 = max(x0 + 1, min(sw, bx + right))
     roi = strip_hsv[y0:y1, x0:x1]
     if roi.size == 0:
         return 0.0
@@ -364,6 +383,8 @@ def _detect_headers(frame_bgr,templates,threshold):
         return UiHeaderState()
 
     # 빠른 사전 컷: 컬러 프레임 상단 스트립 전체에 금색 픽셀 자체가 거의 없으면(예: 흰 타이틀바 + 어두운 빈 화면) 즉시 종료
+    integral = None
+    possible = {}
     if strip_hsv is not None:
         for x,y,width,height in flat_drop_plates(strip_hsv,fh):
             strip_hsv[y:y+height,x:x+width]=0
@@ -374,6 +395,7 @@ def _detect_headers(frame_bgr,templates,threshold):
         )
         if int((any_gold > 0).sum()) < 120:
             return UiHeaderState()
+        integral = _banner_integral(any_gold)
 
     title_rows = np.flatnonzero((strip_gray[:round(fh*.05)] > 185).mean(axis=1) > .85)
     border = int(title_rows[0]+title_rows[-1]+1) if len(title_rows) >= 5 else 0
@@ -408,6 +430,13 @@ def _detect_headers(frame_bgr,templates,threshold):
             tch, tcw = tpl_coarse.shape[:2]
             if c_h < tch or c_w < tcw:
                 continue
+            if integral is not None:
+                left, top, right, bottom = _gold_band(key, tpl_full.shape[1], tpl_full.shape[0])
+                size = max(1, right - left), max(1, bottom - top)
+                if size not in possible:
+                    possible[size] = _possible_banner(integral, *size)
+                if not possible[size]:
+                    continue
             res = cv2.matchTemplate(strip_coarse, tpl_coarse, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
             val = float(max_val)

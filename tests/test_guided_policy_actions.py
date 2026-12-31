@@ -29,6 +29,49 @@ def test_dispatch_requires_matching_action_and_scene():
     assert not guided_action_present(goal, "hideout", Scene("stash", (Target("close", goal.point),)), {})
 
 
+@pytest.mark.parametrize("title", ["", "패시브 스킬", "알 수 없는 창", "세계"])
+def test_world_log_does_not_authorize_a_panel_without_current_evidence(monkeypatch, title):
+    from play_runtime import vision_atlas_mapping as mapping, demo_recording as demo, vision_score_scene as scene
+    reader = scene.Reader()
+    reader.log_atlas_open = True
+    image = np.zeros((576, 960, 3), np.uint8)
+    monkeypatch.setattr(demo, "physical_esc_triggered", lambda: False)
+    monkeypatch.setattr(demo, "_pause_menu_info", lambda *a: (False, None))
+    monkeypatch.setattr(mapping, "_detect_atlas_top_chrome", lambda *a: True)
+    monkeypatch.setattr(reader, "read_text", lambda *a, **kw: [{"text": title}])
+    monkeypatch.setattr(reader, "_covered_atlas_tree", lambda *a, **kw: None)
+    monkeypatch.setattr(scene, "build_atlas_observation_from_frame", lambda *a, **kw: None)
+    monkeypatch.setattr(reader, "atlas", lambda *a: Scene("atlas", (Target("node", (360, 230)),)))
+    try:
+        current = reader.read(image, "hideout", "", None, False, False, private_hub=True)
+        assert any(x.label == "node" for x in guided_options(current, {})) == (title == "세계")
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("screen", ["field", "hideout", "town"])
+def test_full_panel_overrides_world_and_invalidates_held_action(monkeypatch, screen):
+    from play_runtime.vision_score_scene import guided_action_present
+    import ui_header_detector
+    frame = np.zeros((576, 960, 3), np.uint8)
+    panels = set()
+    monkeypatch.setattr(ui_header_detector, "detect_ui_headers", lambda *a: SimpleNamespace(visible_panels=panels))
+    view = Scene(screen, (Target("ring", (390, 215)),), inventory_closed=True,
+                 bars=((411, 235, 30),), frame=frame)
+    bound = {"move_up": "w", "mouse_right": "Ice_Shot"}
+    previous = guided_options(view, bound)
+    assert any(item.kind == "play" for item in previous)
+    panels.add("passive")
+    assert guided_options(view, bound) == [Option("wait")]
+    assert all(not guided_action_present(a, screen, view, bound) for a in previous if a.kind != "wait")
+    panels.clear()
+    frame[8:27, 403:558] = (75, 170, 210)
+    frame[10:23, 591:612] = (15, 10, 220)
+    assert guided_options(view, bound) == [Option("wait")]
+    frame[:] = 0
+    assert guided_options(view, bound) == previous
+
+
 def test_pending_movement_is_revoked_on_instance_change(tmp_path):
     from play_runtime.vision_score_run import ScoreRun
     run = ScoreRun(tmp_path)

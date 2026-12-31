@@ -5722,7 +5722,6 @@ def _play(
                         return {v: v for v in bindings.values()}
                     had_clear = zone_id in score_run.book.cleared
                     def observe(frame_to_read, raw, position, when, *, recheck=False):
-                        score_run.reader.log_atlas_open = zone_tracker.log_atlas_open
                         if zone_tracker.log_loading:
                             return None
                         scene = score_run.observe_choices(frame_to_read, resolved_kind, zone_id, position,

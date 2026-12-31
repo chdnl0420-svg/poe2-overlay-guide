@@ -18,6 +18,32 @@ if str(ROOT) not in sys.path:
 TEMPLATE_DIR = ROOT / "data" / "ui_templates"
 
 
+def test_distributed_color_noise_skips_full_template_matching(monkeypatch):
+    import ui_header_detector as headers
+    frame = _make_dark_frame(960, 576)
+    frame[:120:8, ::8] = (35, 154, 210)
+    calls = []
+    match = cv2.matchTemplate
+    def counted(*args):
+        calls.append(True)
+        return match(*args)
+    monkeypatch.setattr(cv2, "matchTemplate", counted)
+    assert not headers.detect_ui_headers(frame).visible_panels
+    assert not calls
+
+
+def test_color_shortcut_retains_exact_quarter_at_all_alignments():
+    import ui_header_detector as headers
+    for width, height in ((60, 8), (120, 24), (192, 46)):
+        for x in range(4):
+            for y in range(4):
+                pixels = np.zeros((y + height, x + width), np.uint8)
+                pixels[y:, x::4] = 255
+                assert headers._possible_banner(headers._banner_integral(pixels), width, height)
+                pixels[y, x] = 0
+                assert not headers._possible_banner(headers._banner_integral(pixels), width, height)
+
+
 def test_multiple_safety_checks_share_only_the_unchanged_current_frame(monkeypatch):
     import ui_header_detector as headers
     frame=_make_dark_frame(960,576)

@@ -655,6 +655,16 @@ def _guided_pointer(scene, action):
 
 
 def _covered_world(frame):
+    from ui_header_detector import detect_ui_headers
+    from .vision_atlas_mapping import _detect_atlas_top_chrome
+    if _detect_atlas_top_chrome(frame, *frame.shape[:2]):
+        height, width = frame.shape[:2]
+        band = frame[:round(.105 * height), round(.43 * width):round(.57 * width)]
+        rows = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY).mean(axis=1)
+        if np.any(np.abs(np.diff(rows)) >= 40):
+            return True
+    if detect_ui_headers(frame).visible_panels:
+        return True
     gray = cv2.cvtColor(frame[54:467, :875], cv2.COLOR_BGR2GRAY)
     edges = np.diff(gray.astype(np.int16), axis=0)
     width = 176
@@ -1966,7 +1976,6 @@ class Reader:
         self.ocr = None
         self.device_appearance = None
         self.desired_tier = 1
-        self.log_atlas_open = None
         self.log_loading = False
         self.log_area_tier = None
         self._bag_tier_layout = None
@@ -2357,9 +2366,6 @@ class Reader:
                     if len(tab) == 1 and "".join(tab[0]["text"].lower().split()) in ("엔드게임","endgame"):
                         return Scene("atlas",(Target("unread",close),),signals=("covered_title",))
             if top_chrome:
-                if kind in ("hideout", "unknown") and private_hub and self.log_atlas_open is True:
-                    obs = build_atlas_observation_from_frame(frame, zone_kind="hideout")
-                    return self.atlas(frame, obs, cursor)
                 close = _close_button(frame, (585, 5, 632, 43)) or _close_button(frame, (929, 23, 953, 54))
                 if close:
                     inv_open = any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True))
