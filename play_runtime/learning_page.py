@@ -4065,6 +4065,12 @@ class LearningPage(QtWidgets.QWidget):
             return
         self._active_run_id = 0
         job, self._job = self._job, None
+        if job == "input_options":
+            self._input_result = dict(self._input_result, state="blocked" if error else "sent",
+                                      message=self._sanitize_status_text(error) if error else str(result))
+            self._set_operation(self._input_result["message"])
+            self._sync()
+            return
         if job in _VISION:
             self._end_escape_watch()
             if job == "vision_play":

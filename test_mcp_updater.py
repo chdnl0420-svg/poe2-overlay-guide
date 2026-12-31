@@ -81,6 +81,7 @@ class TestMCPServer(unittest.TestCase):
                 "send_tutorial_command",
                 "calculate_build_metrics",
                 "get_play_status", "get_play_log", "get_play_screenshot",
+                "configure_wasd", "get_input_settings",
                 "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
                 "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
                 "get_pending_exalted_observations", "confirm_exalted_change",
@@ -285,6 +286,46 @@ def test_codex_reads_only_public_play_status_and_recent_log(tmp_path, monkeypatc
     assert call("get_play_log", limit=50000)["isError"]
     assert call("get_play_screenshot")["isError"]
     assert "error" in server.handle_request(dict(id=8, method="tools/call", params=dict(name="removed_legacy_cmd", arguments=dict(command="anything"))))
+
+
+def test_foreground_frame_comes_from_guide_and_must_be_current(tmp_path, monkeypatch):
+    import base64
+    import time
+    from play_runtime import guide_control
+    server = Poe2GuideMCPServer(base_dir=tmp_path)
+    image = dict(type="image", mimeType="image/jpeg", data=base64.b64encode(b"\xff\xd8abc\xff\xd9").decode())
+    response = dict(image=image, captured_at=time.time())
+    seen = []
+    def request(folder, action):
+        seen.append(action)
+        return response
+    monkeypatch.setattr(guide_control, "request", request)
+    def call(**args):
+        return server.handle_request(dict(id=1, method="tools/call", params=dict(name="get_play_screenshot", arguments=args)))["result"]
+    assert call()["content"] == [image]
+    assert call(path="screen.jpg")["isError"]
+    assert seen == ["get_play_screenshot"]
+    for age in (7., -5., float("nan")):
+        response["captured_at"] = time.time() - age
+        assert call()["isError"]
+    response["captured_at"] = time.time()
+    response["image"] = dict(image, data="notajpeg")
+    assert call()["isError"]
+
+
+def test_wasd_options_are_confirmed_and_never_take_coordinates(tmp_path, monkeypatch):
+    from play_runtime import guide_control
+    server = Poe2GuideMCPServer(base_dir=tmp_path)
+    def call(**args):
+        return server.handle_request(dict(id=1, method="tools/call", params=dict(name="configure_wasd", arguments=args)))["result"]
+    sent = []
+    monkeypatch.setattr(guide_control, "request", lambda base, action, args: sent.append(args) or {"accepted": True})
+    for args in ({}, {"step":"open"}, {"step":"open","confirmed":1}, {"confirmed":True,"step":"click"},
+                 {"step":"input","confirmed":True,"x":600}, {"step":"open","confirmed":True,"key":"X"}):
+        assert call(**args)["isError"]
+    assert not sent
+    assert not call(confirmed=True,step="open")["isError"]
+    assert set(sent[0]) == {"confirmed","step","issued_at","request_id"}
 
 
 def test_play_status_reads_live_session_metrics_in_one_snapshot(tmp_path,monkeypatch):

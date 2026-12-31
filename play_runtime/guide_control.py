@@ -5,11 +5,12 @@ import uuid
 from .state import read
 
 
-ACTIONS = ("update_guide",
+WASD_STEPS = ("open",)
+ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd",
            "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
            "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
            "get_pending_exalted_observations", "confirm_exalted_change")
-ARGS_ACTIONS = ("start_vision_practice", "stop_learning",
+ARGS_ACTIONS = ("configure_wasd", "start_vision_practice", "stop_learning",
                 "start_recording", "stop_recording",
                 "get_pending_exalted_observations", "confirm_exalted_change")
 

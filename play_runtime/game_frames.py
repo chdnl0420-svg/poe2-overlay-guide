@@ -1,5 +1,7 @@
 """One blocking WGC session at a time, with a single replaceable frame."""
 import ctypes
+import base64
+import itertools
 from ctypes import wintypes
 from collections import deque
 import os
@@ -79,6 +81,8 @@ def _pixels(hwnd, rect, buffer, *, native=False):
 
 
 class GameFrames:
+    current = None
+
     def __init__(self, foreground, next_id, native=False):
         self._native = native
         self.foreground = foreground
@@ -118,8 +122,10 @@ class GameFrames:
                 if self._active(hwnd) and _controller.acquire(timeout=.1):
                     try:
                         if self._active(hwnd):
+                            GameFrames.current = self
                             self._stream(hwnd)
                     finally:
+                        GameFrames.current = None
                         _controller.release()
                     if not self._stop.is_set():
                         self._stop.wait(.15)
@@ -264,6 +270,51 @@ class GameFrames:
                 _wake(thread)
         if thread and thread is not threading.current_thread():
             thread.join(timeout=2.5)
+
+
+def current_client_frame(*, source=None, target=None, after=None):
+    from . import demo_recording as demo
+    target = target or demo._foreground_game()
+    if not target or not demo._target(target):
+        raise RuntimeError("POE2 게임 창이 맨 앞에 있지 않습니다.")
+    rect = demo._client(target[0])
+    source = source or GameFrames.current
+    owned = source is None
+    if owned:
+        source = GameFrames(lambda: target[0] if demo._target(target) else 0, itertools.count(1).__next__, True)
+        source.start()
+    try:
+        shot, pixels = source.read(timeout=.8, after=after)
+        stamp = shot.get("captureStart")
+        if (shot.get("ok") is not True or shot.get("gameHwnd") != target[0] or shot.get("cropFallback") is not False
+                or shot.get("emergencyStopped") or pixels is None or type(stamp) not in (float, int)
+                or not 0 <= time.monotonic() - stamp < .2 or (after is not None and stamp <= after)
+                or not demo._target(target) or demo._client(target[0]) != rect):
+            raise RuntimeError("게임 창에서 새 화면을 확인할 수 없습니다.")
+        return demo.client_view(shot, pixels, rect, native=source._native).copy(), rect, stamp
+    finally:
+        if owned:
+            source.close()
+
+
+def game_preview():
+    from . import demo_recording as demo
+    target = demo._foreground_game()
+    if target is None:
+        return {"error": "맨 앞에서 실행 중인 POE2 화면이 없습니다."}
+    frame, rect, stamp = current_client_frame(target=target)
+    private, _ = demo.mask_chat_only_bgr(frame, copy=True, fail_closed=True)
+    height, width = private.shape[:2]
+    private[round(height * .4):round(height * .86), :round(width * .4)] = 0
+    if width > 1920:
+        private = cv2.resize(private, (1920, round(height * 1920 / width)), interpolation=cv2.INTER_AREA)
+    ok, data = cv2.imencode(".jpg", private, [cv2.IMWRITE_JPEG_QUALITY, 89])
+    age = time.monotonic() - stamp
+    if (not ok or data.size > 2_000_000 or not 0 <= age < 1.5
+            or not demo._target(target) or demo._client(target[0]) != rect):
+        return {"error": "캡처 도중 게임 화면이 달라졌습니다."}
+    return dict(captured_at=time.time() - age, image=dict(type="image", mimeType="image/jpeg",
+                data=base64.b64encode(data).decode("ascii")))
 
 
 def is_game_process_alive():

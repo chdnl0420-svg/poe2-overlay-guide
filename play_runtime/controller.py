@@ -562,6 +562,7 @@ def pending_gem_review(log):
 class Session(threading.Thread):
     guided_only = False
     approved_binding_hash = ""
+    input_option_step = ""
 
     def __init__(self, events, *, resuming=False):
         super().__init__(daemon=True)
@@ -624,7 +625,8 @@ class Session(threading.Thread):
                                   "-File", str(ASSETS / "game_worker.ps1"), "-StateDir", str(ROOT),
                                   "-GameHwnd", str(hwnd), "-GamePid", str(pid), "-OwnerPid", str(os.getpid()),
                                   *(["-GuidedOnly", "-ApprovedBindingHash", self.approved_binding_hash]
-                                    if self.guided_only else [])])
+                                    if self.guided_only else []),
+                                  *(["-InputOptionStep", self.input_option_step] if self.input_option_step else [])])
         for _ in range(120):
             if self.worker.poll() is not None or self.stop_event.wait(.1):
                 break

@@ -185,7 +185,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 PLAY_TOOLS = {
     "get_play_status": "가이드 버전과 순수 시각 AI 플레이 상태, 휴식·자동 학습 스케줄을 확인합니다.",
     "get_play_log": "최근 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
-    "get_play_screenshot": "현재 실행 중인 AI 플레이에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
+    "get_play_screenshot": "가이드에서 현재 맨 앞에 있는 POE2 게임 창 한 장을 읽습니다. 입력과 녹화를 시작하지 않습니다.",
+    "get_input_settings": "가이드의 이동 방식과 최근 WASD 설정 변경 상태를 확인합니다.",
+    "configure_wasd": "사용자가 승인한 경우 WASD 설정을 위해 현재 게임의 옵션 창을 엽니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
     "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작됩니다.",
     "get_vision_practice_status": "실행 중인 PoE2Guide의 시각 AI 연습 플레이 상태, 후보 모델 해시, 준비 여부, 단계, 카운터와 5종목 실제 성과(performance_exam)를 조회합니다. 미채점 점수는 null입니다.",
@@ -214,6 +216,10 @@ for name, description in PLAY_TOOLS.items():
     if name == "start_recording":
         properties = {"confirmed": {"type": "boolean"}}
         required = ["confirmed"]
+    if name == "configure_wasd":
+        properties = {"confirmed": {"type": "boolean", "const": True},
+                      "step": {"type": "string", "enum": list(guide_control.WASD_STEPS)}}
+        required = ["confirmed", "step"]
     if name in ("stop_learning", "stop_recording"):
         properties = {"for_update": {"type": "boolean"}}
     if name == "get_pending_exalted_observations":
@@ -303,6 +309,12 @@ class Poe2GuideMCPServer:
         }
 
     def _play_tool(self, name, args):
+        if name == "configure_wasd":
+            if (not isinstance(args, dict) or set(args) != {"step", "confirmed"}
+                    or args["confirmed"] is not True or args["step"] not in guide_control.WASD_STEPS):
+                raise ValueError("승인된 WASD 설정 단계만 요청할 수 있습니다.")
+            return guide_control.request(self.base_dir, name, args=dict(args, request_id=uuid.uuid4().hex,
+                                                                      issued_at=time.time()))
         if name == "start_vision_practice":
             if not isinstance(args, dict) or set(args) != {"confirmed", "model_sha256"}:
                 raise ValueError("confirmed=true와 현재 후보 model_sha256이 필요합니다.")
@@ -360,19 +372,19 @@ class Poe2GuideMCPServer:
                     events.append(event)
             return events[-limit:]
         if name == "get_play_screenshot":
-            if not self._play_status()["modulesReady"]:
-                raise RuntimeError("게임 화면이 갱신되고 있지 않습니다.")
-            folder = state.ROOT / "reflex_live_frames"
-            frames = [folder / f"frame_{i}.jpg" for i in range(12)]
-            for path in sorted((p for p in frames if p.is_file() and not p.is_symlink()),
-                               key=lambda p: p.stat().st_mtime, reverse=True):
-                info = path.stat()
-                if not 0 <= time.time()-info.st_mtime < 2 or info.st_size > 2_000_000:
-                    continue
-                data = path.read_bytes()
-                if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
-                    return {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(data).decode("ascii")}
-            raise RuntimeError("최근 게임 캡처가 없습니다.")
+            reply = guide_control.request(self.base_dir, name)
+            stamp = reply.get("captured_at")
+            image = reply.get("image")
+            if type(stamp) not in (int, float) or not 0 <= time.time() - stamp < 2:
+                raise RuntimeError("최신 게임 화면이 없습니다.")
+            if (not isinstance(image, dict) or set(image) != {"type", "mimeType", "data"}
+                    or image["type"] != "image" or image["mimeType"] != "image/jpeg"
+                    or not isinstance(image["data"], str) or len(image["data"]) > 2_700_000):
+                raise RuntimeError("가이드의 화면 응답 형식이 올바르지 않습니다.")
+            data = base64.b64decode(image["data"], validate=True)
+            if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9") or len(data) > 2_000_000:
+                raise RuntimeError("게임 화면이 손상되었습니다.")
+            return image
         if name == "check_update":
             cfg = load_version_config(self.base_dir)
             info = check_for_update(cfg["version"], cfg["github_repo"], installer_asset_name=cfg["installer_asset_name"])
@@ -430,7 +442,7 @@ class Poe2GuideMCPServer:
         stage = self._find_stage_for_level(last_level or 1)
         return {
             "build_name": self._passive_data.get("build_name", "POE2 1.0 레인저 데드아이 아이스샷"),
-            "app_version": self.version_cfg.get("version", "1.0.0"),
+            "app_version": load_version_config(self.base_dir).get("version", "1.0.0"),
             "log_file": str(log_file) if log_file else None,
             "last_zone": last_zone or None,
             "matched_zone": {

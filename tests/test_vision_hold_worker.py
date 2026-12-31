@@ -872,6 +872,33 @@ def test_guided_hold_releases_when_modifier_changes_without_a_new_down(tmp_path:
     assert result == {"prevented": 3, "events": ["down", "up"] * 3}
 
 
+def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp_path):
+    source = _read_worker_source()
+    fn = re.search(r"(?s)(function Test-InputOptionCommand\b.*?\r?\n\})", source)
+    assert fn and "Test-InputOptionCommand $InputOptionStep" in source
+    result = _run_ps_function_harness(tmp_path, fn.group(1) + """
+    $open=@{keys='O';approvedAction='open_options';approvedKey='O';holdMs=40}
+    $click=@{button='left';approvedAction='input';approvedGesture='click';aimed=$true;holdMs=40}
+    $valid=@(
+        (Test-InputOptionCommand 'open' 'press_key' $open)
+        (Test-InputOptionCommand 'open' 'status' @{})
+    )
+    $bad=@(
+        (Test-InputOptionCommand 'open' 'click' $click)
+        (Test-InputOptionCommand 'input' 'press_key' $open)
+        (Test-InputOptionCommand 'input' 'vision_hold' @{})
+        (Test-InputOptionCommand 'input' 'game_panel' @{})
+        (Test-InputOptionCommand 'input' 'click' ($click + @{ctrl=$true}))
+        (Test-InputOptionCommand 'wasd' 'click' $click)
+        (Test-InputOptionCommand 'input' 'mouse_move' @{})
+    )
+    $open.keys='P'
+    $bad+=Test-InputOptionCommand 'open' 'press_key' $open
+    @{valid=$valid;bad=$bad} | ConvertTo-Json -Compress
+    """)
+    assert result == {"valid":[True,True],"bad":[False]*8}
+
+
 def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):
     source = _read_worker_source()
     validator = re.search(r"(?s)(function Test-GuidedBinding\b.*?\r?\n\})", source)

@@ -81,6 +81,26 @@ class GameFramesTest(unittest.TestCase):
         self.assertEqual(self.frames.metrics()["captureCount"], 2)
         self.assertTrue(self.capture.thread.daemon)
         self.assertTrue(self.instances.empty())
+
+    def test_preview_reuses_the_current_stream_and_never_changes_focus(self):
+        from play_runtime import demo_recording as demo
+        target = (self.hwnd, 5, 1.)
+        with patch.object(demo, "_foreground_game", return_value=target), patch.object(
+            demo, "_target", return_value=target
+        ), patch.object(demo, "_client", return_value=self.rect):
+            self.capture.emit(1, self.pixels)
+            frame, rect, stamp = gf.current_client_frame()
+            self.assertEqual(rect, self.rect)
+            self.assertEqual(frame.shape, (480, 960, 3))
+            self.assertLess(time.monotonic() - stamp, .5)
+            self.assertTrue(self.instances.empty())
+            self.assertIsNotNone(self.frames.read(0)[1])
+            with patch.object(demo, "_target", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    gf.current_client_frame()
+        with patch.object(demo, "_foreground_game", return_value=None):
+            with self.assertRaises(RuntimeError):
+                gf.current_client_frame()
         time.sleep(.17)
         self.assertIsNone(self.frames.read(0)[1])
 

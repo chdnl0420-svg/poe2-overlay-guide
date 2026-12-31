@@ -1,4 +1,5 @@
-﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid, [switch]$GuidedOnly, [string]$ApprovedBindingHash)
+﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid, [switch]$GuidedOnly, [string]$ApprovedBindingHash, [string]$InputOptionStep)
+if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cne 'open')) { throw 'INVALID_OPTION_MODE' }
 $PreferredPort = 47842
 $ErrorActionPreference = 'Stop'
 $owner = Get-Process -Id $OwnerPid
@@ -3292,7 +3293,19 @@ function Get-HoldStateSnapshot {
   }
 }
 
+function Test-InputOptionCommand([string]$step, [string]$action, $p) {
+  if ($action -cin 'emergency_stop','status','shutdown') { return $true }
+  if ($step -ceq 'open') {
+    return ($action -ceq 'press_key' -and $p.keys -ceq 'O' -and $p.approvedKey -ceq 'O' -and
+            $p.approvedAction -ceq 'open_options' -and $p.holdMs -eq 40)
+  }
+  return $false
+}
+
 function Handle-Action([string]$action, $p) {
+  if ($InputOptionStep -and -not (Test-InputOptionCommand $InputOptionStep $action $p)) {
+    return @{ok=$false;vetoed='not_an_option_control'}
+  }
   if ($GuidedOnly -and $action -in $MUTATING_ACTIONS) {
     if (-not (Test-GuidedSnapshot $ApprovedBindingHash)) {
       [AgComputerUseNative]::ReleaseVisionHold()
@@ -3378,7 +3391,7 @@ function Handle-Action([string]$action, $p) {
     }
     if ($action -eq 'press_key') {
       if ($GuidedOnly) {
-        if (-not (Test-GuidedBinding ([string]$p.keys) ([string]$p.approvedAction))) {
+        if ($InputOptionStep -cne 'open' -and -not (Test-GuidedBinding ([string]$p.keys) ([string]$p.approvedAction))) {
           return @{ok=$false;vetoed='binding_changed'}
         }
       } elseif (-not (Test-SkillBinding ([string]$p.keys) ($p.PSObject.Properties.Name -contains 'dodge' -and $p.dodge -eq $true))) {
@@ -3623,7 +3636,7 @@ function Handle-Action([string]$action, $p) {
       $hold = [Math]::Max(0, [Math]::Min(1500, [int]$p.holdMs))
       $aimX = [int]::MinValue
       $aimY = [int]::MinValue
-      if ($GuidedOnly -and ($p.approvedAction -notin 'flask','open_tab_map' -or $null -ne $p.aimX -or $null -ne $p.aimY)) {
+      if ($GuidedOnly -and $InputOptionStep -cne 'open' -and ($p.approvedAction -notin 'flask','open_tab_map' -or $null -ne $p.aimX -or $null -ne $p.aimY)) {
         if (-not (Test-StrictInt $p.aimX) -or -not (Test-StrictInt $p.aimY)) {
           return @{ok=$false; vetoed='unverified_aim'}
         }
