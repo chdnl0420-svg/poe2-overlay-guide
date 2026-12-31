@@ -138,3 +138,64 @@ def test_v11515_live_score_run_preserves_offline_aligned_policy_under_noisy_nega
     assert after_probs[good_idx] > 0.20
     assert after_probs[good_idx] > after_probs[corner_idx] * 20.0
     run.close()
+
+
+def test_v11515_anchor_resnapshots_at_freeze_boundary_and_preserves_replay_bootstrap(tmp_path):
+    from play_runtime.vision_score_policy import ScorePolicy
+
+    pol = ScorePolicy(tmp_path / "anchor", 3, 3, seed=5)
+    s = np.array([0.8, -0.4, 0.2], np.float32)
+    a = np.eye(3, dtype=np.float32)
+
+    for _ in range(100):
+        pol.update(s, a[0], 2.0, None, None, online=True)
+
+    learned_weights_at_99 = pol.weights.copy()
+    assert float(np.max(np.abs(learned_weights_at_99))) > 0.5
+    val_at_100 = float(pol.values(s, a)[0])
+
+    for _ in range(25):
+        pol.update(s, a[1], -0.5, s, a, online=True)
+
+    np.testing.assert_allclose(pol._anchor_weights, learned_weights_at_99, atol=1e-6)
+    assert float(pol.values(s, a)[0]) > val_at_100 * 0.7
+
+    pol2 = ScorePolicy(tmp_path / "boot", 3, 3, seed=11)
+    s0 = np.array([0.5, 0.5, 0.0], np.float32)
+    s1 = np.array([-0.5, 0.5, 0.0], np.float32)
+    pol2.update(s1, a[2], 3.0, None, None)
+    for _ in range(12):
+        pol2.update(s0, a[0], 0.0, s1, a)
+    pol2.updates = 200
+    seen_boot = []
+    orig_train = pol2._train
+
+    def capture_train(rows, **kwargs):
+        seen_boot.append(kwargs.get("bootstrap"))
+        return orig_train(rows, **kwargs)
+
+    pol2._train = capture_train
+    pol2.update(s0, a[1], 0.0, s1, a, online=True)
+    assert len(seen_boot) == 1
+    boot_flags = seen_boot[0]
+    assert isinstance(boot_flags, list)
+    assert boot_flags[0] is False
+    assert any(flag is True for flag in boot_flags[1:])
+
+
+def test_v11515_expedition_treats_hub_and_town_move_aliases_as_hub(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+
+    for alias in ("hub", "town_move"):
+        book = Expedition(tmp_path / alias)
+        book.private_hub = "HideoutShrine:1"
+        book.seen.add("MapAlias:1")
+        book.cleared.add("MapAlias:1")
+        book.last_clear = "MapAlias:1"
+        book.zone = "MapAlias:1"
+        book.kind = "combat"
+
+        rew = book.observe("HideoutShrine:1", alias, False, 0, ("voluntary_return",))
+        assert "MapAlias:1" in book.returned
+        assert rew.get("return") == 2.0
+

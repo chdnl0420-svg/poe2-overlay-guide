@@ -378,6 +378,7 @@ class ScorePolicy:
             allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
             self._restore(allowed_dims, previous_action_dim)
         self._anchor_weights = self.weights.copy()
+        self._anchored_frozen = bool(self.updates >= 100)
         self.skips = deque((False for _ in self.replay), maxlen=2048)
         self.trace_start = self.updates
         self.episode_start = self.updates
@@ -440,14 +441,21 @@ class ScorePolicy:
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
         if online and self.updates >= 100:
+            if not self._anchored_frozen:
+                self._anchor_weights = self.weights.copy()
+                self._anchored_frozen = True
             if len(self.replay) < 128:
                 self.replay.append(transition)
                 self.skips.append(bool(next_state is None and bootstrap_blocked))
             batch = [transition]
+            boot_flags = [False]
             if self.replay:
                 indices = self.rng.integers(len(self.replay), size=min(11, len(self.replay)))
-                batch.extend(self.replay[i] for i in indices)
-            self._train(batch, lr=.012, update_encoder=False, anchor=.04, bootstrap=False)
+                for i in indices:
+                    row = self.replay[i]
+                    batch.append(row)
+                    boot_flags.append(not self.skips[i] and bool(len(row[4])))
+            self._train(batch, lr=.012, update_encoder=False, anchor=.04, bootstrap=boot_flags)
             self.updates += 1
             return
         self.replay.append(transition)
@@ -460,6 +468,8 @@ class ScorePolicy:
             indices = self.rng.integers(len(self.replay), size=12)
             self._train([self.replay[i] for i in indices])
         self.updates += 1
+        self._anchor_weights = self.weights.copy()
+        self._anchored_frozen = bool(not online and self.updates >= 100)
 
     def learn_terminal(self):
         if not self.replay or self.updates<=self.trace_start:
@@ -485,11 +495,15 @@ class ScorePolicy:
     def _train(self, rows, *, lr=.19, update_encoder=True, anchor=0., bootstrap=True):
         x, a, rewards, nx, next_options = zip(*rows)
         x, a, nx = np.stack(x), np.stack(a), np.stack(nx)
-        if bootstrap:
+        if isinstance(bootstrap, (bool, np.bool_)):
+            boot_mask = (bool(bootstrap),) * len(rows)
+        else:
+            boot_mask = tuple(bool(b) for b in bootstrap)
+        if any(boot_mask):
             online = self._hidden(nx, self.encoder) @ self.weights
             target = self._hidden(nx, self.slow_encoder) @ self.slow_weights
             future = np.array([
-                opts[np.argmax(opts @ online[i])] @ target[i] if len(opts) else 0.
+                opts[np.argmax(opts @ online[i])] @ target[i] if (boot_mask[i] and len(opts)) else 0.
                 for i, opts in enumerate(next_options)
             ], np.float32)
         else:

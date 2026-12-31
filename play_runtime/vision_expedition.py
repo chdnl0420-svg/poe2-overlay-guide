@@ -308,13 +308,15 @@ class Expedition:
         changed = self.zone != zone
         stage_changed = False
         prior_tier = self.desired_tier
-        is_hub_kind = kind == "hideout" or (kind == "town" and self._is_endgame_town(zone))
-        prev_is_hub_kind = self.kind == "hideout" or (self.kind == "town" and self._is_endgame_town(self.zone))
-        prev_is_hub = (self.kind == "hideout" and self.zone == self.private_hub) or (
+        is_hub_kind = kind in ("hideout", "hub", "town_move") or (kind == "town" and self._is_endgame_town(zone))
+        prev_is_hub_kind = self.kind in ("hideout", "hub", "town_move") or (
+            self.kind == "town" and self._is_endgame_town(self.zone)
+        )
+        prev_is_hub = (self.kind in ("hideout", "hub", "town_move") and self.zone == self.private_hub) or (
             self.kind == "town" and self._is_endgame_town(self.zone)
         )
         hub = not atlas and (
-            (kind == "hideout" and zone == self.private_hub)
+            (kind in ("hideout", "hub", "town_move") and zone == self.private_hub)
             or (kind == "town" and self._is_endgame_town(zone))
         ) and "unverified_hub" not in signals
         if hub and changed and self.zone in self.explored_maps and self.zone in self.combat_maps:
