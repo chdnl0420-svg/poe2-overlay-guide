@@ -418,6 +418,46 @@ def test_guide_click_must_match_immediate_native_release_receipt(monkeypatch):
         options.click_receipt({"releasedAtTick":251,"clicks":0})
 
 
+def test_pointer_proof_does_not_grant_a_click_or_save():
+    from play_runtime.input_options import next_step
+    original=dict(step="selector",target=(1,2,3),tick=43,config="old",until=120.)
+    assert next_step("point_wasd",original,(1,2,3),43,"old",90)
+    assert not next_step("point_wasd",original,(1,2,3),48,"old",90)
+    assert not next_step("wasd",original,(1,2,3),43,"old",90)
+    pointed=dict(original,step="point_wasd")
+    assert not next_step("wasd",pointed,(1,2,3),43,"old",90)
+    assert not next_step("apply",pointed,(1,2,3),43,"old",90)
+    inspected=dict(original,step="check_wasd")
+    assert next_step("wasd",inspected,(1,2,3),43,"old",90)
+    assert not next_step("wasd",inspected,(1,2,3),45,"old",90)
+    assert not next_step("apply",inspected,(1,2,3),43,"old",90)
+
+
+def test_hover_recheck_needs_identical_clean_menu_same_cursor_and_idle():
+    import numpy as np
+    from play_runtime.input_options import hover_verified
+    pixels=np.ones((576,346,3),np.uint8)
+    prior=dict(step="point_wasd",point=(199,142),surface=pixels)
+    assert hover_verified(prior,pixels.copy(),(199,142),(199,142),4.)
+    assert not hover_verified(prior,pixels.copy(),(199,142),(202,142),4.)
+    assert not hover_verified(prior,pixels.copy(),(199,142),(199,142),.5)
+    changed=pixels.copy()
+    changed[411,216,2]=5
+    assert not hover_verified(prior,changed,(199,142),(199,142),4.)
+
+
+def test_wasd_click_never_moves_cursor_or_follows_a_changed_target():
+    from play_runtime.input_options import choose_pointed
+    first=(345,216)
+    send=Mock()
+    choose_pointed(lambda:(first,8.),lambda:first,first,send)
+    assert [call.args[0]for call in send.call_args_list]==["click"]
+    send.reset_mock()
+    with pytest.raises(RuntimeError):
+        choose_pointed(lambda:(first,8.),lambda:(350,217),first,send)
+    send.assert_not_called()
+
+
 def test_foreground_can_arrive_after_window_api_returns_false(monkeypatch):
     from play_runtime import input_options as setup,controller,vision_session as vs
     import threading

@@ -94,12 +94,12 @@ def request(page, args):
         return {"error": "게임 창을 찾지 못했습니다."}
     previous = getattr(page, "_wasd_flow", None)
     page._wasd_flow = None
-    if step in ("wasd","apply","restore_mouse"):
+    if step in ("point_wasd","check_wasd","wasd","apply","restore_mouse"):
         if not previous:
             return {"error": "완료된 이전 단계가 없습니다."}
         if previous["target"] != target or demo._foreground_game() != target:
             return {"error": "이전 단계의 게임 창이 맨 앞에 있지 않습니다."}
-        if previous["tick"] != tick:
+        if step != "check_wasd" and previous["tick"] != tick:
             return {"error": "이전 단계의 마우스 해제 이후 사용자의 입력 시각이 바뀌었습니다."}
         if not next_step(step, previous, target, tick, config_digest(), time.monotonic()):
             return {"error": "설정, 요청 순서 또는 이전 단계의 유효시간이 달라졌습니다."}
@@ -223,10 +223,23 @@ def locate_tab(frame, reader):
 
 
 def next_step(step, previous, target, tick, signature, now):
-    needed = {"wasd":"selector", "apply":"wasd", "restore_mouse":"restore_selector"}.get(step)
+    needed = {"point_wasd":"selector", "check_wasd":"point_wasd", "wasd":"check_wasd",
+              "apply":"wasd", "restore_mouse":"restore_selector"}.get(step)
     return (needed is None or bool(previous and previous["step"] == needed and previous["target"] == target
-            and tick is not None and previous["tick"] == tick and previous["config"] == signature
+            and tick is not None and (step == "check_wasd" or previous["tick"] == tick) and previous["config"] == signature
             and now < previous["until"]))
+
+
+def hover_verified(previous, pixels, point, cursor, idle):
+    return (previous["step"]=="point_wasd" and point and point==cursor==previous["point"]
+            and idle>=3. and np.array_equal(pixels,previous["surface"]))
+
+
+def choose_pointed(observe, cursor, expected, send):
+    point, stamp = observe()
+    if not point or point != expected or point != cursor():
+        raise RuntimeError("선택 직전에 커서 또는 입력 방식이 바뀌었습니다.")
+    return send("click",dict(x=point[0],y=point[1],button="left",aimed=True,holdMs=40),stamp)
 
 
 def config_digest():
@@ -378,7 +391,7 @@ def setting_control(frame, reader, step, previous, pending):
     if (not previous or max(abs(a-b) for a,b in zip(previous["field"],field))>2
             or np.max(np.abs(np.subtract(previous["footer"],footer)))>2):
         return None
-    if step == "wasd" and not dirty and _mode(frame,field,reader)=="mouse":
+    if step in ("wasd","point_wasd","check_wasd") and not dirty and _mode(frame,field,reader)=="mouse":
         pending.update(field=field,footer=footer)
         x,y,w,h=previous["field"]
         return dropdown_item(previous["base"],frame[y:y+5*h,x:x+w],previous["field"],reader)
@@ -460,7 +473,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
         mode = skill_bar.movement_bindings(text)[0]
         if step == "close" and mode != "wasd":
             raise RuntimeError("WASD 저장이 확인되지 않았습니다.")
-        if step in ("selector","wasd","apply","restore_selector","restore_mouse") and mode != "mouse":
+        if step in ("selector","point_wasd","check_wasd","wasd","apply","restore_selector","restore_mouse") and mode != "mouse":
             raise RuntimeError("현재 입력 모드를 다시 확인해 주세요.")
         conflicts = (PAUSE_FLAG, controller.ROOT / "resume_play.flag", controller.ROOT / "panel_hold.flag",
                      controller.ROOT / "guided_release_failed.flag")
@@ -478,6 +491,19 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
             vs._hands_off()
             vs._require_idle_keyboard()
         guard()
+        if step == "check_wasd":
+            from .poe2_quest_goal_matcher import PersistentWinRtOcr
+            reader = OptionReader(PersistentWinRtOcr("ko"))
+            raw, _, _ = game_frames.current_client_frame(target=target, after=time.monotonic())
+            pixels = option_surface(raw)
+            point = setting_control(pixels,reader,step,previous,{})
+            absolute = (rect[0]+point[0],rect[1]+point[1]) if point else None
+            if not hover_verified(previous,pixels,absolute,game_frames._cursor(),vs._desktop_idle_seconds()):
+                raise RuntimeError("이동 후 정지 상태와 동일한 입력 방식 목록을 확인하지 못했습니다.")
+            guard()
+            if demo._flags(_stop_flags()) != baseline:
+                raise RuntimeError("중지 상태가 달라졌습니다.")
+            return dict(previous, step=step, tick=tick)
         session = controller.Session(queue.Queue())
         session.guided_only = True
         session.input_option_step = step
@@ -507,6 +533,10 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
                 raw, _, latest = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
                 if (point and stamp < latest < stamp + .55
                         and same_control(pixels, option_surface(raw), point)):
+                    if step == "wasd" and not np.array_equal(pixels,previous["surface"]):
+                        raise RuntimeError("확인한 입력 방식 목록이 변경되었습니다.")
+                    if step == "point_wasd":
+                        pending["surface"] = pixels
                     return (rect[0]+point[0], rect[1]+point[1]), latest
                 stamp = latest
             return None, stamp
@@ -547,11 +577,24 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
                 raise RuntimeError("현재 화면에서는 옵션을 열 수 없습니다.")
             send("press_key", dict(keys="O", holdMs=40), stamp)
             return "옵션 열기 입력을 보냈습니다."
-        if step in ("input", "selector", "wasd", "apply", "close", "restore_selector", "restore_mouse"):
+        if step in ("input", "selector", "point_wasd", "wasd", "apply", "close", "restore_selector", "restore_mouse"):
             from .poe2_quest_goal_matcher import PersistentWinRtOcr
             reader = OptionReader(PersistentWinRtOcr("ko"))
             reader.recognize_bgr(np.zeros((64, 96, 3), np.uint8), 1.)
-            receipt = click_tab(observe, send)
+            if step == "point_wasd":
+                point, stamp = observe()
+                if not point:
+                    raise RuntimeError("목록에서 WASD를 찾지 못했습니다.")
+                send("mouse_curve",dict(x=point[0], y=point[1],duration=90),stamp)
+                again, _ = observe()
+                guard()
+                if point != again or point != game_frames._cursor():
+                    raise RuntimeError("커서가 WASD 항목 위에 있지 않습니다.")
+                return dict(previous,step=step,point=point,surface=pending["surface"])
+            if step == "wasd":
+                receipt = choose_pointed(observe,game_frames._cursor,previous["point"],send)
+            else:
+                receipt = click_tab(observe, send)
             if step in ("selector", "wasd", "restore_selector"):
                 sent_tick = click_receipt(receipt)
                 verified_worker(session, bot.call_worker("status"), seq)

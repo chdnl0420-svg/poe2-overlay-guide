@@ -5,7 +5,7 @@ import uuid
 from .state import read
 
 
-WASD_STEPS = ("focus", "open", "input", "selector", "wasd", "apply", "close", "restore_selector", "restore_mouse")
+WASD_STEPS = ("focus", "open", "input", "selector", "point_wasd", "check_wasd", "wasd", "apply", "close", "restore_selector", "restore_mouse")
 ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd",
            "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
            "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
