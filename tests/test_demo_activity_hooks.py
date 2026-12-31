@@ -248,6 +248,20 @@ class DemoActivityHookTests(unittest.TestCase):
             self.assertNotIn("secret_password_text", row["actions"])
             self.assertNotIn("skill_9", row["actions"])
 
+    def test_recorded_frames_bind_actual_panels_and_capture_utc_without_ai_telemetry(self):
+        import hashlib
+        from play_runtime.demo_observation import policy_context, PROGRESS_FIELDS
+        steps = [dict(frame=_solid_frame(), captureStart=20.5, capturedAt=1700000020.5)]
+        rec, _, _, _ = self._run_script(steps, human_screen_fn=lambda _bot, _frame: ["inventory", "stash"])
+        folder = self.root / "sessions" / rec.status()["session"]
+        row = json.loads((folder / "manifest.jsonl").read_text(encoding="utf-8"))
+        captured = row["capture_context"]
+        self.assertEqual(captured["utc_ms"], 1700000020500)
+        self.assertEqual(captured["panels"], ["inventory", "stash"])
+        self.assertTrue(all(captured[field] is None for field in PROGRESS_FIELDS))
+        digest = hashlib.sha256((folder / row["frame"]).read_bytes()).digest()
+        self.assertEqual(policy_context(row, folder.name, digest), ("stash", {}))
+
     def test_zone_metadata_distinguishes_field_town_hideout_and_combat_village(self):
         log_file = self.root.parent / "KakaoClient.txt"
 

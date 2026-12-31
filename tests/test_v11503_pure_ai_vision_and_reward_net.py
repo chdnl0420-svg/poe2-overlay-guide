@@ -23,8 +23,8 @@ def test_v11503_pure_visual_state_and_fullscreen_grid_options():
         reward_net_action_vec,
     )
 
-    assert STATE_DIM == 384
-    assert ACTION_DIM == 48
+    assert STATE_DIM == 1440
+    assert ACTION_DIM == 256
     assert all(is_safe_grid_point(x, y) for x, y in _AIM_5X3_POINTS)
     assert all(is_safe_grid_point(x, y) for x, y in _DODGE_POINTS)
 

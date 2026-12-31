@@ -14,8 +14,8 @@ def test_v11517_atlas_dense_grid_and_stash_map_tab_coverage():
         pure_options,
     )
 
-    assert STATE_DIM == 384
-    assert ACTION_DIM == 48
+    assert STATE_DIM == 1440
+    assert ACTION_DIM == 256
     bound = {"move_up": "w", "move_right": "d", "dodge": "space", "flask": "1", "mouse_right": "Ice_Shot"}
     opts = pure_options(bound, zone_kind="hideout")
     click_pts = [o.point for o in opts if o.kind == "click"]
@@ -73,7 +73,8 @@ def test_v11517_all_click_and_transfer_groups_keep_size_one_and_fast(tmp_path):
     rl_dir = tmp_path / "score_rl"
     rl_dir.mkdir(parents=True)
     shutil.copy2(src, rl_dir / "score_policy_v1.npz")
-    policy = ScorePolicy(rl_dir, STATE_DIM, ACTION_DIM, seed=7, group_by=pure_action_groups)
+    from play_runtime.vision_score_run import ScoreRun
+    policy = ScoreRun._load_or_migrate_policy(object.__new__(ScoreRun), rl_dir)
     state = encode_visual_state(f_cur, f_prev, zone_kind="atlas")
 
     t0 = time.perf_counter()

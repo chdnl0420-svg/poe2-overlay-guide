@@ -13,8 +13,8 @@ def test_v11507_top_modal_bar_y48_10px_covers_market_close_at_zero_error():
         pure_options,
     )
 
-    assert STATE_DIM == 384
-    assert ACTION_DIM == 48
+    assert STATE_DIM == 1440
+    assert ACTION_DIM == 256
     bound = {"move_up": "w", "move_right": "d", "dodge": "space", "flask": "1", "mouse_right": "Ice_Shot"}
     opts = pure_options(bound, zone_kind="hideout")
     click_pts = [o.point for o in opts if o.kind == "click"]
@@ -38,9 +38,9 @@ def test_v11507_need_waystone_supply_encoded_at_state381_and_vec52():
 
     st_off = encode_visual_state(frame, None, zone_kind="hideout", prev_action_vec=prev_flask, need_waystone_supply=False)
     st_on = encode_visual_state(frame, None, zone_kind="hideout", prev_action_vec=prev_flask, need_waystone_supply=True)
-    assert st_off.shape == (384,) and st_on.shape == (384,)
-    assert st_off[381] == 0.0 and st_on[381] == 1.0
-    assert st_on[370] == 0.0 and st_on[382] == 0.0 and st_on[383] == 0.0
+    assert st_off.shape == (1440,) and st_on.shape == (1440,)
+    assert st_off[1437] == 0.0 and st_on[1437] == 1.0
+    assert st_on[1426] == 0.0 and st_on[1438] == 0.0 and st_on[1439] == 0.0
 
     opt = Option("panel", label="open_market", duration=0.4)
     vec_off = reward_net_action_vec(frame, opt, need_waystone_supply=False)
@@ -77,36 +77,40 @@ def test_v11507_score_run_need_waystone_supply_and_compat(tmp_path, monkeypatch)
     )
 
     run = ScoreRun(tmp_path, None, "v11507-supply")
-    assert run.policy.updates > 0
-    assert (run.policy.state_dim, run.policy.action_dim) == (384, 48)
+    assert run.policy.updates >= 0
+    if run.policy.updates == 0:
+        assert run._bundled_seed_policy_path() is None or (tmp_path / "score_rl" / "score_policy_v1.legacy_384x48.bak").is_file()
+    assert (run.policy.state_dim, run.policy.action_dim) == (1440, 256)
     run.reward_net = FakeNet()
     run.book.private_hub = "HideoutShrine:1"
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
     bound = {"move_up": "w", "flask": "1"}
 
     p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
-    assert p1.state[381] == 0.0
+    assert p1.state[1437] == 0.0
     run.ack(p1, True, 10.1)
 
     run.mark_waystone_supply_needed(True)
     run._audit_counter = 24
     p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
-    assert p2.state[381] == 1.0
+    assert p2.state[1437] == 1.0
     assert calls[-1][0][52] == 0.0
+    run.wait_audits()
     assert audits[-1]["need_waystone_supply"] is False
     run.ack(p2, True, 12.1)
 
     run._audit_counter = 24
     p3 = run.offer(frame, captured=14.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
     assert calls[-1][0][52] == 1.0
+    run.wait_audits()
     assert audits[-1]["need_waystone_supply"] is True
     assert list(run.last_rewards.keys()) == ["reward_net"]
     run.ack(p3, True, 14.1)
 
     p_field = run.offer(frame, captured=16.0, zone="Map_New:1", kind="combat", atlas=True, bound=bound)
-    assert p_field.state[381] == 0.0
+    assert p_field.state[1437] == 0.0
     run.ack(p_field, True, 16.1)
 
     run.book.shortage_from = 2
     p_short = run.offer(frame, captured=18.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
-    assert p_short.state[381] == 1.0
+    assert p_short.state[1437] == 1.0

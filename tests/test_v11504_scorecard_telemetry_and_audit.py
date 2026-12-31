@@ -122,6 +122,7 @@ def test_v11504_audit_sample_includes_map_overtime_and_cleared_metadata_and_trig
         if off is not None:
             run.ack(off, True, t + 0.02)
 
+    run.wait_audits()
     assert len(captured_meta) >= 1
     last_meta = captured_meta[-1]
     assert last_meta["map_overtime"] is True

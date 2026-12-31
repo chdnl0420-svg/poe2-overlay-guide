@@ -1,3 +1,4 @@
+from functools import lru_cache
 import re
 import threading
 import time
@@ -659,12 +660,8 @@ LEGACY_STATE_DIM = (PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + len(COMBAT_SIGNAL
 PURE_TYPES = ("wait", "play", "click", "transfer", "panel", "market_text")
 _PURE_ZONE_KINDS = ("hideout", "field", "stash", "atlas", "vendor", "atlas_tree", "death", "other")
 _PURE_ZONE_ALIASES = {"combat": "field", "vendor_dialog": "vendor", "town": "hideout", "town_move": "hideout", "hub": "hideout", "exchange": "hideout", "market": "hideout", "map": "field"}
-STATE_DIM = 384
-ACTION_DIM = 48
-_SPATIAL_4X4_CENTERS = np.array(
-    [((c + 0.5) / 4.0, (r + 0.5) / 4.0) for r in range(4) for c in range(4)],
-    dtype=np.float32,
-)
+STATE_DIM = 1440
+ACTION_DIM = 256
 
 
 def normalize_zone_kind(zone_kind):
@@ -807,19 +804,17 @@ def pure_options(bound, *, atlas_bound=False, zone_kind="other"):
 
 
 def _frame_edge_diff_maps(frame, prev_frame=None):
-    small = cv2.resize(frame, (12, 6), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
-    gray48 = cv2.cvtColor(cv2.resize(frame, (48, 24), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
-    gx = cv2.Sobel(gray48, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray48, cv2.CV_32F, 0, 1, ksize=3)
-    edge_mag = np.minimum(1.0, (np.abs(gx) + np.abs(gy)) * (1.0 / 510.0))
-    edge_12x6 = cv2.resize(edge_mag, (12, 6), interpolation=cv2.INTER_AREA)
-    if (prev_frame is not None and isinstance(prev_frame, np.ndarray)
-            and prev_frame.ndim == 3 and prev_frame.shape[:2] == frame.shape[:2]):
-        prev_small = cv2.resize(prev_frame, (12, 6), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
-        diff_12x6 = np.abs(small - prev_small).mean(axis=2)
-    else:
-        diff_12x6 = np.zeros((6, 12), dtype=np.float32)
-    return small, edge_12x6, diff_12x6
+    small = cv2.resize(frame, (24,14), interpolation=cv2.INTER_AREA).astype(np.float32)/255.
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(gray,cv2.CV_32F,1,0,ksize=3)
+    gy = cv2.Sobel(gray,cv2.CV_32F,0,1,ksize=3)
+    edge = np.minimum(1., (np.abs(gx)+np.abs(gy))*.5)
+    diff = np.zeros((6,12), np.float32)
+    if isinstance(prev_frame, np.ndarray) and prev_frame.shape == frame.shape:
+        old = cv2.resize(prev_frame,(12,6),interpolation=cv2.INTER_AREA).astype(np.float32)
+        current = cv2.resize(frame,(12,6),interpolation=cv2.INTER_AREA).astype(np.float32)
+        diff = np.abs(current-old).mean(axis=2)/255.
+    return small, edge, diff
 
 
 def encode_visual_state(
@@ -834,7 +829,7 @@ def encode_visual_state(
     map_overtime=False,
     need_waystone_supply=False,
 ):
-    small, edge_12x6, diff_12x6 = _frame_edge_diff_maps(frame, prev_frame)
+    small, edge, diff_12x6 = _frame_edge_diff_maps(frame, prev_frame)
     zk = normalize_zone_kind(zone_kind)
     z_idx = _PURE_ZONE_KINDS.index(zk)
     zone_onehot = np.zeros(len(_PURE_ZONE_KINDS), dtype=np.float32)
@@ -847,6 +842,8 @@ def encode_visual_state(
     if prev_action_vec is not None and len(prev_action_vec) >= ACTION_DIM:
         pv = np.asarray(prev_action_vec, dtype=np.float32)
         act_sum[1:6] = pv[1:6]
+        if pv[4] > .5:
+            act_sum[1:4] = pv[23:26]
         act_sum[6] = pv[9] - pv[8]
         act_sum[7] = pv[7] - pv[6]
         act_sum[8] = float(pv[2] > 0.5 or pv[3] > 0.5 or abs(pv[21]) > 1e-4 or abs(pv[22]) > 1e-4)
@@ -857,8 +854,8 @@ def encode_visual_state(
     act_sum[12] = 1.0 if map_cleared else 0.0
     act_sum[13] = 1.0 if map_overtime else 0.0
     return np.concatenate([
-        (small - 0.5).ravel(),
-        edge_12x6.ravel(),
+        (small[..., ::-1] - 0.5).ravel(),
+        edge.ravel(),
         diff_12x6.ravel(),
         zone_onehot,
         pc,
@@ -875,55 +872,74 @@ def _fine_feature_maps(frame, prev_frame=None):
             np.zeros((72, 120), dtype=np.float32),
         )
     small = cv2.resize(frame, (120, 72), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
-    small_box = cv2.boxFilter(small, -1, (3, 3))
-    gray = cv2.cvtColor(cv2.resize(frame, (240, 144), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    edge_mag = np.minimum(1.0, (np.abs(gx) + np.abs(gy)) * (1.0 / 510.0))
-    edge = cv2.boxFilter(cv2.resize(edge_mag, (120, 72), interpolation=cv2.INTER_AREA), -1, (3, 3))
+    edge = np.minimum(1.0, (np.abs(gx) + np.abs(gy)) * .5)
     if (prev_frame is not None and isinstance(prev_frame, np.ndarray)
             and prev_frame.ndim == 3 and prev_frame.shape[2] == 3 and prev_frame.shape[:2] == frame.shape[:2]):
         prev_small = cv2.resize(prev_frame, (120, 72), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
         diff = cv2.boxFilter(np.abs(small - prev_small).mean(axis=2), -1, (3, 3))
     else:
         diff = np.zeros((72, 120), dtype=np.float32)
-    return small_box, edge, diff
+    return small, edge, diff
+
+
+@lru_cache(maxsize=8)
+def _option_geometry(choices):
+    out = np.zeros((len(choices), ACTION_DIM), np.float32)
+    ptr = np.array([i for i, opt in enumerate(choices) if opt.point], dtype=np.intp)
+    for i, opt in enumerate(choices):
+        if opt.kind in PURE_TYPES:
+            out[i, PURE_TYPES.index(opt.kind)] = 1.
+        for k in opt.keys:
+            if k in _KEYS:
+                out[i, 6+_KEYS.index(k)] = 1.
+        out[i, 23:27] = (opt.label == "open_tab_map", opt.label == "open_market",
+                         opt.label == "open_atlas_tree", opt.duration / 2.)
+    xy = np.array([choices[i].point for i in ptr], np.float32).reshape(-1, 2)
+    uv = np.clip(xy / np.array((960,576), np.float32), 0., 1.)
+    out[ptr,21:23] = 2.*uv - 1.
+    click, transfer = out[ptr,2] > .5, out[ptr,3] > .5
+    kinds = (click, transfer, ~(click | transfer))
+    for mask, cols, rows, sigma, start in ((click,12,8,.038,27),(click,4,3,.11,123),
+                                           (transfer,8,5,.052,135),(kinds[2],5,3,.12,175)):
+        u, v = np.meshgrid((np.arange(cols,dtype=np.float32)+.5)/cols,(np.arange(rows,dtype=np.float32)+.5)/rows)
+        delta = uv[mask,None,:] - np.column_stack((u.ravel(),v.ravel()))
+        distance = np.einsum("ijk,ijk->ij",delta,delta)
+        if len(distance):
+            distance -= distance.min(axis=1, keepdims=True)
+            out[ptr[mask],start:start+cols*rows] = np.exp(-distance/(2.*sigma*sigma))
+    x, y = np.rint(uv * (120,72) - .5).astype(np.intp).T
+    x, y = x.clip(0,119), y.clip(0,71)
+    px = (x[:,None] + np.arange(-1,2)).clip(0,119)
+    py = (y[:,None] + np.arange(-1,2)).clip(0,71)
+    return out, ptr, x, y, px, py, kinds
 
 
 def pure_features(frame, choices, prev_frame=None):
-    out = np.zeros((len(choices), ACTION_DIM), dtype=np.float32)
-    if not choices:
-        return out
-    small, edge_fine, diff_fine = _fine_feature_maps(frame, prev_frame)
-    pts_idx = []
-    pts_xy = []
-    for idx, opt in enumerate(choices):
-        if opt.kind in PURE_TYPES:
-            out[idx, PURE_TYPES.index(opt.kind)] = 1.0
-        for key in opt.keys:
-            if key in _KEYS:
-                out[idx, 6 + _KEYS.index(key)] = 1.0
-        if opt.point:
-            pts_idx.append(idx)
-            pts_xy.append((float(opt.point[0]), float(opt.point[1])))
-        out[idx, 44] = float(opt.label == "open_tab_map")
-        out[idx, 45] = float(opt.label == "open_market")
-        out[idx, 46] = float(opt.label == "open_atlas_tree")
-        out[idx, 47] = float(opt.duration) / 2.0
-    if pts_idx:
-        pts = np.asarray(pts_xy, dtype=np.float32)
-        u = np.clip(pts[:, 0] / 960.0, 0.0, 1.0)
-        v = np.clip(pts[:, 1] / 576.0, 0.0, 1.0)
-        out[pts_idx, 21] = (pts[:, 0] - 480.0) / 480.0
-        out[pts_idx, 22] = (pts[:, 1] - 288.0) / 288.0
-        dx = _SPATIAL_4X4_CENTERS[None, :, 0] - u[:, None]
-        dy = _SPATIAL_4X4_CENTERS[None, :, 1] - v[:, None]
-        out[pts_idx, 23:39] = np.exp(-(dx * dx + dy * dy) / (2.0 * 0.22 * 0.22))
-        gx = np.clip(np.rint(u * 120.0 - 0.5).astype(np.int32), 0, 119)
-        gy = np.clip(np.rint(v * 72.0 - 0.5).astype(np.int32), 0, 71)
-        out[pts_idx, 39:42] = small[gy, gx] - 0.5
-        out[pts_idx, 42] = edge_fine[gy, gx]
-        out[pts_idx, 43] = diff_fine[gy, gx]
+    geometry, ptr, x, y, px, py, kinds = _option_geometry(tuple(choices))
+    out = geometry.copy()
+    if len(ptr):
+        small, edge, diff = _fine_feature_maps(frame, prev_frame)
+        rgb = small[py[:,:,None], px[:,None,:]]
+        gradients = edge[py[:,:,None], px[:,None,:]].reshape(-1,9)
+        near = cv2.boxFilter(small,-1,(3,3), borderType=cv2.BORDER_REPLICATE)
+        contrast = near[y,x] - cv2.boxFilter(small,-1,(9,9))[y,x]
+        center = small[y,x]
+        b,g,r = center.T
+        peak = center.max(axis=1)
+        saturation = (peak-center.min(axis=1))/np.maximum(peak,1./255.)
+        change = cv2.dilate(diff,np.ones((3,3),np.uint8))[y,x]
+        local = np.empty((len(ptr),66),np.float32)
+        local[:,:27] = rgb.reshape(-1,27)
+        local[:,27:36] = gradients
+        local[:,36:39] = contrast
+        local[:,39:45] = np.column_stack((b-r,g-r,b-g,saturation,peak**2,change))
+        summary = np.column_stack((contrast,b-r,saturation,gradients.max(axis=1),change))
+        for i, mask in enumerate(kinds):
+            local[:,45+7*i:52+7*i] = mask[:,None]*summary
+        out[ptr,190:] = local
     return out
 
 
@@ -932,7 +948,7 @@ def pure_action_groups(vectors):
     out = np.zeros((len(arr), 26), dtype=np.int32)
     out[:, :6] = (arr[:, :6] > 0.5).astype(np.int32)
     out[:, 6:21] = (arr[:, 6:21] > 0.5).astype(np.int32)
-    out[:, 21:24] = (arr[:, 44:47] > 0.5).astype(np.int32)
+    out[:, 21:24] = (arr[:, 23:26] > 0.5).astype(np.int32)
     click_mask = (arr[:, 2] > 0.5) | (arr[:, 3] > 0.5)
     if click_mask.any():
         out[click_mask, 24] = np.clip(np.rint((arr[click_mask, 21] + 1.0) * 48.0), 0, 96).astype(np.int32)

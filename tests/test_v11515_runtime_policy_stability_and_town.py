@@ -150,7 +150,7 @@ def test_v11515_live_score_run_preserves_offline_aligned_policy_under_noisy_nega
 def test_v11515_anchor_resnapshots_at_freeze_boundary_and_preserves_replay_bootstrap(tmp_path):
     from play_runtime.vision_score_policy import ScorePolicy
 
-    pol = ScorePolicy(tmp_path / "anchor", 3, 3, seed=5)
+    pol = ScorePolicy(tmp_path / "anchor", 3, 3, seed=5, hidden_dim=64)
     s = np.array([0.8, -0.4, 0.2], np.float32)
     a = np.eye(3, dtype=np.float32)
 

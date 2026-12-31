@@ -6,8 +6,8 @@ import numpy as np
 def test_v11505_open_atlas_tree_removed_from_pure_options_and_dims_preserved():
     from play_runtime.vision_score_scene import ACTION_DIM, STATE_DIM, pure_options
 
-    assert STATE_DIM == 384
-    assert ACTION_DIM == 48
+    assert STATE_DIM == 1440
+    assert ACTION_DIM == 256
     bound = {"move_up": "w", "move_right": "d", "mouse_right": "Ice_Shot", "dodge": "space", "flask": "1"}
     for zk in ("hideout", "field", "other", "vendor"):
         opts = pure_options(bound, atlas_bound=True, zone_kind=zk)
@@ -30,11 +30,11 @@ def test_v11505_progress_memory_3bits_encoded_in_state_and_reward_net_vec():
     clr_st = encode_visual_state(frame, None, zone_kind="field", map_cleared=True)
     ovt_st = encode_visual_state(frame, None, zone_kind="field", map_overtime=True)
 
-    assert base_st.shape == (384,)
-    assert base_st[370] == 0.0 and base_st[382] == 0.0 and base_st[383] == 0.0
-    assert dead_st[370] == 1.0 and dead_st[382] == 0.0 and dead_st[383] == 0.0
-    assert clr_st[370] == 0.0 and clr_st[382] == 1.0 and clr_st[383] == 0.0
-    assert ovt_st[370] == 0.0 and ovt_st[382] == 0.0 and ovt_st[383] == 1.0
+    assert base_st.shape == (1440,)
+    assert base_st[1426] == 0.0 and base_st[1438] == 0.0 and base_st[1439] == 0.0
+    assert dead_st[1426] == 1.0 and dead_st[1438] == 0.0 and dead_st[1439] == 0.0
+    assert clr_st[1426] == 0.0 and clr_st[1438] == 1.0 and clr_st[1439] == 0.0
+    assert ovt_st[1426] == 0.0 and ovt_st[1438] == 0.0 and ovt_st[1439] == 1.0
 
     opt = Option("click", point=(480, 288), duration=0.45)
     base_vec = reward_net_action_vec(frame, opt)
@@ -79,7 +79,7 @@ def test_v11505_score_run_progress_sensors_passed_and_dead_portal_audited(tmp_pa
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
     bound = {"move_up": "w", "flask": "1"}
     p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
-    assert p1.state[370] == 1.0 and p1.state[382] == 0.0 and p1.state[383] == 0.0
+    assert p1.state[1426] == 1.0 and p1.state[1438] == 0.0 and p1.state[1439] == 0.0
     run.ack(p1, True, 10.1)
 
     p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
@@ -88,13 +88,14 @@ def test_v11505_score_run_progress_sensors_passed_and_dead_portal_audited(tmp_pa
     assert zk == "hideout"
     assert act_vec[53] == 1.0 and act_vec[54] == 0.0 and act_vec[55] == 0.0
     assert list(run.last_rewards.keys()) == ["reward_net"]
+    run.wait_audits()
     assert audits and audits[-1]["dead_hideout_portal"] is True
     run.ack(p2, True, 12.1)
 
     run.book.unfinished = "Map_Fresh:4"
     run.book.seen.add("Map_Fresh:4")
     p_live = run.offer(frame, captured=13.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
-    assert p_live.state[370] == 0.0
+    assert p_live.state[1426] == 0.0
     run.ack(p_live, True, 13.1)
 
     run.book.last_clear = ""
@@ -103,17 +104,17 @@ def test_v11505_score_run_progress_sensors_passed_and_dead_portal_audited(tmp_pa
     run.book.overtime_zones.add("Map_B:2")
     run.book.overtime_return = "Map_B:2"
     p3 = run.offer(frame, captured=14.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
-    assert p3.state[370] == 1.0
+    assert p3.state[1426] == 1.0
     run.ack(p3, True, 14.1)
 
     p4 = run.offer(frame, captured=16.0, zone="Map_B:2", kind="combat", atlas=True, bound=bound)
-    assert p4.state[370] == 0.0 and p4.state[382] == 0.0 and p4.state[383] == 1.0
+    assert p4.state[1426] == 0.0 and p4.state[1438] == 0.0 and p4.state[1439] == 1.0
     run.ack(p4, True, 16.1)
 
     run.book.cleared.add("Map_C:3")
     run.book.unfinished = ""
     p5 = run.offer(frame, captured=18.0, zone="Map_C:3", kind="combat", atlas=True, bound=bound)
-    assert p5.state[370] == 0.0 and p5.state[382] == 1.0 and p5.state[383] == 0.0
+    assert p5.state[1426] == 0.0 and p5.state[1438] == 1.0 and p5.state[1439] == 0.0
 
 
 def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypatch):
@@ -151,8 +152,10 @@ def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypa
         run.ack(prop, True, t + 0.05)
         t += 1.0
 
+    run.wait_audits()
     assert len(audits) == 0
     prop = run.offer(mk_frame(4), captured=t, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    run.wait_audits()
     assert len(audits) == 1
     assert audits[-1]["action"] == "flask"
     assert audits[-1]["repeat_streak"] == 4
@@ -161,6 +164,7 @@ def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypa
     run.ack(prop, True, t + 0.05)
     t += 1.0
     prop5 = run.offer(mk_frame(5), captured=t, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    run.wait_audits()
     assert len(audits) == 1
     assert run._repeat_streak == 5
 
@@ -174,6 +178,7 @@ def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypa
     t += 1.0
     chosen_idx[0] = move_idx
     prop8 = run.offer(mk_frame(8), captured=t, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    run.wait_audits()
     assert len(audits) == 2
     assert audits[-1]["repeat_streak"] == 8
 
@@ -191,10 +196,11 @@ def test_v11505_repeat_streak_triggers_audit_and_records_meta(tmp_path, monkeypa
     prop_field = run.offer(mk_frame(10), captured=t, zone="Map_Z:9", kind="combat", atlas=True, bound=bound)
     run.ack(prop_field, True, t + 0.05)
     assert run._repeat_streak == 1
+    run.wait_audits()
     assert len(audits) == 2
 
 
-def test_v11505_existing_384x48_checkpoint_remains_compatible(tmp_path):
+def test_v11505_bundled_checkpoint_migrates_to_current_layout(tmp_path):
     import shutil
     from play_runtime.vision_score_run import ScoreRun
 
@@ -206,8 +212,11 @@ def test_v11505_existing_384x48_checkpoint_remains_compatible(tmp_path):
     shutil.copy2(src, dst_dir / "score_policy_v1.npz")
     run = ScoreRun(tmp_path, None, "v11505-compat")
     before_updates = run.policy.updates
-    assert (run.policy.state_dim, run.policy.action_dim) == (384, 48)
-    assert before_updates > 0
+    assert (run.policy.state_dim, run.policy.action_dim) == (1440, 256)
+    if before_updates == 0:
+        assert list((dst_dir).glob("score_policy_v1.legacy_384x48*.bak"))
+    else:
+        assert before_updates > 0
 
     class FakeNet:
         def predict(self, before_frame, after_frame, point, act_vec, zk):
@@ -221,7 +230,7 @@ def test_v11505_existing_384x48_checkpoint_remains_compatible(tmp_path):
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
     bound = {"move_up": "w", "flask": "1"}
     p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
-    assert np.isfinite(p1.state).all() and p1.state[370] == 1.0
+    assert np.isfinite(p1.state).all() and p1.state[1426] == 1.0
     run.ack(p1, True, 10.1)
     p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
     assert run.policy.updates == before_updates + 1

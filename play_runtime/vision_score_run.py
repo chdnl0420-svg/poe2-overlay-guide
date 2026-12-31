@@ -1,4 +1,6 @@
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 import hashlib
 import math
@@ -7,8 +9,10 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import zipfile
 
 import cv2
@@ -19,11 +23,13 @@ from .vision_decision_journal import DecisionJournal
 from .vision_expedition import Expedition
 from .vision_score_policy import ScorePolicy
 from .vision_reward_net import VisionRewardNet, build_vec_in
+from .vision_policy_evidence import open_shared, private_observation, store_policy_input
 from .github_sync import _validate_policy_npz, enqueue_audit_sample, upload_pending_audits
 from .vision_score_scene import (
     ACTION_DIM,
     STATE_DIM,
     Option,
+    Reader,
     _overlay_crop,
     encode_visual_state,
     map_complete,
@@ -44,6 +50,36 @@ def health_bar(frame):
     if wide is not None:
         return wide
     return compact_health_bar(frame)
+
+
+def _backup_open_checkpoint(source, destination):
+    if os.name != "nt":
+        raise OSError("handle-based policy migration requires Windows")
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    name = str(destination.absolute()).encode("utf-16-le")
+    class FileRenameInfo(ctypes.Structure):
+        _fields_ = (("flags", wintypes.DWORD), ("root", wintypes.HANDLE),
+                    ("length", wintypes.DWORD), ("name", ctypes.c_char * (len(name) + 2)))
+
+    info = FileRenameInfo(length=len(name))
+    ctypes.memmove(ctypes.addressof(info) + FileRenameInfo.name.offset, name, len(name))
+    win = ctypes.WinDLL("kernel32", use_last_error=True)
+    win.ReOpenFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+    win.ReOpenFile.restype = wintypes.HANDLE
+    win.SetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    win.SetFileInformationByHandle.restype = wintypes.BOOL
+    win.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = win.ReOpenFile(msvcrt.get_osfhandle(source.fileno()), 0x10000, 7, 0)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not win.SetFileInformationByHandle(handle, 3, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        win.CloseHandle(handle)
 
 
 def compact_health_bar(frame):
@@ -187,8 +223,14 @@ class ScoreRun:
         self._reward_net_last_sync = self._reward_net_last_check
         self._reward_net_sync_thread = None
         self._reward_net_before = None
+        self._policy_predecessor = None
         self._audit_dir = self.root / "audit_queue"
         self._audit_counter = 0
+        self._audit_input_save_errors = 0
+        self._audit_pending = self._audit_dropped = 0
+        self._audit_saved = self._audit_exact_saved = 0
+        self._audit_condition = threading.Condition()
+        self._audit_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="score-audit")
         self._audit_last_upload = 0.0
         self._audit_upload_thread = None
         self.auto_upload_audits = False
@@ -223,6 +265,8 @@ class ScoreRun:
         self._combat_entered_since_atlas = False
         self._hideout_entered_at = None
         self._hideout_resupplied = bool(self.book.supplied and not self.book.need_supply)
+        self._stash_stock = None
+        self._stash_probe = None
         self._repeat_action_key = None
         self._repeat_streak = 0
         self._stagnant_since = None
@@ -259,26 +303,49 @@ class ScoreRun:
             return
         seed = self._bundled_seed_policy_path()
         if seed is not None:
-            tmp = folder / "score_policy_v1.seed.tmp"
-            shutil.copy2(seed, tmp)
-            os.replace(tmp, target)
+            fd, name = tempfile.mkstemp(dir=folder, suffix=".seed.tmp")
+            tmp = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as output, open_shared(seed) as source:
+                    shutil.copyfileobj(source, output)
+                try:
+                    if os.name == "nt":
+                        os.rename(tmp, target)
+                    else:
+                        os.link(tmp, target)
+                except FileExistsError:
+                    pass
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def _load_or_migrate_policy(self, folder):
         policy_path = folder / "score_policy_v1.npz"
         if not policy_path.is_file():
             self._copy_seed_if_missing(folder)
-        try:
-            return ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=pure_action_groups)
-        except (ValueError, zipfile.BadZipFile, EOFError, OSError, KeyError):
-            if policy_path.is_file():
-                legacy_backup = folder / "score_policy_v1.legacy.npz"
-                if not legacy_backup.exists():
-                    os.replace(policy_path, legacy_backup)
+            if not policy_path.is_file():
+                return ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=pure_action_groups)
+        with open_shared(policy_path) as source:
+            try:
+                return ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=pure_action_groups, checkpoint_stream=source)
+            except (ValueError, zipfile.BadZipFile, EOFError, KeyError):
+                try:
+                    ScorePolicy(folder, 384, 48, hidden_dim=64, checkpoint_stream=source)
+                    legacy = True
+                except (ValueError, zipfile.BadZipFile, EOFError, KeyError):
+                    legacy = False
+                if legacy:
+                    backup = folder / "score_policy_v1.legacy_384x48.bak"
+                    while backup.exists():
+                        backup = folder / f"score_policy_v1.legacy_384x48.{time.time_ns()}.bak"
                 else:
-                    corrupt_backup = folder / f"score_policy_v1.corrupt.{int(time.time())}.npz"
-                    os.replace(policy_path, corrupt_backup)
-            self._copy_seed_if_missing(folder)
-            return ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=pure_action_groups)
+                    backup = folder / "score_policy_v1.legacy.npz"
+                    if backup.exists():
+                        backup = folder / f"score_policy_v1.corrupt.{time.time_ns()}.npz"
+                if not os.path.samestat(os.fstat(source.fileno()), policy_path.stat()):
+                    raise OSError("policy checkpoint changed during validation")
+                _backup_open_checkpoint(source, backup)
+        self._copy_seed_if_missing(folder)
+        return ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=pure_action_groups)
 
     def _load_reward_net_with_sig(self):
         best = VisionRewardNet.latest_path(self.root)
@@ -363,7 +430,7 @@ class ScoreRun:
         t.start()
         return None
 
-    def _observe_zone_telemetry(self, frame, zone, kind, atlas, deaths, captured):
+    def _observe_zone_telemetry(self, frame, zone, kind, atlas, deaths, captured, *, supply_received=False):
         prev_tick = self._prev_zone_tick_at
         dt = min(2.8, max(0.0, captured - prev_tick)) if prev_tick > 0.0 else 0.0
         self._prev_zone_tick_at = captured
@@ -379,6 +446,8 @@ class ScoreRun:
             self._last_boss_seen = -100.0
             self._banner_future_result = None
         signals = ["pure_telemetry"]
+        if supply_received:
+            signals.append("supplied")
         boss_grace = False
         zk = normalize_zone_kind(kind)
         is_combat_map = bool((atlas and zone) or (zk == "field" and str(zone or "").startswith("Map")))
@@ -441,7 +510,10 @@ class ScoreRun:
                             self.book.save()
                         except OSError:
                             pass
-            if (
+            if supply_received and self.book.supplied:
+                self._hideout_resupplied = True
+                self._set_need_waystone_supply(False)
+            elif (
                 not self._hideout_resupplied
                 and self._hideout_entered_at is not None
                 and (float(captured) - self._hideout_entered_at) >= 45.0
@@ -476,17 +548,97 @@ class ScoreRun:
             return False
         return bool(self._need_waystone_supply or self.book.need_supply or getattr(self.book, "shortage_from", None))
 
-    @staticmethod
-    def _is_left_stash_grid_point(point):
-        if not isinstance(point, (tuple, list)) or len(point) < 2:
+    def _observed_stash_withdrawal(self, native, frame, cursor, captured, zone, kind, deaths):
+        from .vision_waystone_supply import _bag_stock, stash_tier_slot
+
+        if (deaths or not zone or normalize_zone_kind(kind) != "hideout"
+                or not (zone == self.book.private_hub or self.book.is_endgame_town(zone))
+                or not isinstance(native, np.ndarray) or native.ndim != 3 or native.shape[0] < 1080):
+            self._clear_stash_observation()
             return False
-        try:
-            x, y = float(point[0]), float(point[1])
-        except (TypeError, ValueError):
+        tier = self.book.desired_tier
+        slot = stash_tier_slot(native, tier)
+        if not slot or type(slot[1]) is not int:
+            self._clear_stash_observation()
             return False
-        if not (math.isfinite(x) and math.isfinite(y)):
+        stock = slot[1]
+        previous = self._stash_stock
+        identity = (zone, tier, native.shape)
+        bag, free, candidates = _bag_stock(SimpleNamespace(original=native), frame, None, tier)
+        if type(free) is not int or not 0 <= free <= 60:
+            self._clear_stash_observation()
             return False
-        return 35.0 <= x <= 460.0 and 110.0 <= y <= 495.0
+        resume_probe = False
+        if type(bag) is not int:
+            self._stash_stock = None
+            if len(candidates) != 1:
+                self._clear_stash_observation()
+                return False
+            if previous is None and self._stash_probe and self._stash_probe[0] is not None:
+                previous = self._stash_probe[0][0]
+                resume_probe = True
+        if previous and (previous[0] != identity or not 0 < captured - previous[1] <= 8.):
+            self._clear_stash_observation()
+            previous = None
+        verify_gain = bool(previous and stock < previous[2] and previous[4] - free == previous[2] - stock)
+        if type(bag) is not int:
+            if not verify_gain:
+                self._clear_stash_observation()
+                return False
+            bag = self._probe_bag_quantity(frame, native, cursor, candidates[0], tier, stock,
+                                           previous, captured, resume_probe)
+            if type(bag) is not int:
+                return False
+        self._clear_stash_observation()
+        self._stash_stock = (identity, captured, stock, bag, free)
+        return bool(verify_gain and bag - previous[3] == previous[2] - stock)
+
+    def _clear_stash_observation(self):
+        self._stash_stock = None
+        if self._stash_probe:
+            _, future, sampled = self._stash_probe
+            self._stash_probe = None if future.done() else (None, future, sampled)
+
+    def _probe_bag_quantity(self, frame, native, cursor, cell, tier, stock, previous, captured, resume_probe):
+        from .vision_waystone_supply import _bag_stock
+
+        h, w = native.shape[:2]
+        inventory = native[round(h*.54):round(h*.83), round(w*.68):]
+        key = (previous, stock, tuple(cell), hashlib.sha256(inventory.tobytes()).digest())
+        if self._stash_probe:
+            prior_key, future, _ = self._stash_probe
+            if resume_probe and prior_key != key:
+                self._clear_stash_observation()
+                return None
+            if not future.done():
+                return None
+            if prior_key == key:
+                quantity = future.result()
+                self._clear_stash_observation()
+                return quantity
+        if resume_probe or not cursor or max(abs(a-b) for a, b in zip(cursor, cell)) > 6:
+            self._clear_stash_observation()
+            return None
+        future = Future()
+        self._stash_probe = key, future, captured
+        before, original = frame.copy(), native.copy()
+
+        def read_existing_frame():
+            reader = Reader()
+            quantity = None
+            try:
+                reader.bind(before, original, captured)
+                quantity, _, _ = _bag_stock(reader, before, cursor, tier)
+            except (OSError, RuntimeError, ValueError, cv2.error):
+                pass
+            finally:
+                try:
+                    reader.close()
+                finally:
+                    future.set_result(quantity)
+
+        threading.Thread(target=read_existing_frame, name="WaystoneBagObservation", daemon=True).start()
+        return None
 
     def observe_log_scene(self, scene_event, *, zone_kind=None):
         if isinstance(scene_event, tuple) and len(scene_event) >= 2:
@@ -572,20 +724,25 @@ class ScoreRun:
             self.book.portals.add(zone)
 
     def hold_failed(self, captured, zone, reason):
+        self._clear_stash_observation()
         if self.pending is not None:
             self._log(self.pending, "dropped", False, {}, reason=reason)
         self.pending = None
         self._reward_net_before = None
 
     def unverified(self, captured, zone, deaths):
+        self._clear_stash_observation()
         if self.pending is not None:
             self._log(self.pending, "unverified", False, {}, reason="unverified")
         self.pending = None
         self._reward_net_before = None
+        self._policy_predecessor = None
 
     def interrupt(self):
+        self._clear_stash_observation()
         self.pending = self.proposal = self._pending_ctx = None
         self._reward_net_before = None
+        self._policy_predecessor = None
         self._prev_frame = None
         self._prev_cursor = None
         self._prev_action_vec = None
@@ -604,7 +761,9 @@ class ScoreRun:
         self.interrupt()
 
     def close(self):
-        self._closed = True
+        with self._audit_condition:
+            self._closed = True
+        self._audit_writer.shutdown(wait=True)
         if self._banner_thread is not None and self._banner_thread.is_alive():
             self._banner_thread.join(timeout=0.5)
         if self._ocr_reader is not None:
@@ -618,8 +777,64 @@ class ScoreRun:
             self.book.save()
         self.journal.flush(force=True)
 
+    def wait_audits(self):
+        with self._audit_condition:
+            self._audit_condition.wait_for(lambda: self._audit_pending == 0)
+
+    def _queue_audit(self, before, after, vec, score, uncertainty, meta, previous, predecessor):
+        with self._audit_condition:
+            if self._closed or self._audit_pending >= 4:
+                self._audit_dropped += 1
+                return
+            exact = (previous.state.copy(), previous.vector.copy(),
+                     predecessor.copy() if predecessor is not None else None) if previous is not None else None
+            self._audit_writer.submit(self._write_audit, before.copy(), after.copy(), np.asarray(vec).copy(),
+                                      score, uncertainty, meta, exact)
+            self._audit_pending += 1
+
+    def _write_audit(self, before, after, vec, score, uncertainty, meta, exact):
+        saved = exact_saved = errors = 0
+        try:
+            self._audit_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self._audit_dir, prefix=".writing-") as stage:
+                sample = enqueue_audit_sample(Path(stage), before, after, vec, score, uncertainty, meta)
+                if not isinstance(sample, Path) or sample.parent != Path(stage):
+                    raise ValueError("audit sample was not staged")
+                if exact is not None:
+                    state, action, predecessor = exact
+                    try:
+                        store_policy_input(self.root, sample, state, action, before_frame=before, after_frame=after,
+                                           previous_frame=predecessor, vec64=vec, session_id=meta["session_id"])
+                        exact_saved = 1
+                    except (OSError, ValueError, TypeError, cv2.error):
+                        errors += 1
+                sample.rename(self._audit_dir / sample.name)
+                saved = 1
+            if self.auto_upload_audits:
+                self._maybe_upload_audits()
+        except Exception:
+            errors += 1
+        finally:
+            with self._audit_condition:
+                self._audit_saved += saved
+                self._audit_exact_saved += saved * exact_saved
+                self._audit_input_save_errors += errors
+                self._audit_pending -= 1
+                self._audit_condition.notify_all()
+
+    def _maybe_upload_audits(self):
+        if self._audit_upload_thread is not None and self._audit_upload_thread.is_alive():
+            return
+        now = time.monotonic()
+        count = sum(1 for p in self._audit_dir.iterdir() if not p.name.startswith(".") and p.is_dir() and not p.is_symlink())
+        if count >= 20 or (count and now - self._audit_last_upload >= 360.0):
+            self._audit_last_upload = now
+            self._audit_upload_thread = threading.Thread(target=upload_pending_audits, args=(self._audit_dir,),
+                                                         kwargs={"min_batch": 1}, daemon=True)
+            self._audit_upload_thread.start()
+
     def offer(self, frame, *, captured, zone="", kind="other", atlas=False, deaths=0, bound=(),
-              atlas_bound=False, cursor=None, encoded=None, scene=None):
+              atlas_bound=False, cursor=None, encoded=None, scene=None, native_frame=None):
         if captured <= self.last_frame or (self.pending and captured <= self.ack_time):
             return None
         self._maybe_hot_reload_reward_net()
@@ -632,7 +847,9 @@ class ScoreRun:
         elif kind != "death":
             self.dead = False
         previous = self.pending
-        self._observe_zone_telemetry(frame, zone, kind or "other", bool(atlas), deaths_n, captured)
+        supply_received = self._observed_stash_withdrawal(native_frame, frame, cursor, captured, zone, kind, deaths_n)
+        self._observe_zone_telemetry(frame, zone, kind or "other", bool(atlas), deaths_n, captured,
+                                     supply_received=supply_received)
         cur_dead_portal, cur_map_cleared, cur_map_overtime, cur_need_supply = self._progress_sensors(
             zone, kind or "other", bool(atlas)
         )
@@ -640,6 +857,7 @@ class ScoreRun:
                    and captured - self.ack_time < previous.action.duration)
         if holding:
             return None
+        frame = private_observation(frame)
         controls = bound() if callable(bound) else bound
         zk = normalize_zone_kind(kind)
         choices = pure_options(controls, atlas_bound=bool(atlas_bound), zone_kind=zk)
@@ -701,14 +919,14 @@ class ScoreRun:
                          or (in_finished_or_overtime_map and self._audit_counter % 5 == 1))):
                 pt = getattr(previous.action, "point", None)
                 pt_list = [float(pt[0]), float(pt[1])] if isinstance(pt, (tuple, list)) and len(pt) >= 2 else None
-                enqueue_audit_sample(
-                    self._audit_dir,
+                self._queue_audit(
                     before_frame,
                     frame,
                     rn_vec,
                     float(rn_score) if valid_score else 0.0,
                     float(rn_unc) if math.isfinite(rn_unc) else 1.0,
                     {
+                        "session_id": self.session,
                         "zone": previous.zone,
                         "screen": previous.screen,
                         "action": self._name(previous.action),
@@ -724,26 +942,11 @@ class ScoreRun:
                         "need_waystone_supply": prev_need_supply,
                         "repeat_streak": int(self._repeat_streak),
                     },
+                    previous if before_frame is self._reward_net_before else None,
+                    self._policy_predecessor,
                 )
-                now_mono = time.monotonic()
-                if self.auto_upload_audits:
-                    pending_count = sum(
-                        1 for p in self._audit_dir.iterdir()
-                        if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
-                    ) if self._audit_dir.is_dir() else 0
-                    elapsed_audit = now_mono - self._audit_last_upload
-                    busy = self._audit_upload_thread is not None and self._audit_upload_thread.is_alive()
-                    if not busy and (pending_count >= 20 or (pending_count >= 1 and elapsed_audit >= 360.0)):
-                        self._audit_last_upload = now_mono
-                        t = threading.Thread(
-                            target=upload_pending_audits,
-                            args=(self._audit_dir,),
-                            kwargs={"min_batch": 1},
-                            daemon=True,
-                        )
-                        self._audit_upload_thread = t
-                        t.start()
             self._reward_net_before = None
+            self._policy_predecessor = None
             if valid_score:
                 self.policy.update(
                     previous.state,
@@ -781,11 +984,15 @@ class ScoreRun:
         action = choices[index]
         skill = controls.get(action.keys[-1], "") if isinstance(controls, dict) and action.keys else ""
         frame_copy = frame.copy() if (isinstance(frame, np.ndarray) and frame.ndim == 3) else None
+        predecessor = self._prev_frame
+        if predecessor is not None and (frame_copy is None or predecessor.shape != frame_copy.shape):
+            predecessor = None
         self._pending_ctx = (
             frame_copy,
             action.point if action.point else cursor,
             vectors[index].copy(),
             (cur_dead_portal, cur_map_cleared, cur_map_overtime, cur_need_supply),
+            predecessor,
         )
         self.last_frame = captured
         self.proposal = Offer(
@@ -841,19 +1048,8 @@ class ScoreRun:
         self._repeat_streak = self._repeat_streak + 1 if action_key == self._repeat_action_key else 1
         self._repeat_action_key = action_key
         self.last_action = name
-        if (normalize_zone_kind(proposal.screen) == "hideout"
-                and getattr(proposal.action, "kind", "") == "transfer"
-                and self._is_left_stash_grid_point(getattr(proposal.action, "point", None))):
-            self._hideout_resupplied = True
-            supplied_changed = not self.book.supplied
-            self.book.supplied = True
-            if not self._set_need_waystone_supply(False) and supplied_changed:
-                try:
-                    self.book.save()
-                except OSError:
-                    pass
         if ctx is not None:
-            frame_copy, cur, act_vec, prev_progress = ctx
+            frame_copy, cur, act_vec, prev_progress, self._policy_predecessor = ctx
             self._reward_net_before = frame_copy
             self._prev_frame = frame_copy
             self._prev_cursor = cur
@@ -896,6 +1092,10 @@ class ScoreRun:
         self.journal.append(record)
 
     def snapshot(self):
+        with self._audit_condition:
+            audit = dict(audit_input_save_errors=self._audit_input_save_errors, audit_saved=self._audit_saved,
+                         audit_exact_saved=self._audit_exact_saved, audit_pending=self._audit_pending,
+                         audit_dropped=self._audit_dropped)
         return dict(
             source="score_policy",
             pure_ai=True,
@@ -903,6 +1103,7 @@ class ScoreRun:
             action_dim=ACTION_DIM,
             updates=self.policy.updates,
             log_pending=self.journal.pending,
+            **audit,
             map_play_seconds=self.book.play_seconds.get(self.book.unfinished, 0.0),
             map_mean_seconds=self.book.mean_duration(),
             device_tier=self.book.desired_tier,

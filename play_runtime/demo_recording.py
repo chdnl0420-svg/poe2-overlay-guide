@@ -19,6 +19,7 @@ import numpy as np
 
 from .economy_action_link import CLICK_BUTTONS, make_action_meta
 from .economy_evidence import EconomyEvidenceCollector
+from .demo_observation import frame_context, observed_area
 from .game_frames import GameFrames
 from .learning_history import RecordingClock
 
@@ -573,7 +574,7 @@ def _human_screen(bot, frame):
         from ui_header_detector import detect_ui_headers
         panels = set(detect_ui_headers(frame).visible_panels or ())
     except Exception:
-        panels = set()
+        return None
     if "inventory" in panels:
         try:
             from .inventory import vendor_open
@@ -1377,7 +1378,10 @@ _LOG_LOGIN_SCENE_RE = re.compile(
 
 
 class _ZoneContext:
-    def __init__(self):
+    def __init__(self, game_pid=None, game_created=None):
+        self.game_pid = game_pid
+        self.game_created = game_created
+        self.observed_area = None
         self._log_path = None
         self._stat = None
         self._path_checked_at = -10.0
@@ -1412,6 +1416,7 @@ class _ZoneContext:
                 if nl >= 0:
                     raw = raw[nl + 1:]
             lines = raw.decode("utf-8", errors="replace").splitlines()
+            self.observed_area = observed_area(lines, self.game_pid, self.game_created)
             for idx, line in enumerate(lines):
                 sm = _LOG_SEED_RE.search(line)
                 if sm:
@@ -1436,10 +1441,12 @@ class _ZoneContext:
         try:
             from .poe2_quest_goal_matcher import find_poe2_log_path, read_latest_instance_state
         except Exception:
+            self.observed_area = None
             self._initialized = True
             return self._zone, self._instance
 
         if self._log_path is None or not self._log_path.is_file():
+            self.observed_area = None
             if now - self._path_checked_at >= 2.0 or not self._initialized:
                 self._path_checked_at = now
                 try:
@@ -1456,6 +1463,7 @@ class _ZoneContext:
             st = self._log_path.stat()
             sig = (st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
+            self.observed_area = None
             self._log_path = None
             self._stat = None
             self._initialized = True
@@ -1464,6 +1472,7 @@ class _ZoneContext:
         if self._initialized and sig == self._stat:
             return self._zone, self._instance
 
+        self.observed_area = None
         try:
             zone, area, seed = read_latest_instance_state(self._log_path)
         except Exception:
@@ -1976,12 +1985,12 @@ class DemoRecorder:
                     delay = .5
                 return shot, image
 
-            self._record(read_frame, target[0], bot, keys, check, lost)
+            self._record(read_frame, target[0], bot, keys, check, lost, game_pid=target[1], game_created=target[2])
         finally:
             if source is not None:
                 source.close()
 
-    def _record(self, read_frame, hwnd, bot, keys, check, lost):
+    def _record(self, read_frame, hwnd, bot, keys, check, lost, *, game_pid=None, game_created=None):
         def field_check():
             check()
 
@@ -1990,7 +1999,7 @@ class DemoRecorder:
         observations = _FutureUI(self.root)
         evidence = EconomyEvidenceCollector(self.root)
         activity = _open_activity_recorder(self.root)
-        zone_ctx = _ZoneContext()
+        zone_ctx = _ZoneContext(game_pid, game_created)
         idle_filter = _MainIdleFilter()
         allowed_actions = _allowed_key_names(keys)
         had_verified_screen = False
@@ -2086,7 +2095,8 @@ class DemoRecorder:
                     log_ctx = zone_ctx.context(verified_t)
                     if log_ctx.get("login_screen"):
                         raise _End("unsafe_screen", "로그인 또는 캐릭터 선택 화면", "login_screen")
-                    panels = _human_screen(bot, frame)
+                    observed_panels = _human_screen(bot, frame)
+                    panels = observed_panels or []
                     check()
                     actions = {name for code, name in keys.items() if code != 27 and _down(code)}
                     if paused:
@@ -2117,10 +2127,10 @@ class DemoRecorder:
                         continue
                     sidecar_ui_active = False
                     zone_kind = zone_ctx.gameplay_kind(verified_t)
+                    is_death = None
                     if panels:
                         activity_kind = _sidecar_kind_for_human_panels(verified_frame, panels) or zone_kind
                     else:
-                        is_death = False
                         try:
                             from .vision_io_core import death_banner
                             is_death = bool(death_banner(verified_frame))
@@ -2329,6 +2339,10 @@ class DemoRecorder:
                 path = f"frames/frame_{index:08d}.jpg"
                 (folder / path).write_bytes(jpg_bytes)
                 row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor, kind=activity_kind)
+                if not segment_has_frame:
+                    segment_started = t
+                row["capture_context"] = frame_context(folder.name, row, shot, jpg_bytes, observed_panels,
+                                                       is_death, segment_started, zone_ctx.observed_area)
                 if panels:
                     row["panels"] = list(panels)
                 for key_name in ("zone", "seed", "area_level", "scene"):

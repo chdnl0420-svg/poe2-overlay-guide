@@ -14,8 +14,8 @@ def test_v11513_inventory_row1_and_atlas_move_button_grid_covered():
         pure_options,
     )
 
-    assert STATE_DIM == 384
-    assert ACTION_DIM == 48
+    assert STATE_DIM == 1440
+    assert ACTION_DIM == 256
     bound = {"move_up": "w", "move_right": "d", "dodge": "space", "flask": "1", "mouse_right": "Ice_Shot"}
     opts = pure_options(bound, zone_kind="hideout")
     click_pts = [o.point for o in opts if o.kind == "click"]
@@ -41,7 +41,7 @@ def test_v11513_inventory_row1_and_atlas_move_button_grid_covered():
         assert min(math.hypot(px - tx, py - ty) for px, py in click_pts) <= 5.0
 
 
-def test_v11513_grid_features_and_384x48_policy_compat_under_100ms(tmp_path):
+def test_v11513_grid_features_and_current_policy_compat_under_100ms(tmp_path):
     from play_runtime.vision_score_policy import ScorePolicy
     from play_runtime.vision_score_scene import (
         ACTION_DIM,
@@ -66,17 +66,21 @@ def test_v11513_grid_features_and_384x48_policy_compat_under_100ms(tmp_path):
     idx_slot = next(i for i, o in enumerate(opts) if o.kind == "transfer" and o.point == (690, 330))
     idx_move = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (410, 377))
     idx_bg = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (220, 226))
-    assert float(mat[idx_slot, 41:44].mean()) > float(mat[idx_bg, 41:44].mean()) + 0.05
-    assert float(mat[idx_move, 41:44].mean()) > float(mat[idx_bg, 41:44].mean()) + 0.05
+    assert float(mat[idx_slot, 232:235].mean()) > float(mat[idx_bg, 232:235].mean()) + 0.05
+    assert float(mat[idx_move, 232:235].mean()) > float(mat[idx_bg, 232:235].mean()) + 0.05
 
     src = Path(__file__).resolve().parent.parent / "data" / "score_policy_v1.npz"
     assert src.is_file()
     rl_dir = tmp_path / "score_rl"
     rl_dir.mkdir(parents=True)
     shutil.copy2(src, rl_dir / "score_policy_v1.npz")
-    policy = ScorePolicy(rl_dir, STATE_DIM, ACTION_DIM, seed=7, group_by=pure_action_groups)
+    from play_runtime.vision_score_run import ScoreRun
+    policy = ScoreRun._load_or_migrate_policy(object.__new__(ScoreRun), rl_dir)
     before = policy.updates
-    assert before > 0
+    if before == 0:
+        assert list((rl_dir).glob("score_policy_v1.legacy_384x48*.bak"))
+    else:
+        assert before > 0
     state = encode_visual_state(f_cur, f_prev, zone_kind="atlas")
 
     t0 = time.perf_counter()

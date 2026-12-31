@@ -14,8 +14,8 @@ def test_v11506_dense_grid_covers_modal_close_bars_and_24x14_uniformly():
         pure_options,
     )
 
-    assert STATE_DIM == 384
-    assert ACTION_DIM == 48
+    assert STATE_DIM == 1440
+    assert ACTION_DIM == 256
     bound = {"move_up": "w", "move_right": "d", "dodge": "space", "flask": "1", "mouse_right": "Ice_Shot"}
     opts = pure_options(bound, zone_kind="hideout")
 
@@ -60,9 +60,9 @@ def test_v11506_pure_features_discriminate_close_bar_pixels_and_compat_fast(tmp_
     idx_hit = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (600, 16))
     idx_below = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (600, 42))
     idx_side = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (630, 16))
-    assert mat[idx_hit, 41] > mat[idx_below, 41] + 0.1
-    assert mat[idx_hit, 41] > mat[idx_side, 41] + 0.1
-    assert mat[idx_hit, 43] > mat[idx_below, 43] + 0.05
+    assert mat[idx_hit, 204] > mat[idx_below, 204] + 0.1
+    assert mat[idx_hit, 204] > mat[idx_side, 204] + 0.1
+    assert mat[idx_hit, 234] > mat[idx_below, 234] + 0.05
 
     assert pure_features(f_cur, (), prev_frame=f_prev).shape == (0, ACTION_DIM)
     bad_mat = pure_features(np.zeros((0, 0, 3), dtype=np.uint8), opts[:5], prev_frame=np.zeros((576, 960, 4), dtype=np.uint8))
@@ -75,9 +75,13 @@ def test_v11506_pure_features_discriminate_close_bar_pixels_and_compat_fast(tmp_
     dst = tmp_path / "score_rl"
     dst.mkdir(parents=True)
     shutil.copy2(src, dst / "score_policy_v1.npz")
-    policy = ScorePolicy(dst, STATE_DIM, ACTION_DIM, seed=7, group_by=pure_action_groups)
+    from play_runtime.vision_score_run import ScoreRun
+    policy = ScoreRun._load_or_migrate_policy(object.__new__(ScoreRun), dst)
     before_updates = policy.updates
-    assert before_updates > 0
+    if before_updates == 0:
+        assert list((dst).glob("score_policy_v1.legacy_384x48*.bak"))
+    else:
+        assert before_updates > 0
     st = encode_visual_state(f_cur, f_prev, zone_kind="hideout")
 
     t0 = time.perf_counter()

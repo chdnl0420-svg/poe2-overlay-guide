@@ -600,33 +600,17 @@ def _safe_bundle_filename(raw_name: str, default_name: str, ext: str) -> str:
 
 def _read_policy_updates(path: Path) -> int:
     try:
-        _validate_policy_npz(path)
-        with np.load(path, allow_pickle=False) as data:
-            return int(data["updates"]) if "updates" in data.files else 0
-    except Exception:
+        return _validate_policy_npz(path)
+    except (FileNotFoundError, ValueError, zipfile.BadZipFile, EOFError, KeyError):
         return -1
 
 
-def _validate_policy_npz(path: Path) -> None:
+def _validate_policy_npz(path: Path) -> int:
+    from .vision_policy_evidence import open_shared
     from .vision_score_policy import ScorePolicy
     from .vision_score_scene import ACTION_DIM, STATE_DIM
-    with np.load(path, allow_pickle=False) as data:
-        required = ("arr_0", "arr_1", "arr_2", "arr_3")
-        if any(k not in data.files for k in required):
-            raise ValueError("policy npz missing weights")
-        if data["arr_0"].shape != (STATE_DIM, 64) or data["arr_2"].shape != (STATE_DIM, 64):
-            raise ValueError(f"incompatible policy encoder shape: {data['arr_0'].shape}")
-        if data["arr_1"].shape != (65, ACTION_DIM) or data["arr_3"].shape != (65, ACTION_DIM):
-            raise ValueError(f"incompatible policy weights shape: {data['arr_1'].shape}")
-        for k in required:
-            if not np.isfinite(data[k]).all():
-                raise ValueError(f"non-finite policy array: {k}")
-        has_replay = "states" in data.files
-    if has_replay:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp_dir = Path(tmp_str)
-            (tmp_dir / "score_policy_v1.npz").write_bytes(path.read_bytes())
-            ScorePolicy(tmp_dir, STATE_DIM, ACTION_DIM)
+    with open_shared(path) as source:
+        return ScorePolicy(path.parent, STATE_DIM, ACTION_DIM, checkpoint_stream=source).updates
 
 
 def _validate_reward_npz(path: Path) -> None:
@@ -1916,6 +1900,8 @@ def enqueue_audit_sample(
         "uncertainty": float(uncertainty),
         "action_meta": dict(action_meta or {}),
     }
+    if payload["action_meta"].get("session_id"):
+        payload["session_id"] = payload["action_meta"]["session_id"]
     _atomic_write_bytes(sample_dir / "sample.json", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     return sample_dir
 

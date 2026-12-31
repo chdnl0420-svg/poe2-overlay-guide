@@ -41,7 +41,7 @@ def test_v11509_score_run_offer_saves_policy_nonblocking_and_close_flushes(tmp_p
 
     run.close()
     assert len(write_calls) == 1
-    reloaded = ScorePolicy(tmp_path / "score_rl", 384, 48)
+    reloaded = ScorePolicy(tmp_path / "score_rl", run.policy.state_dim, run.policy.action_dim)
     assert reloaded.updates == 96
 
     def fail_write(self, payload):
@@ -71,14 +71,14 @@ def test_v11509_town_treats_zone_as_hideout_without_map_overtime(tmp_path):
 
     p_hub = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
     assert p_hub.screen == "hideout"
-    assert p_hub.state[370] == 1.0
+    assert p_hub.state[1426] == 1.0
     run.ack(p_hub, True, 10.1)
 
     p_town = run.offer(frame, captured=12.0, zone="G_Endgame_Town:1", kind="town", atlas=False, bound=bound)
     assert p_town.screen == "hideout"
-    assert p_town.state[370] == 1.0
-    assert p_town.state[382] == 0.0
-    assert p_town.state[383] == 0.0
+    assert p_town.state[1426] == 1.0
+    assert p_town.state[1438] == 0.0
+    assert p_town.state[1439] == 0.0
     assert run.book.private_hub == "HideoutShrine:1"
     assert "G_Endgame_Town:1" not in run.book.play_seconds
     assert "G_Endgame_Town:1" not in run.book.overtime_zones

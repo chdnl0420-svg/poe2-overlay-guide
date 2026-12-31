@@ -5645,6 +5645,8 @@ def _play(
                         frame, captured=after, zone=zone_id, kind=resolved_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
                         atlas_bound=bool(atlas_binding(config_text)), cursor=cursor,
+                        native_frame=demo.client_view(shot, image, rect, native=True)
+                        if resolved_kind in ("hideout", "town") else None,
                     )
                     stages = dict(capture=round((reading-after)*1000),observe=round((planning-reading)*1000),
                                   policy=round((time.monotonic()-planning)*1000),worker=0)

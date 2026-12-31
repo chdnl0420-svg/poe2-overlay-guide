@@ -1,12 +1,20 @@
 from collections import Counter, deque
+from contextlib import nullcontext
 import hashlib
+import io
 import json
+import math
 import os
 from pathlib import Path
+import struct
 import tempfile
 import threading
+from typing import NamedTuple
+import zipfile
 
 import numpy as np
+
+from .vision_policy_evidence import open_shared
 
 
 def _matrix(value, width):
@@ -351,9 +359,149 @@ class CombatValue:
                          for i, name in enumerate(names)], np.float32)
 
 
+class ReplayCandidates:
+    def __init__(self, geometry, pixels):
+        self.geometry = geometry
+        self.pixels = pixels
+        self.shape = (len(geometry), geometry.shape[1] + pixels.shape[1])
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, item):
+        return np.concatenate((self.geometry[item], self.pixels[item]), axis=-1)
+
+    def __array__(self, dtype=None, copy=None):
+        return np.concatenate((self.geometry, self.pixels), axis=1).astype(dtype or np.float32, copy=False)
+
+    def __matmul__(self, weights):
+        width = self.geometry.shape[1]
+        return self.geometry @ weights[:width] + self.pixels @ weights[width:]
+
+    def share_geometry(self, previous):
+        geometry = self.geometry
+        if previous is not None and previous.shape == geometry.shape:
+            step = max(1, 65536 // geometry.shape[1])
+            if all(np.array_equal(geometry[i:i + step], previous[i:i + step]) for i in range(0, len(geometry), step)):
+                self.geometry = previous
+
+DEFAULT_HIDDEN_DIM = 384
+_POLICY_FIELDS = frozenset(("arr_0", "arr_1", "arr_2", "arr_3", "updates", "pretrained", "states", "actions",
+                            "following", "rewards", "sizes", "choices", "geometry", "geometry_sizes", "geometry_ids",
+                            "pixel_choices"))
+_POLICY_MEMBERS = frozenset(name.encode("ascii") + b".npy" for name in _POLICY_FIELDS | {"gram", "cross", "samples", "timed"})
+_MAX_POLICY_MEMBERS = len(_POLICY_MEMBERS)
+_MAX_POLICY_DIRECTORY_BYTES = 16 * 1024
+
+
+class _ArrayHeader(NamedTuple):
+    shape: tuple
+    fortran: bool
+    dtype: np.dtype
+    offset: int
+
+    @property
+    def nbytes(self):
+        return math.prod(self.shape) * self.dtype.itemsize
+
+
+def _checkpoint_header(archive, key):
+    member = archive.getinfo(key + ".npy")
+    if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("unsupported policy archive compression")
+    with archive.open(member) as stream:
+        version = np.lib.format.read_magic(stream)
+        if version not in ((1, 0), (2, 0), (3, 0)):
+            raise ValueError("invalid checkpoint array version")
+        prefix = stream.read(2 if version == (1, 0) else 4)
+        length = int.from_bytes(prefix, "little")
+        if not 0 < length <= 10000:
+            raise ValueError("invalid checkpoint header length")
+        header_bytes = io.BytesIO(prefix + stream.read(length))
+        reader = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                  else np.lib.format.read_array_header_2_0)
+        shape, fortran, dtype = reader(header_bytes)
+        header = _ArrayHeader(shape, fortran, dtype, stream.tell())
+    if (len(shape) > 2 or any(n < 0 for n in shape) or dtype.kind not in "biuf"
+            or dtype.itemsize > 8 or header.offset + header.nbytes != member.file_size):
+        raise ValueError(f"invalid checkpoint member: {key}")
+    return header
+
+
+def _checkpoint_archive(source):
+    end = zipfile._EndRecData(source)
+    if end is None:
+        raise zipfile.BadZipFile("invalid policy archive")
+    count, size, offset = end[zipfile._ECD_ENTRIES_TOTAL], end[zipfile._ECD_SIZE], end[zipfile._ECD_OFFSET]
+    if (not 4 <= count <= _MAX_POLICY_MEMBERS or not count * zipfile.sizeCentralDir <= size <= _MAX_POLICY_DIRECTORY_BYTES
+            or offset + size != end[zipfile._ECD_LOCATION] or end[zipfile._ECD_DISK_NUMBER] != 0
+            or end[zipfile._ECD_DISK_START] != 0 or count != end[zipfile._ECD_ENTRIES_THIS_DISK]):
+        raise ValueError("invalid policy archive directory")
+    source.seek(offset)
+    directory = source.read(size)
+    names = set()
+    cursor = 0
+    for _ in range(count):
+        if cursor + zipfile.sizeCentralDir > len(directory):
+            raise ValueError("truncated policy directory")
+        record = struct.unpack_from(zipfile.structCentralDir, directory, cursor)
+        cursor += zipfile.sizeCentralDir
+        name_length = record[zipfile._CD_FILENAME_LENGTH]
+        name = directory[cursor:cursor + name_length]
+        if record[zipfile._CD_SIGNATURE] != zipfile.stringCentralDir or name not in _POLICY_MEMBERS or name in names:
+            raise ValueError("unexpected policy archive member")
+        names.add(name)
+        cursor += name_length + record[zipfile._CD_EXTRA_FIELD_LENGTH] + record[zipfile._CD_COMMENT_LENGTH]
+    if cursor != size or len(directory) != size:
+        raise ValueError("invalid policy directory length")
+    try:
+        return np.lib.npyio.NpzFile(source, allow_pickle=False)
+    except zipfile.BadZipFile as error:
+        if isinstance(error.__context__, OSError):
+            raise error.__context__ from error
+        raise
+
+
+def _read_replay_rows(archive, key, header, rows):
+    if not header.nbytes:
+        return
+    width = header.shape[1] if len(header.shape) == 2 else 1
+    with archive.open(key + ".npy") as stream:
+        stream.seek(header.offset)
+
+        def fill(parts):
+            columns = sum(part.shape[1] for part in parts)
+            step = max(1, 65536 // (columns * header.dtype.itemsize))
+            for start in range(0, len(parts[0]), step):
+                count = min(step, len(parts[0]) - start)
+                buf = stream.read(count * columns * header.dtype.itemsize)
+                values = np.frombuffer(buf, header.dtype).reshape(count, columns).astype(np.float32, copy=False)
+                if not np.isfinite(values).all():
+                    raise ValueError(f"invalid replay values: {key}")
+                offset = 0
+                for part in parts:
+                    end = offset + part.shape[1]
+                    part[start:start + count] = values[:, offset:end]
+                    offset = end
+
+        if header.fortran and width > 1:
+            for column in range(width):
+                for parts in rows:
+                    offset = column
+                    for part in parts:
+                        if offset < part.shape[1]:
+                            fill((part[:, offset:offset + 1],))
+                            break
+                        offset -= part.shape[1]
+        else:
+            for parts in rows:
+                fill(parts)
+
+
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
-                 previous_state_dim=None, previous_action_dim=None, targets=None):
+                 previous_state_dim=None, previous_action_dim=None, targets=None, hidden_dim=DEFAULT_HIDDEN_DIM,
+                 checkpoint_stream=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
@@ -361,8 +509,12 @@ class ScorePolicy:
         self.group_by = group_by
         self.targets = targets
         self.chosen_probability = 0.
-        self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
-        self.weights = np.zeros((65, action_dim), np.float32)
+        self.pretrained = False
+        self._compact_replay = (state_dim, action_dim) == (1440, 256)
+        self.replay_byte_limit = 256 * 1024 * 1024
+        self.hidden_dim = hidden_dim
+        self.encoder = self.rng.normal(0, .6, (state_dim, hidden_dim)).astype(np.float32)
+        self.weights = np.zeros((hidden_dim + 1, action_dim), np.float32)
         self.slow_encoder = self.encoder.copy()
         self.slow_weights = self.weights.copy()
         self.updates = 0
@@ -374,12 +526,14 @@ class ScorePolicy:
         self._save_in_flight = False
         self._save_error = None
         self._saved_updates = -1
-        if self.path.exists():
+        if checkpoint_stream is not None or self.path.exists():
             allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
-            self._restore(allowed_dims, previous_action_dim)
+            self._restore(allowed_dims, previous_action_dim, checkpoint_stream)
         self._anchor_weights = self.weights.copy()
         self._anchored_frozen = False
         self.skips = deque((False for _ in self.replay), maxlen=2048)
+        if self._compact_replay:
+            self._limit_replay()
         self.trace_start = self.updates
         self.episode_start = self.updates
         self.carry_start = self.updates
@@ -406,8 +560,12 @@ class ScorePolicy:
                 grouped = self.group_by(np.asarray(actions), state)
             except TypeError:
                 grouped = self.group_by(np.asarray(actions))
-            _, ids, sizes = np.unique(grouped, axis=0,
-                                      return_inverse=True, return_counts=True)
+            grouped = np.asarray(grouped)
+            if grouped.ndim == 2 and np.issubdtype(grouped.dtype, np.integer):
+                packed = np.ascontiguousarray(grouped).view(np.dtype((np.void, grouped.dtype.itemsize * grouped.shape[1])))
+                _, ids, sizes = np.unique(packed.ravel(), return_inverse=True, return_counts=True)
+            else:
+                _, ids, sizes = np.unique(grouped, axis=0, return_inverse=True, return_counts=True)
             prior /= sizes[ids.reshape(-1)]
         exp *= prior
         learned = exp / exp.sum()
@@ -430,6 +588,75 @@ class ScorePolicy:
         self.chosen_probability=float(p[index])
         return index
 
+    def _append_transition(self, transition, skip):
+        x, a, score, nx, options = transition
+        if self._compact_replay and len(options):
+            geometry = options[:, :190]
+            previous = next((o.geometry for *_, o in reversed(self.replay) if isinstance(o, ReplayCandidates)), None)
+            options = ReplayCandidates(geometry, options[:, 190:].copy())
+            options.share_geometry(previous)
+            if options.geometry is geometry:
+                options.geometry = geometry.copy()
+        self.replay.append((x, a, score, nx, options))
+        self.skips.append(skip)
+        if self._compact_replay:
+            self._limit_replay()
+
+    def _memory_usage(self):
+        refs = {}
+        total = 0
+        for x, a, _, nx, options in self.replay:
+            total += x.nbytes + a.nbytes + nx.nbytes + 24
+            if isinstance(options, ReplayCandidates):
+                total += options.pixels.nbytes
+                key = id(options.geometry)
+                if key not in refs:
+                    total += options.geometry.nbytes + 8
+                refs[key] = refs.get(key, 0) + 1
+            else:
+                total += options.nbytes
+        return total, refs
+
+    def replay_nbytes(self):
+        return self._memory_usage()[0]
+
+    def _limit_replay(self):
+        total, refs = self._memory_usage()
+        while self.replay and total > self.replay_byte_limit:
+            x, a, _, nx, opts = self.replay.popleft()
+            self.skips.popleft()
+            total -= x.nbytes + a.nbytes + nx.nbytes + 24
+            if isinstance(opts, ReplayCandidates):
+                total -= opts.pixels.nbytes
+                key = id(opts.geometry)
+                refs[key] -= 1
+                if not refs[key]:
+                    total -= opts.geometry.nbytes + 8
+            else:
+                total -= opts.nbytes
+
+    def _candidate_payload(self, options):
+        if not self._compact_replay or not any(len(o) for o in options):
+            return dict(choices=np.concatenate(options) if options else np.empty((0,self.action_dim),np.float32))
+        unique = {}
+        blocks = []
+        indices = []
+        pixels = []
+        for o in options:
+            if not len(o):
+                indices.append(-1)
+                continue
+            if not isinstance(o, ReplayCandidates):
+                raise ValueError("unsupported replay layout")
+            key = id(o.geometry)
+            if key not in unique:
+                unique[key] = len(blocks)
+                blocks.append(o.geometry)
+            indices.append(unique[key])
+            pixels.append(o.pixels)
+        return dict(geometry=np.concatenate(blocks), geometry_sizes=np.array([len(g) for g in blocks]),
+                    geometry_ids=np.asarray(indices), pixel_choices=np.concatenate(pixels))
+
     def update(self, state, action, reward, next_state, next_actions, *,
                bootstrap_blocked=False, online=False):
         x = _matrix([state], self.state_dim)[0]
@@ -443,7 +670,7 @@ class ScorePolicy:
             nx = _matrix([next_state], self.state_dim)[0]
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
-        if online and self.updates >= 100:
+        if online and (self.pretrained or self.updates >= 100):
             if not self._anchored_frozen:
                 self._anchor_weights = self.weights.copy()
                 self._anchored_frozen = True
@@ -455,13 +682,11 @@ class ScorePolicy:
                     row = self.replay[i]
                     batch.append(row)
                     boot_flags.append(not self.skips[i] and bool(len(row[4])))
-            self.replay.append(transition)
-            self.skips.append(bool(next_state is None and bootstrap_blocked))
-            self._train(batch, lr=.012, update_encoder=False, anchor=.04, bootstrap=boot_flags)
+            self._append_transition(transition, bool(next_state is None and bootstrap_blocked))
+            self._train(batch, lr=.0008, update_encoder=False, anchor=.08, bootstrap=boot_flags)
             self.updates += 1
             return
-        self.replay.append(transition)
-        self.skips.append(bool(next_state is None and bootstrap_blocked))
+        self._append_transition(transition, bool(next_state is None and bootstrap_blocked))
         self._train([transition])
         if bootstrap_blocked and next_state is None and reward <= -2.0:
             for _ in range(5):
@@ -496,7 +721,7 @@ class ScorePolicy:
 
     def _train_preserving_freeze(self, rows):
         if self._anchored_frozen:
-            self._train(rows, lr=.012, update_encoder=False, anchor=.04)
+            self._train(rows, lr=.0008, update_encoder=False, anchor=.08)
         else:
             self._train(rows)
             self._anchor_weights = self.weights.copy()
@@ -508,7 +733,7 @@ class ScorePolicy:
             boot_mask = (bool(bootstrap),) * len(rows)
         else:
             boot_mask = tuple(bool(b) for b in bootstrap)
-        if any(boot_mask):
+        if any(flag and len(opts) for flag, opts in zip(boot_mask, next_options)):
             online = self._hidden(nx, self.encoder) @ self.weights
             target = self._hidden(nx, self.slow_encoder) @ self.slow_weights
             future = np.array([
@@ -522,6 +747,9 @@ class ScorePolicy:
         expected = np.clip(scores + .94 * future, -16, 8)
         error = expected - ((h @ self.weights) * a).sum(axis=1)
         credit = a
+        if self.action_dim == 256 and self.state_dim == 1440:
+            credit = a.copy()
+            credit[:, 21:23] = 0.
         if self.targets is not None:
             target_mask = np.zeros(a.shape[1], bool)
             target_mask[self.targets] = True
@@ -579,8 +807,6 @@ class ScorePolicy:
         return False
 
     def _snapshot_payload(self):
-        if not self.replay:
-            return None
         params = tuple(p.copy() for p in self._parameters())
         updates = int(self.updates)
         rows = list(self.replay)
@@ -591,14 +817,16 @@ class ScorePolicy:
             return
         path, params, updates, rows = payload
         path.parent.mkdir(parents=True, exist_ok=True)
-        x, a, rewards, nx, options = zip(*rows)
+        x, a, rewards, nx, options = zip(*rows) if rows else (
+            np.empty((0, self.state_dim), np.float32), np.empty((0, self.action_dim), np.float32),
+            (), np.empty((0, self.state_dim), np.float32), ())
         with self._save_lock:
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
                 tmp = Path(f.name)
                 try:
-                    np.savez_compressed(f, *params, updates=updates,
+                    np.savez_compressed(f, *params, updates=updates, pretrained=self.pretrained,
                                         states=x, actions=a, rewards=rewards, following=nx,
-                                        sizes=[len(o) for o in options], choices=np.concatenate(options))
+                                        sizes=[len(o) for o in options], **self._candidate_payload(options))
                     f.flush()
                     f.close()
                     saved_sha = hashlib.sha256(tmp.read_bytes()).hexdigest()
@@ -658,9 +886,110 @@ class ScorePolicy:
             return
         self._write_snapshot(payload)
 
-    def _restore(self, previous_dim, previous_action_dim):
-        with np.load(self.path, allow_pickle=False) as data:
-            width = data["arr_0"].shape[0]
+    def _restore_replay(self, data, headers, width, action_width, add_context):
+        common = {"states", "following", "actions", "rewards", "sizes"}
+        packed_fields = {"geometry", "geometry_sizes", "geometry_ids", "pixel_choices"}
+        fields = headers.keys() & (common | packed_fields | {"choices"})
+        if not fields:
+            self.pretrained = self.pretrained or bool(self.weights.any())
+            return
+        packed = bool(fields & packed_fields)
+        if fields != common | (packed_fields if packed else {"choices"}):
+            raise ValueError("incomplete policy replay")
+        size_header = headers["sizes"]
+        if len(size_header.shape) != 1 or size_header.shape[0] > self.replay.maxlen:
+            raise ValueError("invalid replay size count")
+        count, = size_header.shape
+        if (count and size_header.dtype.kind not in "iu"
+                or headers["states"].shape != (count, width) or headers["following"].shape != (count, width)
+                or headers["actions"].shape != (count, action_width) or headers["rewards"].shape != (count,)):
+            raise ValueError("invalid replay dimensions")
+        if sum(headers[k].nbytes for k in fields) > self.replay_byte_limit:
+            raise ValueError("oversized policy replay")
+        sizes = data["sizes"]
+        if np.any(sizes < 0):
+            raise ValueError("invalid replay sizes")
+        total_choices = sum(map(int, sizes))
+        if packed:
+            geometry_sizes, geometry_ids = headers["geometry_sizes"], headers["geometry_ids"]
+            if (not self._compact_replay or width != self.state_dim or action_width != self.action_dim
+                    or len(geometry_sizes.shape) != 1 or geometry_sizes.shape[0] > count
+                    or geometry_ids.shape != (count,) or geometry_ids.dtype.kind not in "iu"
+                    or geometry_sizes.dtype.kind not in "iu"):
+                raise ValueError("incompatible packed replay")
+            block_sizes, indices = data["geometry_sizes"], data["geometry_ids"]
+            used = indices[sizes > 0]
+            if (np.any(block_sizes <= 0) or np.any(indices[sizes == 0] != -1)
+                    or np.any(used < 0) or np.any(used >= len(block_sizes))
+                    or len(np.unique(used)) != len(block_sizes)
+                    or not np.array_equal(block_sizes[used], sizes[sizes > 0])):
+                raise ValueError("invalid packed replay metadata")
+            total_geometry = sum(map(int, block_sizes))
+            if (headers["geometry"].shape != (total_geometry, 190)
+                    or headers["pixel_choices"].shape != (total_choices, 66)
+                    or any(headers[k].dtype != np.float32 for k in ("geometry", "pixel_choices"))):
+                raise ValueError("invalid packed features")
+            feature_bytes = (total_geometry * 190 + total_choices * 66) * 4
+        else:
+            if headers["choices"].shape != (total_choices, action_width):
+                raise ValueError("invalid dense replay dimensions")
+            feature_bytes = total_choices * self.action_dim * 4
+        metadata_bytes = sum(headers[k].nbytes for k in fields & {"sizes", "geometry_sizes", "geometry_ids"})
+        retained_bytes = feature_bytes + count * (2 * self.state_dim + self.action_dim + 1) * 4 + metadata_bytes
+        if retained_bytes > self.replay_byte_limit:
+            raise ValueError("oversized restored replay")
+
+        def load_vectors(key, destination_width):
+            vectors = [np.zeros(destination_width, np.float32) for _ in range(count)]
+            source_width = headers[key].shape[1]
+            if key in ("states", "following") and add_context:
+                rows = [(v[None, :source_width - 3], v[None, -3:]) for v in vectors]
+            else:
+                rows = [(v[None, :source_width],) for v in vectors]
+            _read_replay_rows(data.zip, key, headers[key], rows)
+            return vectors
+
+        states = load_vectors("states", self.state_dim)
+        actions = load_vectors("actions", self.action_dim)
+        following = load_vectors("following", self.state_dim)
+        rewards = np.empty((count, 1), np.float32)
+        _read_replay_rows(data.zip, "rewards", headers["rewards"], [(rewards,)])
+        if packed:
+            blocks = [np.empty((n, 190), np.float32) for n in block_sizes]
+            pixels = [np.empty((n, 66), np.float32) for n in sizes]
+            _read_replay_rows(data.zip, "geometry", headers["geometry"], [(b,) for b in blocks])
+            _read_replay_rows(data.zip, "pixel_choices", headers["pixel_choices"], [(p,) for p in pixels])
+            options = [ReplayCandidates(blocks[index], part) if n else np.empty((0, action_width), np.float32)
+                       for index, part, n in zip(indices, pixels, sizes, strict=True)]
+        elif self._compact_replay:
+            options = [ReplayCandidates(np.zeros((int(n), 190), np.float32), np.zeros((int(n), 66), np.float32))
+                       if n else np.empty((0, self.action_dim), np.float32) for n in sizes]
+            rows = [(o.geometry[:, :action_width], o.pixels[:, :max(0, action_width - 190)])
+                    if len(o) else (o[:, :action_width],) for o in options]
+            _read_replay_rows(data.zip, "choices", headers["choices"], rows)
+            del rows
+            previous = None
+            for o in options:
+                if len(o):
+                    o.share_geometry(previous)
+                    previous = o.geometry
+        else:
+            options = [np.zeros((int(n), self.action_dim), np.float32) for n in sizes]
+            _read_replay_rows(data.zip, "choices", headers["choices"], [(o[:, :action_width],) for o in options])
+        self.replay.extend(zip(states, actions, rewards[:, 0], following, options, strict=True))
+
+    def _restore(self, previous_dim, previous_action_dim, checkpoint_stream=None):
+        source = open_shared(self.path) if checkpoint_stream is None else nullcontext(checkpoint_stream)
+        with source as file, _checkpoint_archive(file) as data:
+            headers = {key: _checkpoint_header(data.zip, key) for key in _POLICY_FIELDS.intersection(data.files)}
+            if not {"arr_0", "arr_1", "arr_2", "arr_3"}.issubset(headers):
+                raise ValueError("policy npz missing weights")
+            if any(headers[key].shape not in ((), (1,)) for key in ("updates", "pretrained") if key in headers):
+                raise ValueError("invalid policy metadata")
+            encoder_shape = headers["arr_0"].shape
+            if len(encoder_shape) != 2 or encoder_shape[1] != self.hidden_dim:
+                raise ValueError("incompatible policy")
+            width = encoder_shape[0]
             allowed_states = set()
             if isinstance(previous_dim, (tuple, list, set)):
                 allowed_states.update(previous_dim)
@@ -672,7 +1001,9 @@ class ScorePolicy:
             )
             if (not add_context and width != self.state_dim and width not in allowed_states) or width > self.state_dim:
                 raise ValueError("incompatible policy")
-            action_width = data["arr_1"].shape[1]
+            if len(headers["arr_1"].shape) != 2:
+                raise ValueError("incompatible actions")
+            action_width = headers["arr_1"].shape[1]
             allowed_actions = {self.action_dim}
             if isinstance(previous_action_dim, (tuple, list, set)):
                 allowed_actions.update(previous_action_dim)
@@ -680,38 +1011,21 @@ class ScorePolicy:
                 allowed_actions.add(previous_action_dim)
             if action_width not in allowed_actions or action_width > self.action_dim:
                 raise ValueError("incompatible actions")
-            def actions(matrix):
-                return np.pad(matrix,((0,0),(0,self.action_dim-action_width)))
-
-            def states(key):
-                matrix = _matrix(data[key],width)
-                if add_context:
-                    context = np.zeros((len(matrix),self.state_dim-width),np.float32)
-                    return np.column_stack((matrix[:,:-3],context,matrix[:,-3:]))
-                return np.pad(matrix,((0,0),(0,self.state_dim-width)))
-
+            expected_shapes = (encoder_shape, (self.hidden_dim + 1, action_width)) * 2
+            if any(headers[f"arr_{i}"].shape != shape or headers[f"arr_{i}"].dtype != np.float32
+                   for i, shape in enumerate(expected_shapes)):
+                raise ValueError("incompatible policy parameters")
             for i, dest in enumerate(self._parameters()):
                 value = data[f"arr_{i}"]
-                if i in (0,2) and width != self.state_dim:
-                    if add_context:
-                        if value.shape != (width,dest.shape[1]):
-                            raise ValueError("incompatible spatial encoder")
-                        value = np.vstack((value[:-3],np.zeros_like(dest[width-3:-3]),value[-3:]))
-                    else:
-                        dest = dest[:width]
-                if i in (1,3):
-                    dest = dest[:,:action_width]
-                if value.shape != dest.shape or not np.isfinite(value).all():
+                if not np.isfinite(value).all():
                     raise ValueError("incompatible policy")
-                dest[:] = value
-            self.updates = int(data["updates"])
-            sizes, choices = data["sizes"], data["choices"]
-            if (len(sizes) > self.replay.maxlen or np.any(sizes < 0)
-                    or sizes.sum() != len(choices) or choices.shape[1:] != (action_width,)
-                    or not np.isfinite(choices).all()):
-                raise ValueError("incompatible actions")
-            self.replay.extend(zip(
-                states("states"), actions(_matrix(data["actions"], action_width)),
-                _matrix(data["rewards"][:, None], 1)[:, 0], states("following"),
-                np.split(actions(choices), np.cumsum(sizes[:-1])), strict=True,
-            ))
+                if add_context and i in (0, 2):
+                    dest[:width - 3] = value[:-3]
+                    dest[width - 3:-3] = 0.
+                    dest[-3:] = value[-3:]
+                else:
+                    dest[:value.shape[0], :value.shape[1]] = value
+                del value
+            self.updates = int(data.get("updates", 0))
+            self.pretrained = bool(data.get("pretrained", False))
+            self._restore_replay(data, headers, width, action_width, add_context)

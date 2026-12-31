@@ -16,8 +16,8 @@ def test_v11511_center_modal_close_and_cancel_rows_covered_within_5px():
         pure_options,
     )
 
-    assert STATE_DIM == 384
-    assert ACTION_DIM == 48
+    assert STATE_DIM == 1440
+    assert ACTION_DIM == 256
     bound = {"move_up": "w", "move_right": "d", "dodge": "space", "flask": "1", "mouse_right": "Ice_Shot"}
     opts = pure_options(bound, zone_kind="hideout")
     click_pts = [o.point for o in opts if o.kind == "click"]
@@ -42,7 +42,7 @@ def test_v11511_center_modal_close_and_cancel_rows_covered_within_5px():
     assert any(498 <= px <= 570 and 368 <= py <= 385 for px, py in click_pts)
 
 
-def test_v11511_center_modal_features_and_384x48_compat_under_100ms(tmp_path):
+def test_v11511_center_modal_features_and_current_layout_compat_under_100ms(tmp_path):
     from play_runtime.vision_score_policy import ScorePolicy
     from play_runtime.vision_score_scene import (
         ACTION_DIM,
@@ -69,17 +69,21 @@ def test_v11511_center_modal_features_and_384x48_compat_under_100ms(tmp_path):
         key=lambda i: math.hypot(opts[i].point[0] - 698, opts[i].point[1] - 198),
     )
     idx_below = next(i for i, o in enumerate(opts) if o.kind == "click" and o.point == (700, 226))
-    assert mat[idx_x, 41] > mat[idx_below, 41] + 0.1
-    assert mat[idx_x, 43] > mat[idx_below, 43] + 0.05
+    assert mat[idx_x, 204] > mat[idx_below, 204] + 0.1
+    assert mat[idx_x, 234] > mat[idx_below, 234] + 0.05
 
     src = Path(__file__).resolve().parent.parent / "data" / "score_policy_v1.npz"
     assert src.is_file()
     rl_dir = tmp_path / "score_rl"
     rl_dir.mkdir(parents=True)
     shutil.copy2(src, rl_dir / "score_policy_v1.npz")
-    policy = ScorePolicy(rl_dir, STATE_DIM, ACTION_DIM, seed=11, group_by=pure_action_groups)
+    from play_runtime.vision_score_run import ScoreRun
+    policy = ScoreRun._load_or_migrate_policy(object.__new__(ScoreRun), rl_dir)
     before = policy.updates
-    assert before > 0
+    if before == 0:
+        assert list((rl_dir).glob("score_policy_v1.legacy_384x48*.bak"))
+    else:
+        assert before > 0
     st = encode_visual_state(f_cur, f_prev, zone_kind="hideout")
 
     t0 = time.perf_counter()
