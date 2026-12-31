@@ -3505,7 +3505,16 @@ function Handle-Action([string]$action, $p) {
       }
     }
     'mouse_curve' {
-      return @{ ok = [AgComputerUseNative]::MoveCurve([int]$p.x, [int]$p.y, [int]$p.duration, $GameHwnd, $GamePid, $StateDir) }
+      $moved = [AgComputerUseNative]::MoveCurve([int]$p.x, [int]$p.y, [int]$p.duration, $GameHwnd, $GamePid, $StateDir)
+      if ($InputOptionStep -and -not $moved) {
+        $why = 'cursor_move_failed'
+        if ([AgComputerUseNative]::EmergencyStopped) { $why = 'emergency_stop' }
+        elseif (-not [AgComputerUseNative]::IsGame($GameHwnd, $GamePid)) { $why = 'lost_focus' }
+        elseif (-not [AgComputerUseNative]::IsVisionStateDirHealthy($StateDir)) { $why = 'guard_unavailable' }
+        elseif (-not [AgComputerUseNative]::ObservationCurrent()) { $why = 'stale_observation' }
+        return @{ok=$false;vetoed=$why}
+      }
+      return @{ok=$moved}
     }
     'tree_zoom' {
       return @{ ok = [AgComputerUseNative]::ZoomOut($GameHwnd, $GamePid, $StateDir) }
@@ -3808,7 +3817,18 @@ try {
           break
         }
         $receivedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        $res = Handle-Action $act $params
+        if ($InputOptionStep) {
+          try { $res = Handle-Action $act $params }
+          catch {
+            $why = $_.Exception.Message
+            if ($why -cnotin 'GAME_NOT_FOREGROUND','NO_WINDOW','OUTSIDE_GAME','STOPPED','INVALID_KEY') {
+              $why = $_.Exception.GetType().Name
+            }
+            $res = @{ok=$false;vetoed=$why}
+          }
+        } else {
+          $res = Handle-Action $act $params
+        }
         if ($act -in "click","ice_start") { $res["receivedMs"] = $receivedMs }
         Write-HttpJson $stream 200 $res
         continue

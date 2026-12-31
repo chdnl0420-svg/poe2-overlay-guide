@@ -156,14 +156,15 @@ def input_tab(title, rows):
 
 def locate_tab(frame, reader):
     from ui_header_detector import detect_ui_headers
-    info = detect_ui_headers(frame)
+    panel = frame[:, :round(frame.shape[0] * .64)]
+    info = detect_ui_headers(panel)
     if info.visible_panels != {"options"} or info.scores.get("options", 0.) < .8:
         return None
     title = info.boxes["options"]
     x,y,w,h = title
     left = max(0, x - round(.1*w))
     top = y+h+round(.05*h)
-    strip = frame[top:y+h+round(.39*h),left:x+w]
+    strip = panel[top:y+h+round(.39*h),left:x+w]
     if not strip.size:
         return None
     gray = cv2.cvtColor(strip,cv2.COLOR_BGR2GRAY)
@@ -197,6 +198,12 @@ def same_control(old, new, point):
     header = np.s_[:round(height * .115), :round(height * .60)]
     around = np.s_[y-margin:y+margin, x-margin:x+margin]
     return np.array_equal(old[header], new[header]) and np.array_equal(old[around], new[around])
+
+
+def input_error(command, reason, age):
+    if not re.fullmatch("[a-zA-Z_]{1,48}", str(reason or "")):
+        reason = "unknown_worker_error"
+    return f"{command} {reason} ({round(age * 1000)}ms)"
 
 
 def run_step(step, cancel, issued, tick, target, baseline):
@@ -275,11 +282,14 @@ def run_step(step, cancel, issued, tick, target, baseline):
                 raise RuntimeError("입력 직전의 최신 화면이 필요합니다.")
             if command == "mouse_curve":
                 params = dict(params, approvedAction=step)
-            result = vs._dispatch(bot.call_worker, session.cancelled, command, params, observed_at=stamp,
-                                  observed_client=rect, approved_key="O", approved_gesture="click",
-                                  approved_action="open_options" if step=="open" else step)
+            try:
+                result = vs._dispatch(bot.call_worker, session.cancelled, command, params, observed_at=stamp,
+                                      observed_client=rect, approved_key="O", approved_gesture="click",
+                                      approved_action="open_options" if step=="open" else step)
+            except vs._Stop as exc:
+                raise RuntimeError(input_error(command, exc.detail or exc.code, time.monotonic()-stamp)) from exc
             if not vs._command_executed(result):
-                raise RuntimeError("설정 입력 취소 " + str(result.get("vetoed", "")))
+                raise RuntimeError(input_error(command, result.get("vetoed"), time.monotonic()-stamp))
             if command == "mouse_curve":
                 guard()
                 verified_worker(session, bot.call_worker("status"), seq)

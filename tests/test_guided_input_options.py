@@ -203,6 +203,27 @@ def test_fresh_tab_check_needs_unchanged_control_and_options_window():
     assert not same_control(frame,frame[1:],(305,54))
 
 
+def test_option_reader_limits_work_to_the_options_panel_and_can_refresh_exact_pixels(monkeypatch):
+    import numpy as np
+    import ui_header_detector
+    from play_runtime.input_options import locate_tab
+    frame=np.zeros((1351,2560,3),np.uint8)
+    widths=[]
+    def headers(view):
+        widths.append(view.shape[1])
+        return SimpleNamespace(visible_panels=set(), scores={}, boxes={})
+    monkeypatch.setattr(ui_header_detector,"detect_ui_headers",headers)
+    assert locate_tab(frame,Mock()) is None
+    assert 810 <= widths[0] <= 1000
+
+
+def test_input_errors_report_step_and_age_not_raw_server_data():
+    from play_runtime.input_options import input_error
+    assert "mouse_curve" in input_error("mouse_curve","stale_observation",.281)
+    assert "281" in input_error("mouse_curve","stale_observation",.281)
+    assert "secret" not in input_error("click","exception with secret and filename",.03)
+
+
 def test_foreground_can_arrive_after_window_api_returns_false(monkeypatch):
     from play_runtime import input_options as setup,controller,vision_session as vs
     import threading
