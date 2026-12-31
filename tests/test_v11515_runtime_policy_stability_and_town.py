@@ -276,3 +276,38 @@ def test_v11515_endgame_town_does_not_claim_private_hub_and_frozen_terminal_keep
     pol.learn_terminal()
     np.testing.assert_allclose(pol.encoder, enc_before, atol=1e-6)
 
+
+def test_v11515_online_replay_beyond_128_records_latest_for_terminal_and_credit_and_public_endgame_helper(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    from play_runtime.vision_score_policy import ScorePolicy
+
+    assert Expedition.is_endgame_town("G_Endgame_Town:1") is True
+    assert Expedition.is_endgame_town("Clearfell_Encampment:1") is False
+
+    pol = ScorePolicy(tmp_path / "replay128", 3, 3, seed=13)
+    s0 = np.array([0.6, 0.2, -0.4], np.float32)
+    s1 = np.array([-0.4, 0.7, 0.1], np.float32)
+    s2 = np.array([0.1, -0.8, 0.5], np.float32)
+    a = np.eye(3, dtype=np.float32)
+
+    for _ in range(140):
+        pol.update(s0, a[0], 0.5, s1, a)
+    assert len(pol.replay) == 140
+    enc_frozen = pol.encoder.copy()
+
+    pol.update(s0, a[1], 0.1, s1, a, online=True)
+    assert len(pol.replay) == 141
+    ref_x, ref_a = pol.replay[-1][:2]
+    assert np.array_equal(ref_x, s0) and np.array_equal(ref_a, a[1])
+    assert pol.credit(ref_x, ref_a, 1.2) is True
+    assert pol.replay[-1][2] == pytest.approx(1.3)
+
+    pol.update(s1, a[2], 0.0, s2, a, online=True)
+    assert len(pol.replay) == 142
+    term_x, term_a = pol.replay[-1][:2]
+    assert np.array_equal(term_x, s1) and np.array_equal(term_a, a[2])
+    assert pol.correct_terminal(term_x, term_a, -12.0) is True
+    assert pol.replay[-1][2] == pytest.approx(-12.0)
+    assert pol.learn_terminal() >= 1
+    np.testing.assert_allclose(pol.encoder, enc_frozen, atol=1e-6)
+

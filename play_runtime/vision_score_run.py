@@ -336,7 +336,7 @@ class ScoreRun:
         if atlas and zone:
             self._need_waystone_supply = False
             if (normalize_zone_kind(self.book.kind) == "hideout" and self.book.zone
-                    and (self.book.zone == self.book.private_hub or str(self.book.zone).startswith("G_Endgame_Town"))
+                    and (self.book.zone == self.book.private_hub or self.book.is_endgame_town(self.book.zone))
                     and not deaths):
                 signals.extend(("portal_entry", "activation_entry"))
             if zone not in self.book.cleared:
@@ -350,7 +350,7 @@ class ScoreRun:
                 self._last_boss_seen = captured
             boss_grace = (captured - self._last_boss_seen) <= 15.0
         elif normalize_zone_kind(kind) == "hideout" and zone:
-            if not self.book.private_hub and kind == "hideout" and not self.book._is_endgame_town(zone):
+            if not self.book.private_hub and kind == "hideout" and not self.book.is_endgame_town(zone):
                 self.book.private_hub = zone
             if (self.book.zone and self.book.zone != zone
                     and self.book.kind in ("combat", "field") and not deaths):

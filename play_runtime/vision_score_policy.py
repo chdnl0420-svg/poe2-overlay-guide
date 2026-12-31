@@ -452,9 +452,8 @@ class ScorePolicy:
                     row = self.replay[i]
                     batch.append(row)
                     boot_flags.append(not self.skips[i] and bool(len(row[4])))
-            if len(self.replay) < 128:
-                self.replay.append(transition)
-                self.skips.append(bool(next_state is None and bootstrap_blocked))
+            self.replay.append(transition)
+            self.skips.append(bool(next_state is None and bootstrap_blocked))
             self._train(batch, lr=.012, update_encoder=False, anchor=.04, bootstrap=boot_flags)
             self.updates += 1
             return

@@ -290,13 +290,17 @@ class Expedition:
         return True
 
     @staticmethod
-    def _is_endgame_town(zone):
+    def is_endgame_town(zone):
         return isinstance(zone, str) and zone.startswith("G_Endgame_Town")
+
+    @staticmethod
+    def _is_endgame_town(zone):
+        return Expedition.is_endgame_town(zone)
 
     def _matches_hub(self, kind, zone):
         if kind in ("hideout", "hub", "town_move"):
-            return bool(zone) and (zone == self.private_hub or self._is_endgame_town(zone))
-        return kind == "town" and self._is_endgame_town(zone)
+            return bool(zone) and (zone == self.private_hub or self.is_endgame_town(zone))
+        return kind == "town" and self.is_endgame_town(zone)
 
     def observe(self, zone, kind, atlas, deaths, signals):
         reward = {}
@@ -313,9 +317,9 @@ class Expedition:
         changed = self.zone != zone
         stage_changed = False
         prior_tier = self.desired_tier
-        is_hub_kind = kind in ("hideout", "hub", "town_move") or (kind == "town" and self._is_endgame_town(zone))
+        is_hub_kind = kind in ("hideout", "hub", "town_move") or (kind == "town" and self.is_endgame_town(zone))
         prev_is_hub_kind = self.kind in ("hideout", "hub", "town_move") or (
-            self.kind == "town" and self._is_endgame_town(self.zone)
+            self.kind == "town" and self.is_endgame_town(self.zone)
         )
         prev_is_hub = self._matches_hub(self.kind, self.zone)
         hub = not atlas and self._matches_hub(kind, zone) and "unverified_hub" not in signals
@@ -389,7 +393,7 @@ class Expedition:
         elif is_hub_kind and "unverified_hub" not in signals:
             if hub and changed and deaths and self.zone==self.unfinished and self.zone in self.seen:
                 self.run_deaths += deaths
-            if (zone == self.private_hub or self._is_endgame_town(zone)) and changed and self.active_tier == self.desired_tier:
+            if (zone == self.private_hub or self.is_endgame_town(zone)) and changed and self.active_tier == self.desired_tier:
                 if self.zone == self.unfinished and (deaths or self.run_deaths):
                     floor_tier = self.shortage_from if self.shortage_from is not None else 1
                     self.desired_tier = max(1, min(self.desired_tier - 1, floor_tier) if self.shortage_from is not None else self.desired_tier - 1)
@@ -408,7 +412,7 @@ class Expedition:
                 if (self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear
                         and "voluntary_return" in signals):
                     self.returned.add(self.last_clear)
-                    if (zone == self.private_hub or self._is_endgame_town(zone)) and self.active_tier == self.desired_tier:
+                    if (zone == self.private_hub or self.is_endgame_town(zone)) and self.active_tier == self.desired_tier:
                         if self.run_deaths == 0:
                             if self.shortage_from is not None:
                                 self.desired_tier = self.shortage_from
@@ -438,7 +442,7 @@ class Expedition:
                     (self.desired_tier == 1 and "slot_tier_one" in signals)):
                 stage_changed = self.slot_tier != self.desired_tier
                 self.slot_tier = self.desired_tier
-            if ((zone == self.private_hub or self._is_endgame_town(zone)) and not self.supplied and not self.slot_tier
+            if ((zone == self.private_hub or self.is_endgame_town(zone)) and not self.supplied and not self.slot_tier
                     and self.stages.isdisjoint(("inserted","activated"))):
                 switched = False
                 for tier in range(self.desired_tier-1,0,-1):
@@ -460,7 +464,7 @@ class Expedition:
                             self.desired_tier = tier
                             stage_changed = True
                             break
-            if ((zone == self.private_hub or self._is_endgame_town(zone)) and not self.supplied and "supplied" in signals
+            if ((zone == self.private_hub or self.is_endgame_town(zone)) and not self.supplied and "supplied" in signals
                     and (not deaths or "purchase_verified" in signals)):
                 if not deaths and (not self.unfinished or (replacement and hub)) and "supplied" not in self.paid_stages:
                     reward["supplied"]=1.
