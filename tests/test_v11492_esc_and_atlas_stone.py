@@ -121,6 +121,7 @@ def test_v11492_pause_menu_without_physical_esc_recovers_with_penalty_and_only_p
 
 def test_v11492_atlas_selected_slot_empty_stone_penalizes_close_and_wait_and_learns_stone_and_activate(tmp_path, monkeypatch):
     from play_runtime.vision_score_scene import encode_visual_state, pure_features, pure_options
+    monkeypatch.setattr(ScoreRun, "_bundled_seed_policy_path", lambda self: None)
     run = ScoreRun(tmp_path, _DummyEncoder(), "atlas-stone-insert")
     zone = run.book.zone = run.book.private_hub = "HideoutShrine:1"
     run.book.kind = "hideout"

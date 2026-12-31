@@ -20,6 +20,9 @@ _ZONE_MAP = {name: idx for idx, name in enumerate(ZONE_KINDS)}
 _ZONE_ALIASES = {
     "combat": "field",
     "vendor_dialog": "vendor",
+    "town": "hideout",
+    "hub": "hideout",
+    "town_move": "hideout",
 }
 _EXPECTED_SHAPES = {
     "c1_w": (16, 10, 3, 3),

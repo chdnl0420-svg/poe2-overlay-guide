@@ -893,8 +893,8 @@ def pure_action_groups(vectors):
     out[:, 21:24] = (arr[:, 44:47] > 0.5).astype(np.int32)
     click_mask = (arr[:, 2] > 0.5) | (arr[:, 3] > 0.5)
     if click_mask.any():
-        out[click_mask, 24] = np.clip(np.rint((arr[click_mask, 21] + 1.0) * 1.5), 0, 3).astype(np.int32)
-        out[click_mask, 25] = np.clip(np.rint((arr[click_mask, 22] + 1.0) * 1.0), 0, 2).astype(np.int32)
+        out[click_mask, 24] = np.clip(np.rint((arr[click_mask, 21] + 1.0) * 48.0), 0, 96).astype(np.int32)
+        out[click_mask, 25] = np.clip(np.rint((arr[click_mask, 22] + 1.0) * 48.0), 0, 96).astype(np.int32)
     return out
 
 

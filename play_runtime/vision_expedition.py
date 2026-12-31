@@ -289,6 +289,10 @@ class Expedition:
             return False
         return True
 
+    @staticmethod
+    def _is_endgame_town(zone):
+        return isinstance(zone, str) and zone.startswith("G_Endgame_Town")
+
     def observe(self, zone, kind, atlas, deaths, signals):
         reward = {}
         if deaths:
@@ -304,7 +308,15 @@ class Expedition:
         changed = self.zone != zone
         stage_changed = False
         prior_tier = self.desired_tier
-        hub = not atlas and kind == "hideout" and zone == self.private_hub and "unverified_hub" not in signals
+        is_hub_kind = kind == "hideout" or (kind == "town" and self._is_endgame_town(zone))
+        prev_is_hub_kind = self.kind == "hideout" or (self.kind == "town" and self._is_endgame_town(self.zone))
+        prev_is_hub = (self.kind == "hideout" and self.zone == self.private_hub) or (
+            self.kind == "town" and self._is_endgame_town(self.zone)
+        )
+        hub = not atlas and (
+            (kind == "hideout" and zone == self.private_hub)
+            or (kind == "town" and self._is_endgame_town(zone))
+        ) and "unverified_hub" not in signals
         if hub and changed and self.zone in self.explored_maps and self.zone in self.combat_maps:
             self.baseline_runs.add(self.zone)
         empty = hub and "slot_empty" in signals and "occupied" not in signals and not deaths
@@ -317,14 +329,14 @@ class Expedition:
         elif "not_sampled" not in signals:
             self.streak = self.streak + 1 if "complete" in signals else 0
         if atlas:
-            if (changed and zone in self.seen and self.kind=="hideout" and self.zone==self.private_hub
+            if (changed and zone in self.seen and prev_is_hub
                     and zone==self.unfinished and zone in (self.overtime_return, self.early_exited)
                     and "activated" not in self.stages
                     and not deaths and "portal_entry" in signals):
                 reward["repeat_map"] = -.3 if "repeat_map" not in self.paid_stages else -1.5
                 self.paid_stages.add("repeat_map")
             if changed and zone not in self.seen:
-                arrival = (self.kind=="hideout" and self.zone and self.zone==self.private_hub
+                arrival = (prev_is_hub and bool(self.zone)
                            and not deaths and "portal_entry" in signals)
                 if arrival:
                     self.play_seconds.setdefault(zone,0.)
@@ -341,7 +353,7 @@ class Expedition:
                 self.active_tier = self.desired_tier if valid_entry else None
                 self.run_deaths = 0
                 self.slot_tier = None
-                if self.kind == "hideout" and not deaths and not self.unfinished:
+                if prev_is_hub_kind and not deaths and not self.unfinished:
                     reward["entered"] = 2.
                     if (valid_entry or pure_cycle_entry) and self.last_clear in self.cleared and self.last_clear in self.returned:
                         self.cycles += 1
@@ -372,10 +384,10 @@ class Expedition:
                 self.early_exited = ""
                 self.last_clear = zone
                 reward["clear"] = 5.
-        elif kind == "hideout" and "unverified_hub" not in signals:
+        elif is_hub_kind and "unverified_hub" not in signals:
             if hub and changed and deaths and self.zone==self.unfinished and self.zone in self.seen:
                 self.run_deaths += deaths
-            if zone == self.private_hub and changed and self.active_tier == self.desired_tier:
+            if (zone == self.private_hub or self._is_endgame_town(zone)) and changed and self.active_tier == self.desired_tier:
                 if self.zone == self.unfinished and (deaths or self.run_deaths):
                     floor_tier = self.shortage_from if self.shortage_from is not None else 1
                     self.desired_tier = max(1, min(self.desired_tier - 1, floor_tier) if self.shortage_from is not None else self.desired_tier - 1)
@@ -394,7 +406,7 @@ class Expedition:
                 if (self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear
                         and "voluntary_return" in signals):
                     self.returned.add(self.last_clear)
-                    if zone == self.private_hub and self.active_tier == self.desired_tier:
+                    if (zone == self.private_hub or self._is_endgame_town(zone)) and self.active_tier == self.desired_tier:
                         if self.run_deaths == 0:
                             if self.shortage_from is not None:
                                 self.desired_tier = self.shortage_from
@@ -424,7 +436,7 @@ class Expedition:
                     (self.desired_tier == 1 and "slot_tier_one" in signals)):
                 stage_changed = self.slot_tier != self.desired_tier
                 self.slot_tier = self.desired_tier
-            if (zone == self.private_hub and not self.supplied and not self.slot_tier
+            if ((zone == self.private_hub or self._is_endgame_town(zone)) and not self.supplied and not self.slot_tier
                     and self.stages.isdisjoint(("inserted","activated"))):
                 switched = False
                 for tier in range(self.desired_tier-1,0,-1):
@@ -446,7 +458,7 @@ class Expedition:
                             self.desired_tier = tier
                             stage_changed = True
                             break
-            if (zone==self.private_hub and not self.supplied and "supplied" in signals
+            if ((zone == self.private_hub or self._is_endgame_town(zone)) and not self.supplied and "supplied" in signals
                     and (not deaths or "purchase_verified" in signals)):
                 if not deaths and (not self.unfinished or (replacement and hub)) and "supplied" not in self.paid_stages:
                     reward["supplied"]=1.

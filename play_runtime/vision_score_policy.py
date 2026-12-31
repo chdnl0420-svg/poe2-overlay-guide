@@ -377,6 +377,7 @@ class ScorePolicy:
         if self.path.exists():
             allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
             self._restore(allowed_dims, previous_action_dim)
+        self._anchor_weights = self.weights.copy()
         self.skips = deque((False for _ in self.replay), maxlen=2048)
         self.trace_start = self.updates
         self.episode_start = self.updates
@@ -425,7 +426,8 @@ class ScorePolicy:
         self.chosen_probability=float(p[index])
         return index
 
-    def update(self, state, action, reward, next_state, next_actions, *, bootstrap_blocked=False):
+    def update(self, state, action, reward, next_state, next_actions, *,
+               bootstrap_blocked=False, online=False):
         x = _matrix([state], self.state_dim)[0]
         a = _matrix([action], self.action_dim)[0]
         if not np.isfinite(reward) or (next_state is None) != (next_actions is None):
@@ -437,6 +439,17 @@ class ScorePolicy:
             nx = _matrix([next_state], self.state_dim)[0]
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
+        if online and self.updates >= 100:
+            if len(self.replay) < 128:
+                self.replay.append(transition)
+                self.skips.append(bool(next_state is None and bootstrap_blocked))
+            batch = [transition]
+            if self.replay:
+                indices = self.rng.integers(len(self.replay), size=min(11, len(self.replay)))
+                batch.extend(self.replay[i] for i in indices)
+            self._train(batch, lr=.012, update_encoder=False, anchor=.04, bootstrap=False)
+            self.updates += 1
+            return
         self.replay.append(transition)
         self.skips.append(bool(next_state is None and bootstrap_blocked))
         self._train([transition])
@@ -469,15 +482,18 @@ class ScorePolicy:
             self._train(rows)
         return len(rows)
 
-    def _train(self, rows):
+    def _train(self, rows, *, lr=.19, update_encoder=True, anchor=0., bootstrap=True):
         x, a, rewards, nx, next_options = zip(*rows)
         x, a, nx = np.stack(x), np.stack(a), np.stack(nx)
-        online = self._hidden(nx, self.encoder) @ self.weights
-        target = self._hidden(nx, self.slow_encoder) @ self.slow_weights
-        future = np.array([
-            opts[np.argmax(opts @ online[i])] @ target[i] if len(opts) else 0.
-            for i, opts in enumerate(next_options)
-        ], np.float32)
+        if bootstrap:
+            online = self._hidden(nx, self.encoder) @ self.weights
+            target = self._hidden(nx, self.slow_encoder) @ self.slow_weights
+            future = np.array([
+                opts[np.argmax(opts @ online[i])] @ target[i] if len(opts) else 0.
+                for i, opts in enumerate(next_options)
+            ], np.float32)
+        else:
+            future = np.zeros(len(rows), np.float32)
         h = self._hidden(x, self.encoder)
         scores = np.asarray(rewards, np.float32)
         expected = np.clip(scores + .94 * future, -16, 8)
@@ -490,12 +506,18 @@ class ScorePolicy:
             credit = np.where(identified[:, None], np.where(target_mask, a, 0.), a)
         norm = np.maximum(1., (a * credit).sum(axis=1) * (h * h).sum(axis=1))
         lower = np.minimum(-1.,scores / 4.)
-        delta = (.19 / len(rows)) * credit * (np.clip(error, lower, 1.) / norm)[:, None]
-        hidden_grad = (delta @ self.weights[:-1].T) * .25 * (1. - (h[:, :-1] * 4.) ** 2)
-        self.encoder += x.T @ hidden_grad
-        self.weights += h.T @ delta
-        self.slow_encoder += .035 * (self.encoder - self.slow_encoder)
-        self.slow_weights += .035 * (self.weights - self.slow_weights)
+        delta = (lr / len(rows)) * credit * (np.clip(error, lower, 1.) / norm)[:, None]
+        if update_encoder:
+            hidden_grad = (delta @ self.weights[:-1].T) * .25 * (1. - (h[:, :-1] * 4.) ** 2)
+            self.encoder += x.T @ hidden_grad
+            self.weights += h.T @ delta
+            self.slow_encoder += .035 * (self.encoder - self.slow_encoder)
+            self.slow_weights += .035 * (self.weights - self.slow_weights)
+        else:
+            self.weights += h.T @ delta
+            if anchor > 0.:
+                self.weights += anchor * (self._anchor_weights - self.weights)
+            self.slow_weights += .01 * (self.weights - self.slow_weights)
 
     def _parameters(self):
         return self.encoder, self.weights, self.slow_encoder, self.slow_weights

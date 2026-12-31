@@ -335,8 +335,9 @@ class ScoreRun:
         boss_grace = False
         if atlas and zone:
             self._need_waystone_supply = False
-            if (self.book.kind == "hideout" and self.book.zone
-                    and self.book.zone == self.book.private_hub and not deaths):
+            if (normalize_zone_kind(self.book.kind) == "hideout" and self.book.zone
+                    and (self.book.zone == self.book.private_hub or str(self.book.zone).startswith("G_Endgame_Town"))
+                    and not deaths):
                 signals.extend(("portal_entry", "activation_entry"))
             if zone not in self.book.cleared:
                 self.book.play_seconds.setdefault(zone, 0.0)
@@ -348,8 +349,8 @@ class ScoreRun:
             if isinstance(frame, np.ndarray) and frame.ndim == 3 and frame.shape == (576, 960, 3) and health_bar(frame) is not None:
                 self._last_boss_seen = captured
             boss_grace = (captured - self._last_boss_seen) <= 15.0
-        elif kind == "hideout" and zone:
-            if not self.book.private_hub:
+        elif normalize_zone_kind(kind) == "hideout" and zone:
+            if not self.book.private_hub and kind == "hideout":
                 self.book.private_hub = zone
             if (self.book.zone and self.book.zone != zone
                     and self.book.kind in ("combat", "field") and not deaths):
@@ -586,6 +587,7 @@ class ScoreRun:
                     float(rn_score),
                     None if terminal else state,
                     None if terminal else vectors,
+                    online=True,
                 )
             self.totals.update(self.rewards)
             self.last_rewards = dict(self.rewards)
