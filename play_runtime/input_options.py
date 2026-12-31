@@ -9,6 +9,7 @@ import time
 import uuid
 
 import cv2
+import numpy as np
 
 from . import demo_recording as demo, game_frames, guide_control, skill_bar
 
@@ -53,8 +54,18 @@ def ensure_foreground(target, cancel, tick):
         return current == target
     if not vs._guide_foreground() or vs._desktop_idle_seconds() < 3 or controller.game_target() != target[:2]:
         return False
-    return (demo._last_input_tick() == tick and vs._guide_foreground() and vs._activate_game(controller, target, cancel=cancel)
-            and demo._foreground_game() == target and not cancel.is_set() and demo._last_input_tick() == tick)
+    if demo._last_input_tick() != tick or not vs._guide_foreground():
+        return False
+    vs._activate_game(controller, target, cancel=cancel)
+    deadline = time.monotonic() + .55
+    while not cancel.is_set() and time.monotonic() < deadline:
+        if demo._last_input_tick() != tick or demo.physical_esc_triggered():
+            return False
+        current = demo._foreground_game()
+        if current:
+            return current == target
+        cancel.wait(.025)
+    return False
 
 
 def _stop_flags():
@@ -120,12 +131,80 @@ def can_open(image):
             and not _confirmation_visible(small) and not _covered_world(small) and not _is_inventory_panel_open(small))
 
 
+def input_tab(title, rows):
+    if not title:
+        return None
+    x, y, w, h = title
+    row = {}
+    for item in rows:
+        key = "".join(item["text"].split()).casefold()
+        cx = item["x"] + item["w"] // 2
+        cy = item["y"] + item["h"] // 2
+        if x - w * .2 <= cx <= x+w and y+h < cy < y+h*1.5:
+            if key in row:
+                return None
+            row[key] = (cx, cy)
+    for lang in (("인터페이스", "사운드", "입력"), ("interface", "sound", "input")):
+        if not all(key in row for key in lang):
+            continue
+        first, second, last = [row[key] for key in lang]
+        if (x < first[0] < second[0] < last[0] and last[0] > x + w * .65
+                and max(abs(p[1] - last[1]) for p in (first,second)) < h * .12):
+            return last
+    return None
+
+
+def locate_tab(frame, reader):
+    from ui_header_detector import detect_ui_headers
+    info = detect_ui_headers(frame)
+    if info.visible_panels != {"options"} or info.scores.get("options", 0.) < .8:
+        return None
+    title = info.boxes["options"]
+    x,y,w,h = title
+    left = max(0, x - round(.1*w))
+    top = y+h+round(.05*h)
+    strip = frame[top:y+h+round(.39*h),left:x+w]
+    if not strip.size:
+        return None
+    gray = cv2.cvtColor(strip,cv2.COLOR_BGR2GRAY)
+    pad = round(.14*h)
+    mask = cv2.threshold(gray,82,255,cv2.THRESH_BINARY)[1]
+    view = cv2.copyMakeBorder(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),pad,pad,pad,pad,cv2.BORDER_CONSTANT)
+    words = reader.recognize_bgr(view,3.)
+    return input_tab(title,[dict(r,x=r["x"]+left-pad,y=r["y"]+top-pad) for r in words])
+
+
+def click_tab(observe, send):
+    point, stamp = observe()
+    if not point:
+        raise RuntimeError("설정 창과 입력 탭을 확인할 수 없습니다.")
+    x, y = point
+    send("mouse_curve", dict(x=x, y=y, duration=90), stamp)
+    current, observed = observe()
+    if current != point or observed <= stamp:
+        raise RuntimeError("마우스 이동 후 설정 항목 확인에 실패했습니다.")
+    send("click", dict(x=x, y=y, button="left", aimed=True, holdMs=40), observed)
+
+
+def same_control(old, new, point):
+    if old.shape != new.shape:
+        return False
+    x, y = point
+    height, width = old.shape[:2]
+    margin = round(height * .014)
+    if not margin < x < width - margin or not margin < y < height - margin:
+        return False
+    header = np.s_[:round(height * .115), :round(height * .60)]
+    around = np.s_[y-margin:y+margin, x-margin:x+margin]
+    return np.array_equal(old[header], new[header]) and np.array_equal(old[around], new[around])
+
+
 def run_step(step, cancel, issued, tick, target, baseline):
     from . import controller, vision_session as vs
     from .vision_io_core import WORKER_FILE, PAUSE_FLAG
     if not vs._lock.acquire(blocking=False):
         raise RuntimeError("진행 중인 가이드 작업을 확인했습니다.")
-    source = session = None
+    source = session = reader = None
     bot = controller.bot
     try:
         if (demo._flags(_stop_flags()) != baseline or PAUSE_FLAG.exists()
@@ -164,26 +243,60 @@ def run_step(step, cancel, issued, tick, target, baseline):
         seq = verified_worker(session, bot.call_worker("status"), None)
         source = game_frames.GameFrames(lambda: target[0] if demo._target(target) else 0,
                                         itertools.count(1).__next__, True).start()
-        guard()
-        raw, _, stamp = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
-        if step != "open" or not can_open(raw):
-            raise RuntimeError("현재 화면에서는 옵션을 열 수 없습니다.")
-        verified_worker(session, bot.call_worker("status"), seq)
-        guard()
-        prepare_flags(session.flags, baseline)
-        sample = dict(pid=os.getpid(), running=True, mode="input_options", ts=time.time())
-        vs._write_atlas_worker_heartbeats(bot, sample, cancel, stop_label="옵션 변경 취소", mode_label="옵션")
-        if not bot.write_json_safe(bot.OVERLAY_HEARTBEAT_FILE, sample):
-            raise RuntimeError("화면 감시 상태를 확인하지 못했습니다.")
-        guard()
-        if (session.cancelled.is_set() or session.stop_event.is_set() or any(x.exists() for x in session.flags)
-                or not 0 <= time.monotonic() - stamp < .32):
-            raise RuntimeError("입력 직전의 최신 화면이 필요합니다.")
-        result = vs._dispatch(bot.call_worker, session.cancelled, "press_key", dict(keys="O", holdMs=40),
-                              observed_at=stamp, observed_client=rect, approved_key="O", approved_action="open_options")
-        if not vs._command_executed(result):
-            raise RuntimeError("옵션 열기를 취소했습니다. " + str(result.get("vetoed", "")))
-        return "옵션 열기 입력을 보냈습니다."
+        prepared = False
+
+        def observe():
+            guard()
+            raw, _, stamp = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
+            if step == "open":
+                return can_open(raw), stamp
+            point = locate_tab(raw, reader)
+            if not point:
+                return None, stamp
+            fresh, _, _ = game_frames.current_client_frame(source=source, target=target, after=time.monotonic())
+            if not same_control(raw, fresh, point):
+                return None, stamp
+            return (rect[0]+point[0], rect[1]+point[1]), stamp
+
+        def send(command, params, stamp):
+            nonlocal prepared
+            verified_worker(session, bot.call_worker("status"), seq)
+            guard()
+            if not prepared:
+                prepare_flags(session.flags, baseline)
+                prepared = True
+            sample = dict(pid=os.getpid(), running=True, mode="input_options", ts=time.time())
+            vs._write_atlas_worker_heartbeats(bot, sample, cancel, stop_label="옵션 변경 취소", mode_label="옵션")
+            if not bot.write_json_safe(bot.OVERLAY_HEARTBEAT_FILE, sample):
+                raise RuntimeError("화면 감시 상태를 확인하지 못했습니다.")
+            guard()
+            if (session.cancelled.is_set() or session.stop_event.is_set() or any(x.exists() for x in session.flags)
+                    or not 0 <= time.monotonic() - stamp < .32):
+                raise RuntimeError("입력 직전의 최신 화면이 필요합니다.")
+            if command == "mouse_curve":
+                params = dict(params, approvedAction=step)
+            result = vs._dispatch(bot.call_worker, session.cancelled, command, params, observed_at=stamp,
+                                  observed_client=rect, approved_key="O", approved_gesture="click",
+                                  approved_action="open_options" if step=="open" else step)
+            if not vs._command_executed(result):
+                raise RuntimeError("설정 입력 취소 " + str(result.get("vetoed", "")))
+            if command == "mouse_curve":
+                guard()
+                verified_worker(session, bot.call_worker("status"), seq)
+
+        if step == "open":
+            available, stamp = observe()
+            if not available:
+                raise RuntimeError("현재 화면에서는 옵션을 열 수 없습니다.")
+            send("press_key", dict(keys="O", holdMs=40), stamp)
+            return "옵션 열기 입력을 보냈습니다."
+        if step == "input":
+            from .poe2_quest_goal_matcher import PersistentWinRtOcr
+            reader = PersistentWinRtOcr("ko")
+            reader.recognize_bgr(np.zeros((64, 96, 3), np.uint8), 1.)
+            click_tab(observe, send)
+            return "입력 탭 선택을 요청했습니다."
+        raise RuntimeError("지원하지 않는 설정 요청입니다.")
     finally:
         try:
             if session is not None and session.worker is not None:
@@ -200,5 +313,7 @@ def run_step(step, cancel, issued, tick, target, baseline):
                     session.cancelled.set()
                 if source is not None:
                     source.close()
+                if reader is not None:
+                    reader.close()
             finally:
                 vs._lock.release()

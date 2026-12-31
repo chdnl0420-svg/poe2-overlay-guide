@@ -156,3 +156,62 @@ def test_stop_between_acceptance_and_option_job_does_not_get_retired(tmp_path, m
         pending.pop()()
     focus.assert_not_called()
     assert controller.bot.STOP_FLAG.exists()
+
+
+def test_option_tab_requires_the_matching_options_title_and_tab_row():
+    from play_runtime.input_options import input_tab
+    def item(text, x, y=130):
+        return dict(text=text, x=x, y=y, w=40, h=22)
+    group = [item("그래픽", 206),item("인터페이스", 379),item("사운드", 486),item("입력", 575)]
+    title = (225, 25, 420, 90)
+    assert input_tab(title, group)==(595,141)
+    for bad in (group[2:], group + [item("입력",515)], group[:-1]+[item("입력",60)],
+                group[:-1]+[item("입력",590,300)], group[:-1]+[item("입력 설정",575)]):
+        assert input_tab(title, bad) is None
+    assert input_tab(None,group) is None
+
+
+def test_option_click_requires_same_confirmed_control_after_approach():
+    from play_runtime.input_options import click_tab
+    first = (454,185)
+    for value in (None,(456,190)):
+        observe=Mock(side_effect=[(first,12.),(value,12.2)])
+        send=Mock()
+        with pytest.raises(RuntimeError):
+            click_tab(observe,send)
+        assert [x.args[0] for x in send.call_args_list]==["mouse_curve"]
+    send=Mock()
+    click_tab(Mock(side_effect=[(first,12.),(first,12.1)]),send)
+    assert [x.args[0] for x in send.call_args_list]==["mouse_curve","click"]
+    assert send.call_args.args[1]==dict(x=454,y=185,button="left",holdMs=40,aimed=True)
+
+
+def test_fresh_tab_check_needs_unchanged_control_and_options_window():
+    from play_runtime.input_options import same_control
+    import numpy as np
+    frame = np.random.default_rng(9).integers(0,250,(576,960,3),np.uint8)
+    assert same_control(frame, frame.copy(), (305,54))
+    opaque=frame.copy()
+    opaque[:60,:200]=0
+    assert not same_control(frame,opaque,(305,54))
+    moved=frame.copy()
+    moved[46:62,300:310]=0
+    assert not same_control(frame,moved,(305,54))
+    adjacent = frame.copy()
+    adjacent[48:52,220:228]=0
+    assert not same_control(frame,adjacent,(305,54))
+    assert not same_control(frame,frame[1:],(305,54))
+
+
+def test_foreground_can_arrive_after_window_api_returns_false(monkeypatch):
+    from play_runtime import input_options as setup,controller,vision_session as vs
+    import threading
+    target=(321,56,66.)
+    monkeypatch.setattr(setup.demo, "_foreground_game",Mock(side_effect=[None,None,target]))
+    monkeypatch.setattr(setup.demo, "_last_input_tick", lambda:1)
+    monkeypatch.setattr(setup.demo, "physical_esc_triggered", lambda:False)
+    monkeypatch.setattr(vs,"_guide_foreground",lambda:True)
+    monkeypatch.setattr(vs,"_desktop_idle_seconds",lambda:10.)
+    monkeypatch.setattr(vs,"_activate_game",Mock(return_value=False))
+    monkeypatch.setattr(controller,"game_target",lambda:target[:2])
+    assert setup.ensure_foreground(target,threading.Event(),1)

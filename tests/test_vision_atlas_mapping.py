@@ -318,6 +318,26 @@ def test_blue_pin_saturation_excludes_snow_mountain():
     assert abs(obs.atlas_nodes[0].x - 0.43) < 0.02 and abs(obs.atlas_nodes[0].y - 0.33) < 0.02
 
 
+def test_terrain_bright_primary_patch_alone_does_not_mean_a_filled_socket():
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import _evaluate_node_panel_at_offset
+    rng = np.random.default_rng(525)
+    for h, w in ((576, 960), (1080, 1920)):
+        frame = np.zeros((h, w, 3), np.uint8)
+        frame[int(.67*h):int(.72*h),int(.40*w):int(.47*w)] = (40, 110, 180)
+        slots = frame[int(.52*h):int(.64*h),int(.4*w):int(.464*w)]
+        slots[:] = rng.integers(45, 180, slots.shape, dtype=np.uint8)
+        def inspect():
+            return _evaluate_node_panel_at_offset(frame, h, w, ax0=.402, ay0=.678, ax1=.462, ay1=.712,
+                acx=.432, acy=.695, wx0=.400, wy0=.52, wx1=.464, wy1=.64, dy=0., require_card_backdrop=False)
+        assert inspect() is None
+        slots[len(slots)//2:] = 10
+        slots[:,slots.shape[1]//2:] = 10
+        assert inspect()["waystone_inserted"]
+        slots[:] = 9
+        assert not inspect()["waystone_inserted"]
+
+
 def test_dynamic_node_panel_detects_upper_daegwangjang_lower_rocky_and_rejects_empty_atlas():
     import numpy as np
     from play_runtime.vision_atlas_mapping import _to_client_y, build_atlas_observation_from_frame, load_atlas_ui_anchors

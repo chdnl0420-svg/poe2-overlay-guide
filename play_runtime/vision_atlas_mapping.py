@@ -537,6 +537,16 @@ def _evaluate_node_panel_at_offset(
     slot_has_item = w_mean >= 35.0 and w_std >= 25.0 and w_max >= 140.0 and (red_lock_ratio < 0.18 or act_enabled)
     if not (slot_is_empty_dark or slot_has_item):
         return None
+    if slot_has_item:
+        cell_w, cell_h = psx1 - psx0, psy1 - psy0
+        dark_neighbors = 0
+        for column, row in ((1, 0), (0, 1), (1, 1)):
+            cell = bgr[round((iy0 + row * cell_h) * h):round((iy1 + row * cell_h) * h),
+                       round((ix0 + column * cell_w) * w):round((ix1 + column * cell_w) * w), :3]
+            if cell.size and (cell.max(axis=2) < 32).mean() >= .5:
+                dark_neighbors += 1
+        if dark_neighbors < 2:
+            return None
 
     # For shifted offsets (dy != 0), verify dark neutral card wings left/right of 2x2 slot
     # so bright open Atlas terrain is never misclassified as a floating node panel.

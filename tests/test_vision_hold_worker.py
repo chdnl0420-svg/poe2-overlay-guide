@@ -882,6 +882,8 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
     $valid=@(
         (Test-InputOptionCommand 'open' 'press_key' $open)
         (Test-InputOptionCommand 'open' 'status' @{})
+        (Test-InputOptionCommand 'input' 'click' $click)
+        (Test-InputOptionCommand 'input' 'mouse_curve' @{approvedAction='input';duration=90})
     )
     $bad=@(
         (Test-InputOptionCommand 'open' 'click' $click)
@@ -896,7 +898,7 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
     $bad+=Test-InputOptionCommand 'open' 'press_key' $open
     @{valid=$valid;bad=$bad} | ConvertTo-Json -Compress
     """)
-    assert result == {"valid":[True,True],"bad":[False]*8}
+    assert result == {"valid":[True]*4,"bad":[False]*8}
 
 
 def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):

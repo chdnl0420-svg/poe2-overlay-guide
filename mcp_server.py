@@ -187,7 +187,7 @@ PLAY_TOOLS = {
     "get_play_log": "최근 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
     "get_play_screenshot": "가이드에서 현재 맨 앞에 있는 POE2 게임 창 한 장을 읽습니다. 입력과 녹화를 시작하지 않습니다.",
     "get_input_settings": "가이드의 이동 방식과 최근 WASD 설정 변경 상태를 확인합니다.",
-    "configure_wasd": "사용자가 승인한 WASD 설정을 위해 가이드에서 게임으로 초점을 돌리거나 게임 옵션을 엽니다.",
+    "configure_wasd": "사용자가 승인한 WASD 설정을 위해 원래 게임 창에 초점을 맞추거나 옵션을 열거나 입력 탭을 선택합니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
     "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작됩니다.",
     "get_vision_practice_status": "실행 중인 PoE2Guide의 시각 AI 연습 플레이 상태, 후보 모델 해시, 준비 여부, 단계, 카운터와 5종목 실제 성과(performance_exam)를 조회합니다. 미채점 점수는 null입니다.",
