@@ -350,7 +350,7 @@ class ScoreRun:
                 self._last_boss_seen = captured
             boss_grace = (captured - self._last_boss_seen) <= 15.0
         elif normalize_zone_kind(kind) == "hideout" and zone:
-            if not self.book.private_hub and kind == "hideout":
+            if not self.book.private_hub and kind == "hideout" and not self.book._is_endgame_town(zone):
                 self.book.private_hub = zone
             if (self.book.zone and self.book.zone != zone
                     and self.book.kind in ("combat", "field") and not deaths):

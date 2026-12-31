@@ -229,3 +229,50 @@ def test_v11515_endgame_town_as_hideout_kind_with_existing_private_hub_tracks_ar
     assert not act_book._matches_hub("town", "Clearfell_Encampment:1")
     assert not act_book._matches_hub("hideout", "Clearfell_Encampment:1")
 
+
+def test_v11515_endgame_town_does_not_claim_private_hub_and_frozen_terminal_keeps_encoder(tmp_path, monkeypatch):
+    from play_runtime.vision_score_policy import ScorePolicy
+    from play_runtime.vision_score_run import ScoreRun
+
+    monkeypatch.setattr(ScoreRun, "_bundled_seed_policy_path", lambda self: None)
+    run = ScoreRun(tmp_path / "hub_guard", None, "v11515-hub-guard")
+    frame = np.full((576, 960, 3), 24, dtype=np.uint8)
+    bound = {"move_up": "w", "flask": "1"}
+
+    p_town = run.offer(frame, captured=10.0, zone="G_Endgame_Town:1", kind="hideout", atlas=False, bound=bound)
+    assert p_town is not None
+    assert run.book.private_hub == ""
+    run.ack(p_town, True, 10.1)
+
+    p_hide = run.offer(frame, captured=12.0, zone="HideoutFelled:1", kind="hideout", atlas=False, bound=bound)
+    assert p_hide is not None
+    assert run.book.private_hub == "HideoutFelled:1"
+    run.close()
+
+    pol = ScorePolicy(tmp_path / "term_freeze", 3, 3, seed=7)
+    s0 = np.array([0.7, -0.2, 0.3], np.float32)
+    s1 = np.array([-0.3, 0.8, 0.1], np.float32)
+    a = np.eye(3, dtype=np.float32)
+    for _ in range(105):
+        pol.update(s0, a[0], 1.0, s1, a)
+    assert pol._anchored_frozen is False
+    enc_before = pol.encoder.copy()
+
+    seen_rows = []
+    orig_train = pol._train
+
+    def capture(rows, **kwargs):
+        seen_rows.append((len(rows), kwargs.get("bootstrap")))
+        return orig_train(rows, **kwargs)
+
+    pol._train = capture
+    pol.update(s0, a[1], 0.2, s1, a, online=True)
+    assert pol._anchored_frozen is True
+    assert len(seen_rows[-1][1]) == len(pol.replay) + 1 or seen_rows[-1][0] <= 12
+    assert seen_rows[-1][1][0] is False
+    np.testing.assert_allclose(pol.encoder, enc_before, atol=1e-6)
+
+    pol.update(s1, a[2], -5.0, None, None, online=True)
+    pol.learn_terminal()
+    np.testing.assert_allclose(pol.encoder, enc_before, atol=1e-6)
+

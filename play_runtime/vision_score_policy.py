@@ -378,7 +378,7 @@ class ScorePolicy:
             allowed_dims = previous_dim if previous_dim is not None else previous_state_dim
             self._restore(allowed_dims, previous_action_dim)
         self._anchor_weights = self.weights.copy()
-        self._anchored_frozen = bool(self.updates >= 100)
+        self._anchored_frozen = False
         self.skips = deque((False for _ in self.replay), maxlen=2048)
         self.trace_start = self.updates
         self.episode_start = self.updates
@@ -444,9 +444,6 @@ class ScorePolicy:
             if not self._anchored_frozen:
                 self._anchor_weights = self.weights.copy()
                 self._anchored_frozen = True
-            if len(self.replay) < 128:
-                self.replay.append(transition)
-                self.skips.append(bool(next_state is None and bootstrap_blocked))
             batch = [transition]
             boot_flags = [False]
             if self.replay:
@@ -455,6 +452,9 @@ class ScorePolicy:
                     row = self.replay[i]
                     batch.append(row)
                     boot_flags.append(not self.skips[i] and bool(len(row[4])))
+            if len(self.replay) < 128:
+                self.replay.append(transition)
+                self.skips.append(bool(next_state is None and bootstrap_blocked))
             self._train(batch, lr=.012, update_encoder=False, anchor=.04, bootstrap=boot_flags)
             self.updates += 1
             return
@@ -469,7 +469,7 @@ class ScorePolicy:
             self._train([self.replay[i] for i in indices])
         self.updates += 1
         self._anchor_weights = self.weights.copy()
-        self._anchored_frozen = bool(not online and self.updates >= 100)
+        self._anchored_frozen = False
 
     def learn_terminal(self):
         if not self.replay or self.updates<=self.trace_start:
@@ -489,8 +489,15 @@ class ScorePolicy:
         self.episode_start=self.updates
         self.carry_start=self.updates
         if rows:
-            self._train(rows)
+            self._train_preserving_freeze(rows)
         return len(rows)
+
+    def _train_preserving_freeze(self, rows):
+        if self._anchored_frozen:
+            self._train(rows, lr=.012, update_encoder=False, anchor=.04)
+        else:
+            self._train(rows)
+            self._anchor_weights = self.weights.copy()
 
     def _train(self, rows, *, lr=.19, update_encoder=True, anchor=0., bootstrap=True):
         x, a, rewards, nx, next_options = zip(*rows)
@@ -544,7 +551,7 @@ class ScorePolicy:
             return False
         corrected = x, a, max(-16., reward + penalty), np.zeros_like(nx), candidates[:0]
         self.replay[-1] = corrected
-        self._train([corrected])
+        self._train_preserving_freeze([corrected])
         return True
 
     def credit(self, state, action, amount, *, allow_cross_area=False):
@@ -565,7 +572,7 @@ class ScorePolicy:
                 else:
                     row = x, a, min(5., reward + amount), nx, options
                 self.replay[-offset] = row
-                self._train([row])
+                self._train_preserving_freeze([row])
                 return True
         return False
 
