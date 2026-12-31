@@ -222,7 +222,7 @@ class ScoreRun:
         self._atlas_scene_opened = False
         self._combat_entered_since_atlas = False
         self._hideout_entered_at = None
-        self._hideout_resupplied = False
+        self._hideout_resupplied = bool(self.book.supplied and not self.book.need_supply)
         self._repeat_action_key = None
         self._repeat_streak = 0
         self._stagnant_since = None
@@ -418,7 +418,12 @@ class ScoreRun:
             )
             if entering_hideout:
                 self._hideout_entered_at = float(captured)
-                self._hideout_resupplied = False
+                same_session_hideout = (
+                    normalize_zone_kind(prev_kind) == "hideout" and prev_zone == zone
+                ) or not prev_zone
+                self._hideout_resupplied = bool(
+                    same_session_hideout and self.book.supplied and not self.book.need_supply
+                )
             returned_from_combat = bool(
                 prev_zone
                 and prev_zone != zone
@@ -451,6 +456,8 @@ class ScoreRun:
 
     def _set_need_waystone_supply(self, needed):
         val = bool(needed)
+        if val:
+            self._hideout_resupplied = False
         changed = (self._need_waystone_supply != val) or (self.book.need_supply != val)
         self._need_waystone_supply = val
         self.book.need_supply = val
