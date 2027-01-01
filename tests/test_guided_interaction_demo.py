@@ -290,7 +290,7 @@ def test_inspection_never_sends_or_replays_an_input(monkeypatch,tmp_path):
     monkeypatch.setattr(d.scene,"Reader",Mock)
     monkeypatch.setattr(d.scene,"_stash_close",lambda f:(280,38))
     monkeypatch.setattr(d,"confirm_open",lambda raw,small,titles:True)
-    def probe(reader,raw,stamp,close,*,titles=None,device=False):
+    def probe(reader,raw,stamp,close,*,titles=None,device=False,reference=None):
         assert close
         if titles is not None:
             titles.extend([(np.s_[5:20,20:90],raw[5:20,20:90].copy()),
@@ -375,11 +375,32 @@ def test_atlas_inspection_requires_world_and_a_safe_close_control(monkeypatch):
     monkeypatch.setattr(headers,"detect_ui_headers",lambda f:title)
     cache=[]
     assert d.confirm_atlas(frame,frame,titles=cache)
+    shimmer=frame.copy()
+    shimmer[14,411,0]=1
+    shimmer[8,465,0]=1
+    assert d.confirm_atlas(shimmer,shimmer,titles=cache)
+    widespread=shimmer.copy()
+    widespread[8,419:457]=1
+    assert not d.confirm_atlas(widespread,widespread,titles=cache)
+    shimmer[14,411,0]=2
+    assert not d.confirm_atlas(shimmer,shimmer,titles=cache)
     different=frame.copy()
-    different[14,440]=255
+    different[14,440]=1
     assert not d.confirm_atlas(different,different,titles=cache)
     title.visible_panels={"world","inventory"}
     assert not d.confirm_atlas(frame,frame)
     title.visible_panels={"world"}
     monkeypatch.setattr(d.scene,"_confirmation_visible",lambda f:True)
     assert not d.confirm_atlas(frame,frame,titles=cache)
+
+
+def test_atlas_close_reference_must_still_be_inside_the_same_red_x(monkeypatch):
+    from play_runtime import guide_demonstrations as d
+    frame=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(d.scene,"_close_button",lambda f,b:(600,16))
+    monkeypatch.setattr(d.scene.panels,"_is_red_close_at",lambda f,x,y,**kw:y==15)
+    assert d.atlas_close(frame,(600,15))==(600,15)
+    assert not d.atlas_close(frame,(598,15))
+    assert not d.atlas_close(frame,(600,17))
+    monkeypatch.setattr(d.scene,"_close_button",lambda f,b:None)
+    assert not d.atlas_close(frame,(600,15))

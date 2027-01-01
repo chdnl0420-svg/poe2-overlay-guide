@@ -19,7 +19,7 @@ def confirm_open(raw, small, *, titles=None):
             or scene._confirmation_visible(small) or session._score_frame_safety(small) or demo._pause_menu(small)):
         return False
     if titles:
-        return len(titles)==2 and all(np.array_equal(raw[area],before) for area,before in titles)
+        return same_titles(raw,titles,atlas=False)
     headers = detect_ui_headers(raw)
     if headers.visible_panels != {"stash","inventory"}:
         return False
@@ -91,8 +91,35 @@ def device_caption(reader,frame,point):
     return True
 
 
-def atlas_close(frame):
-    return scene._close_button(frame,(585,5,632,43))
+def atlas_close(frame, reference=None):
+    found = scene._close_button(frame,(585,5,632,43))
+    if not found or reference is None:
+        return found
+    if (max(abs(a-b) for a,b in zip(found,reference))<=1
+            and scene.panels._is_red_close_at(frame,*reference,min_y=6)):
+        return reference
+    return None
+
+
+def same_titles(raw, titles, *, atlas):
+    if len(titles) != (1 if atlas else 2):
+        return False
+    for area, original in titles:
+        current = raw[area]
+        if current.shape != original.shape:
+            return False
+        if np.array_equal(current,original):
+            continue
+        if not atlas:
+            return False
+        delta = cv2.absdiff(current,original)
+        left = round(.18*original.shape[1])
+        right = round(.82*original.shape[1])
+        top = round(.15*original.shape[0])
+        bottom = round(.85*original.shape[0])
+        if delta.max()>1 or delta[top:bottom,left:right].any() or np.count_nonzero(delta)>delta.size//600:
+            return False
+    return True
 
 
 def confirm_atlas(raw,small,*,titles=None):
@@ -105,7 +132,7 @@ def confirm_atlas(raw,small,*,titles=None):
             or demo._pause_menu(small) or scene._is_inventory_panel_open(small)):
         return False
     if titles:
-        return len(titles)==1 and all(np.array_equal(raw[area],old) for area,old in titles)
+        return same_titles(raw,titles,atlas=True)
     headers=detect_ui_headers(raw)
     if headers.visible_panels!={"world"} or headers.scores.get("world",0.)<.8:
         return False
@@ -119,13 +146,13 @@ def confirm_atlas(raw,small,*,titles=None):
     return True
 
 
-def observed(reader, raw, stamp, close, *, titles=None, device=False):
+def observed(reader, raw, stamp, close, *, titles=None, device=False, reference=None):
     small = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
     if session._score_frame_safety(small) or demo._pause_menu(small) or scene._confirmation_visible(small):
         raise RuntimeError("다른 창이 열려 시연을 멈췄습니다.")
     reader.bind(small, raw, stamp)
     if close and device:
-        point=atlas_close(small)
+        point=atlas_close(small,reference)
         if not point or not confirm_atlas(raw,small,titles=titles):
             raise RuntimeError("세계 지도 제목과 닫기 표시가 일치하지 않습니다.")
         view=scene.Scene("atlas",(scene.Target("close",point),),frame=small,signals=("atlas",))
@@ -235,19 +262,22 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     aim = step in ("point_stash","point_close","point_device","point_atlas_close")
     close = inspecting or step in ("point_close","close_stash","point_atlas_close","close_atlas")
     confirm = confirm_atlas if device else confirm_open
-    close_point = atlas_close if device else scene._stash_close
     titles = []
     reader = scene.Reader()
     try:
+        if device and not close:
+            from .vision_nameplates import LabelBank
+            reader.device_appearance = LabelBank.load(folder.parent.parent)
         reader.warmup()
         first = capture()
-        view, action = observed(reader,*first[:2],close,device=device)
+        reference = previous["anchor"] if device and close and not inspecting else None
+        view, action = observed(reader,*first[:2],close,device=device,reference=reference)
         point = round(action.point[0]*rect[2]/960),round(action.point[1]*rect[3]/576)
         if not aim and not inspecting and (point != previous["point"] or first[2] != point):
             raise RuntimeError("확인한 시연 표지 또는 커서가 이동했습니다.")
         before = save_observation(folder, "before", *first)
         current = capture()
-        latest, choice = observed(reader,*current[:2],close,titles=titles,device=device)
+        latest, choice = observed(reader,*current[:2],close,titles=titles,device=device,reference=action.point)
         stable = (scene.stable_target_patch(view,latest,action.point) if close
                   else matching_label(first[0],current[0],action.point))
         if action != choice or current[2] != first[2] or not first[1] < current[1] or not stable:
@@ -260,17 +290,19 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         raise RuntimeError("입력 직전 화면 시각 또는 커서가 바뀌었습니다.")
     if close:
         small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
-        if not confirm(current[0],small,titles=titles) or close_point(small) != action.point:
+        current_close = atlas_close(small,action.point) if device else scene._stash_close(small)
+        if not confirm(current[0],small,titles=titles) or current_close != action.point:
             raise RuntimeError("닫기 직전 화면을 확인할 수 없습니다.")
         if inspecting:
             check()
             flow = dict(step=step,target=target,rect=rect,point=point,zone=zone,series=folder.name,config=signature,
-                        tick=demo._last_input_tick(),until=time.monotonic()+60.,titles=titles,cursor=current[2])
+                        tick=demo._last_input_tick(),until=time.monotonic()+60.,titles=titles,cursor=current[2],
+                        anchor=action.point)
             check()
             return flow,dict(state="observed",message="시연 화면 확인 완료",series=folder.name,outcome="no_input")
         if (current[2] != previous["cursor"] or point != previous["point"] or len(previous["titles"])!=(1 if device else 2)
                 or [area for area,_ in titles] != [area for area,_ in previous["titles"]]
-                or any(not np.array_equal(current[0][area],old) for area,old in previous["titles"])):
+                or not same_titles(current[0],previous["titles"],atlas=device)):
             raise RuntimeError("확인한 창이나 커서가 바뀌었습니다.")
         titles = previous["titles"]
     elif not input_options.can_open(current[0]) or not matching_label(verified[0],current[0],action.point):
@@ -321,5 +353,5 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     if item["outcome"] == "unverified":
         raise RuntimeError("결과가 미확정인 시연은 학습에서 제외했습니다.")
     flow = dict(step=step, target=target, rect=rect, point=point, zone=zone, series=series, config=signature,
-                tick=demo._last_input_tick(), until=time.monotonic()+120.,titles=titles,cursor=after[2])
+                tick=demo._last_input_tick(), until=time.monotonic()+120.,titles=titles,cursor=after[2],anchor=action.point)
     return flow, dict(state="recorded", message="가이드 시연 녹화 완료", series=series, outcome=item["outcome"])
