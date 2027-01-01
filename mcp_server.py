@@ -190,7 +190,7 @@ PLAY_TOOLS = {
     "get_input_settings": "가이드의 이동 방식과 최근 WASD 설정 변경 상태를 확인합니다.",
     "record_stash_demo": "개인 보관함 열기나 닫기 한 단계를 녹화합니다. observe_supply는 입력 없이 빈 가방을 확인해 가이드의 보급 상태만 갱신합니다. 좌표와 물품 조작은 받지 않습니다.",
     "record_hub_move": "가이드에서 은신처 이동 시연 한 걸음을 녹화합니다. 승인한 이동 방향만 한 번 실행하며 임의 키와 좌표는 받지 않습니다.",
-    "record_device_demo": "가이드에서 은신처 지도 장치 표지와 지도 창 닫기 시연 한 단계만 녹화합니다. 지도 선택과 활성화는 지원하지 않습니다.",
+    "record_device_demo": "은신처에서 지도 장치와 지도 지점 미리보기 한 단계를 녹화합니다. point_node는 inspect_atlas가 제시한 choice가 필요합니다. 경로석 이동과 활성화는 불가합니다.",
     "get_stash_demo_status": "가이드의 은신처 시연 결과를 확인합니다.",
     "configure_wasd": "사용자가 승인한 WASD 전환을 가이드가 설정에서 진행합니다. 중단 후 미저장된 입력 방식만 기존 값으로 돌려 다시 검증할 수 있습니다. 같은 작업에서 WASD를 직접 선택한 경우에만 저장합니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
@@ -230,6 +230,8 @@ for name, description in PLAY_TOOLS.items():
         steps = guide_control.INPUT_STEPS[name]
         properties = {"confirmed": {"type": "boolean", "const": True},
                       "step": {"type": "string", "enum": list(steps)}}
+        if name == "record_device_demo":
+            properties["choice"] = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
         required = ["confirmed", "step"]
     if name in ("stop_learning", "stop_recording"):
         properties = {"for_update": {"type": "boolean"}}
@@ -322,7 +324,12 @@ class Poe2GuideMCPServer:
     def _play_tool(self, name, args):
         if name in guide_control.INPUT_STEPS:
             steps = guide_control.INPUT_STEPS[name]
-            if (not isinstance(args, dict) or set(args) != {"step", "confirmed"}
+            fields = {"step", "confirmed"}
+            if isinstance(args, dict) and args.get("step") == "point_node":
+                if not guide_control.valid_node_reference(args):
+                    raise ValueError("직전 지도 확인에서 발급된 지점이 필요합니다.")
+                fields.add("choice")
+            if (not isinstance(args, dict) or set(args) != fields
                     or args["confirmed"] is not True or args["step"] not in steps):
                 raise ValueError("승인된 설정 또는 시연 단계만 요청할 수 있습니다.")
             return guide_control.request(self.base_dir, name, args=dict(args, request_id=uuid.uuid4().hex,

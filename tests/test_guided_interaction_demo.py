@@ -306,7 +306,8 @@ def test_inspection_never_sends_or_replays_an_input(monkeypatch,tmp_path):
     monkeypatch.setattr(d.scene,"Reader",Mock)
     monkeypatch.setattr(d.scene,"_stash_close",lambda f:(280,38))
     monkeypatch.setattr(d,"confirm_open",lambda raw,small,titles:True)
-    def probe(reader,raw,stamp,close,*,titles=None,device=False,reference=None):
+    def probe(reader,raw,stamp,close,*,titles=None,device=False,reference=None,node=False):
+        assert not node
         assert close
         if titles is not None:
             titles.extend([(np.s_[5:20,20:90],raw[5:20,20:90].copy()),
@@ -350,7 +351,7 @@ def test_fresh_walk_check_never_needs_text_for_unrelated_targets(monkeypatch):
 def test_atlas_demo_is_bound_to_an_independent_inspection_and_has_no_item_or_activation_command():
     from play_runtime import guide_control, guide_demonstrations as d
     assert set(guide_control.INPUT_STEPS["record_device_demo"]) == {
-        "point_device","open_device","inspect_atlas","point_atlas_close","close_atlas"}
+        "point_device","open_device","inspect_atlas","point_atlas_close","close_atlas","point_node","select_node"}
     target=(10,20,30.)
     prior=dict(step="point_device",target=target,tick=50,until=time.monotonic()+60)
     assert d.follows("open_device",prior,target,50)
@@ -358,8 +359,96 @@ def test_atlas_demo_is_bound_to_an_independent_inspection_and_has_no_item_or_act
     assert not d.follows("point_atlas_close",dict(prior,step="open_device"),target,50)
     assert d.follows("point_atlas_close",dict(prior,step="inspect_atlas"),target,50)
     assert d.follows("close_atlas",dict(prior,step="point_atlas_close"),target,50)
+    assert d.follows("point_node",dict(prior,step="inspect_atlas"),target,50)
+    assert not d.follows("select_node",dict(prior,step="inspect_atlas"),target,50)
+    assert not d.follows("select_node",dict(prior,step="point_node"),target,51)
+    assert d.follows("select_node",dict(prior,step="point_node"),target,50)
     for label in ("open_stash","point_close","close_stash","transfer","activate","click","node"):
         assert not d.follows(label,prior,target,50)
+
+
+def test_atlas_preview_requires_a_visible_unselected_node_and_never_an_item_or_activation(monkeypatch):
+    from play_runtime import guide_demonstrations as d
+    from play_runtime.vision_atlas_mapping import AtlasObservation, AtlasNodeCandidate
+    from dataclasses import replace
+    frame=np.zeros((576,960,3),np.uint8)
+    valid=AtlasNodeCandidate("one",.53,.31)
+    data=AtlasObservation("hideout",atlas_ui_open=True,inventory_open=False,
+                          atlas_nodes=(valid,replace(valid,x=.82),replace(valid,x=.48,completed=True),
+                                       replace(valid,x=.36,reachable=False)))
+    monkeypatch.setattr(d.scene,"atlas_content_visible",lambda frame:True)
+    monkeypatch.setattr(d.scene,"_confirmation_visible",lambda frame:False)
+    assert d.available_nodes(frame,data)==((509,179),)
+    for attr in ("atlas_node_selected","inventory_open","waystone_inserted","destroy_confirm_open"):
+        assert not d.available_nodes(frame,replace(data,**{attr:True}))
+    assert not d.available_nodes(frame,replace(data,activate_button_point=(.4,.6)))
+    assert not d.available_nodes(frame,replace(data,atlas_ui_open=False))
+    selected=replace(data,atlas_node_selected=True,inventory_open=True,waystone_slot_point=(.4,.5),
+                     activate_button_enabled=False)
+    assert d.empty_node(selected)
+    for attr in ("activate_button_enabled","waystone_inserted","destroy_confirm_open"):
+        assert not d.empty_node(replace(selected,**{attr:True}))
+
+
+def test_only_a_current_one_use_node_reference_can_move_the_cursor(monkeypatch,tmp_path):
+    from play_runtime import input_options as ctl
+    target=(71,72,73.)
+    monkeypatch.setattr(ctl,"game_identity",lambda:target)
+    monkeypatch.setattr(ctl.demo,"_foreground_game",lambda:target)
+    monkeypatch.setattr(ctl.demo,"_last_input_tick",lambda:11)
+    monkeypatch.setattr(ctl,"_stop_flags",lambda:())
+    token="e"*32
+    flow=dict(target=target,step="inspect_atlas",until=time.monotonic()+15,tick=11,nodes={token:(440,201)})
+    page=SimpleNamespace(_closing=False,_job=None,_recording=False,root=tmp_path,_demo_flow=flow,
+                         block_play=lambda:False,_launch=Mock(),_cancel=Mock(),_reset_cancel=Mock(),
+                         _consume_mcp_request=Mock(return_value=True))
+    args=dict(step="point_node",confirmed=True,issued_at=time.time(),request_id="b"*32)
+    def request(payload):
+        return ctl.request(page,payload,demonstration=True,device=True)
+    for payload in (args,dict(args,choice="1"*32),dict(args,choice=token,x=9),dict(args,choice=[200,40]),
+                    dict(args,step="select_node"),dict(args,step="activate",choice=token)):
+        assert "error" in request(payload)
+    page._launch.assert_not_called()
+    assert request(dict(args,choice=token))["accepted"]
+    assert page._demo_flow is None
+    assert "error" in request(dict(args,choice=token,request_id="a"*32))
+    page._launch.assert_called_once()
+
+
+def test_node_preview_requires_repeated_observations_and_no_activation(monkeypatch,tmp_path):
+    from play_runtime import guide_demonstrations as d
+    from play_runtime.vision_atlas_mapping import AtlasObservation
+    tracker=Mock(instance_key="HideoutTest:1")
+    tracker.poll.return_value=("hideout",False)
+    target=(1,2,3.)
+    point=(400,186)
+    raw=np.zeros((576,960,3),np.uint8)
+    rect=(0,0,960,576)
+    monkeypatch.setattr(d.session,"_build_zone_tracker",lambda **kw:tracker)
+    monkeypatch.setattr(d.demo,"_last_input_tick",lambda:12)
+    monkeypatch.setattr(d.game_frames,"current_client_frame",lambda **kw:(raw,rect,time.monotonic()))
+    monkeypatch.setattr(d.game_frames,"_cursor",lambda:point)
+    reader=Mock()
+    monkeypatch.setattr(d.scene,"Reader",lambda:reader)
+    monkeypatch.setattr(d,"confirm_atlas",lambda *a,**kw:True)
+    monkeypatch.setattr(d,"available_nodes",lambda *a,**kw:(point,))
+    response=AtlasObservation("hideout",atlas_ui_open=True,atlas_node_selected=True,
+                              activate_button_enabled=False,waystone_slot_point=(.4,.5))
+    after=Mock(return_value=response)
+    monkeypatch.setattr(d,"atlas_observation",after)
+    prev=dict(step="point_node",target=target,until=time.monotonic()+60,tick=12,zone=tracker.instance_key,
+              config="safe",point=point,cursor=point,anchor=point,rect=rect,series="f"*32,titles=[],
+              node_view=d.scene.Scene("atlas",frame=raw))
+    send=Mock(return_value=dict(button="left",ctrl=False,holdMs=40,clicks=1,releasedAtTick=1099))
+    report=d.record("select_node",tmp_path/("a"*32),prev,None,target,rect,"safe",lambda:None,send)
+    send.assert_called_once()
+    assert send.call_args.args[0]=="click" and report[1]["outcome"]=="node_selected"
+    assert after.call_count>=5
+    send.reset_mock()
+    monkeypatch.setattr(d,"available_nodes",lambda *a,**kw:())
+    with pytest.raises(RuntimeError):
+        d.record("select_node",tmp_path/("b"*32),prev,None,target,rect,"safe",lambda:None,send)
+    send.assert_not_called()
 
 
 def test_device_must_have_centered_exact_caption_without_a_portal(monkeypatch):

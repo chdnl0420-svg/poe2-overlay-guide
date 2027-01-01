@@ -1,5 +1,6 @@
 import hashlib
 import time
+import uuid
 from dataclasses import replace
 
 import cv2
@@ -45,7 +46,8 @@ def follows(step, previous, target, tick):
     if step in ("point_stash","inspect_stash","point_device","inspect_atlas","observe_supply"):
         return True
     required = {"open_stash": "point_stash", "point_close": "inspect_stash", "close_stash": "point_close",
-                "open_device":"point_device","point_atlas_close":"inspect_atlas","close_atlas":"point_atlas_close"}
+                "open_device":"point_device","point_atlas_close":"inspect_atlas","close_atlas":"point_atlas_close",
+                "point_node":"inspect_atlas","select_node":"point_node"}
     return bool(previous and step in required and previous["step"] == required[step]
                 and previous["target"] == target and previous["tick"] == tick
                 and previous["until"] > time.monotonic())
@@ -122,19 +124,44 @@ def same_titles(raw, titles, *, atlas):
     return True
 
 
-def confirm_atlas(raw,small,*,titles=None):
+def empty_node(atlas):
+    return bool(atlas.atlas_ui_open and atlas.atlas_node_selected and atlas.inventory_open
+                and atlas.waystone_slot_point and not atlas.waystone_inserted and not atlas.destroy_confirm_open
+                and not atlas.activate_button_enabled and not atlas.activate_button_point)
+
+
+def available_nodes(small,atlas,*,inventory_left=615):
+    if (not atlas.atlas_ui_open or atlas.atlas_node_selected or atlas.waystone_inserted or atlas.inventory_open
+            or atlas.destroy_confirm_open or atlas.activate_button_point or not scene.atlas_content_visible(small)):
+        return ()
+    targets=tuple(scene.Target("node",scene._pixel((n.x,n.y))) for n in atlas.atlas_nodes
+                  if n.reachable and not n.completed and .12<n.y<.79)
+    view=scene.Scene("atlas",targets,signals=("atlas",),frame=small,inventory_left=inventory_left)
+    return tuple(a.point for a in scene.guided_options(view,()) if a.kind=="click" and a.label=="node"
+                 and (a.point[0]>=.40*960 or a.point[1]<.40*576))
+
+
+def atlas_observation(small):
+    return scene.build_atlas_observation_from_frame(small,zone_kind="hideout")
+
+
+def confirm_atlas(raw,small,*,titles=None,allow_selected=False):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_atlas_top_chrome
     point = atlas_close(small)
     if (not point or not _detect_atlas_top_chrome(small,576,960)
             or not scene.panels._is_red_close_at(small,*point,min_y=6)
             or scene._confirmation_visible(small) or session._score_frame_safety(small)
-            or demo._pause_menu(small) or scene._is_inventory_panel_open(small)):
+            or demo._pause_menu(small)):
+        return False
+    selected=scene._is_inventory_panel_open(small)
+    if selected and (not allow_selected or not empty_node(atlas_observation(small))):
         return False
     if titles:
         return same_titles(raw,titles,atlas=True)
     headers=detect_ui_headers(raw)
-    if headers.visible_panels!={"world"} or headers.scores.get("world",0.)<.8:
+    expected=({"world"},{"world","inventory"}) if selected else ({"world"},)
+    if headers.visible_panels not in expected or headers.scores.get("world",0.)<.8:
         return False
     h,w=raw.shape[:2]
     x,y,width,height=headers.boxes["world"]
@@ -146,14 +173,28 @@ def confirm_atlas(raw,small,*,titles=None):
     return True
 
 
-def observed(reader, raw, stamp, close, *, titles=None, device=False, reference=None):
+def node_view(raw,small,reference,titles):
+    if not reference or not confirm_atlas(raw,small,titles=titles):
+        raise RuntimeError("선택 전 세계 지도 제목을 확인하지 못했습니다.")
+    points=available_nodes(small,atlas_observation(small),inventory_left=scene.inventory_boundary(
+        raw.shape[1],raw.shape[0]))
+    matching=[p for p in points if max(abs(x-y) for x,y in zip(reference,p))<=1]
+    if len(matching)!=1:
+        raise RuntimeError("확인한 지도 지점이 이동했거나 가려졌습니다.")
+    view=scene.Scene("atlas",(scene.Target("node",reference),),frame=small,signals=("atlas",))
+    return view,scene.Option("click",point=reference,label="node")
+
+
+def observed(reader, raw, stamp, close, *, titles=None, device=False, reference=None, node=False):
     small = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
     if session._score_frame_safety(small) or demo._pause_menu(small) or scene._confirmation_visible(small):
         raise RuntimeError("다른 창이 열려 시연을 멈췄습니다.")
     reader.bind(small, raw, stamp)
+    if node:
+        return node_view(raw,small,reference,titles)
     if close and device:
         point=atlas_close(small,reference)
-        if not point or not confirm_atlas(raw,small,titles=titles):
+        if not point or not confirm_atlas(raw,small,titles=titles,allow_selected=True):
             raise RuntimeError("세계 지도 제목과 닫기 표시가 일치하지 않습니다.")
         view=scene.Scene("atlas",(scene.Target("close",point),),frame=small,signals=("atlas",))
         label="close"
@@ -281,27 +322,28 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     if step in guide_control.WALK_STEPS:
         return record_walk(step,folder,zone,walk_key,capture,send,check,target=target)
     device = step in guide_control.DEVICE_STEPS
+    node = step in ("point_node","select_node")
     inspecting = step in ("inspect_stash","inspect_atlas")
-    aim = step in ("point_stash","point_close","point_device","point_atlas_close")
+    aim = step in ("point_stash","point_close","point_device","point_atlas_close","point_node")
     close = inspecting or step in ("point_close","close_stash","point_atlas_close","close_atlas")
     confirm = confirm_atlas if device else confirm_open
     titles = []
     reader = scene.Reader()
     try:
-        if device and not close:
+        if device and not close and not node:
             from .vision_nameplates import LabelBank
             reader.device_appearance = LabelBank.load(folder.parent.parent)
         reader.warmup()
         first = capture()
-        reference = previous["anchor"] if device and close and not inspecting else None
-        view, action = observed(reader,*first[:2],close,device=device,reference=reference)
+        reference = previous["anchor"] if node or (device and close and not inspecting) else None
+        view, action = observed(reader,*first[:2],close,device=device,reference=reference,node=node)
         point = round(action.point[0]*rect[2]/960),round(action.point[1]*rect[3]/576)
         if not aim and not inspecting and (point != previous["point"] or first[2] != point):
             raise RuntimeError("확인한 시연 표지 또는 커서가 이동했습니다.")
         before = save_observation(folder, "before", *first)
         current = capture()
-        latest, choice = observed(reader,*current[:2],close,titles=titles,device=device,reference=action.point)
-        stable = (scene.stable_target_patch(view,latest,action.point) if close
+        latest, choice = observed(reader,*current[:2],close,titles=titles,device=device,reference=action.point,node=node)
+        stable = (scene.stable_target_patch(view,latest,action.point) if close or node
                   else matching_label(first[0],current[0],action.point))
         if action != choice or current[2] != first[2] or not first[1] < current[1] or not stable:
             raise RuntimeError("시연 표지가 달라졌습니다.")
@@ -311,18 +353,31 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     current = capture()
     if current[2] != verified[2] or not 0 < current[1] - verified[1] <= .55:
         raise RuntimeError("입력 직전 화면 시각 또는 커서가 바뀌었습니다.")
-    if close:
+    if node:
+        small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
+        live,_ = node_view(current[0],small,action.point,previous["titles"])
+        if (current[2]!=previous["cursor"] or not scene.stable_target_patch(latest,live,action.point)
+                or not scene.stable_target_patch(previous["node_view"],live,action.point)):
+            raise RuntimeError("시연 전 지도 지점이나 커서가 바뀌었습니다.")
+    elif close:
         small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
         current_close = atlas_close(small,action.point) if device else scene._stash_close(small)
-        if not confirm(current[0],small,titles=titles) or current_close != action.point:
+        matches=confirm_atlas(current[0],small,titles=titles,allow_selected=True) if device else confirm(current[0],small,titles=titles)
+        if not matches or current_close != action.point:
             raise RuntimeError("닫기 직전 화면을 확인할 수 없습니다.")
         if inspecting:
             check()
             flow = dict(step=step,target=target,rect=rect,point=point,zone=zone,series=folder.name,config=signature,
                         tick=demo._last_input_tick(),until=time.monotonic()+60.,titles=titles,cursor=current[2],
                         anchor=action.point)
+            result=dict(state="observed",message="시연 화면 확인 완료",series=folder.name,outcome="no_input")
+            if device:
+                points=available_nodes(small,atlas_observation(small),inventory_left=scene.inventory_boundary(rect[2],rect[3]))
+                flow["nodes"]={uuid.uuid4().hex:p for p in points}
+                flow["node_view"]=replace(latest,frame=small)
+                result["nodes"]=flow["nodes"]
             check()
-            return flow,dict(state="observed",message="시연 화면 확인 완료",series=folder.name,outcome="no_input")
+            return flow,result
         if (current[2] != previous["cursor"] or point != previous["point"] or len(previous["titles"])!=(1 if device else 2)
                 or [area for area,_ in titles] != [area for area,_ in previous["titles"]]
                 or not same_titles(current[0],previous["titles"],atlas=device)):
@@ -361,13 +416,17 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
             item["outcome"] = "pointed"
             break
         result = cv2.resize(after[0],(960,576),interpolation=cv2.INTER_AREA)
-        matches = (input_options.can_open(after[0]) and not scene.paired_storage_panels(result)
-                   if close else confirm(after[0],result))
-        if matches and device and not close:
+        if node:
+            matches=(empty_node(atlas_observation(result)) and
+                     confirm_atlas(after[0],result,titles=titles,allow_selected=True))
+        else:
+            matches = (input_options.can_open(after[0]) and not scene.paired_storage_panels(result)
+                       if close else confirm(after[0],result))
+        if matches and device and not close and not node:
             matches = scene.atlas_content_visible(result)
         consecutive = consecutive+1 if matches else 0
         if consecutive >= 2:
-            item["outcome"] = "closed" if close else ("atlas" if device else "personal_stash")
+            item["outcome"] = "node_selected" if node else "closed" if close else ("atlas" if device else "personal_stash")
             break
         if time.monotonic() - item["completed"] >= 2.8:
             break
@@ -379,4 +438,6 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         raise RuntimeError("결과가 미확정인 시연은 학습에서 제외했습니다.")
     flow = dict(step=step, target=target, rect=rect, point=point, zone=zone, series=series, config=signature,
                 tick=demo._last_input_tick(), until=time.monotonic()+120.,titles=titles,cursor=after[2],anchor=action.point)
+    if node and aim:
+        flow["node_view"]=live
     return flow, dict(state="recorded", message="가이드 시연 녹화 완료", series=series, outcome=item["outcome"])

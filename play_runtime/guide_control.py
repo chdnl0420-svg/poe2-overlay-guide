@@ -9,7 +9,7 @@ from .state import read
 WASD_STEPS = ("focus", "open", "input", "selector", "point_wasd", "check_wasd", "wasd", "apply", "close", "restore_selector", "restore_mouse")
 DEMO_STEPS = ("point_stash", "open_stash", "inspect_stash", "point_close", "close_stash","observe_supply")
 WALK_STEPS = ("move_up", "move_down", "move_left", "move_right")
-DEVICE_STEPS = ("point_device","open_device","inspect_atlas","point_atlas_close","close_atlas")
+DEVICE_STEPS = ("point_device","open_device","inspect_atlas","point_atlas_close","close_atlas","point_node","select_node")
 INPUT_STEPS = {"configure_wasd": WASD_STEPS, "record_stash_demo": DEMO_STEPS,
                "record_device_demo": DEVICE_STEPS, "record_hub_move": WALK_STEPS}
 ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd", "review_guide_policy",
@@ -20,6 +20,11 @@ ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configu
 ARGS_ACTIONS = (*INPUT_STEPS, "start_vision_practice", "stop_learning", "review_guide_policy",
                 "start_recording", "stop_recording",
                 "get_pending_exalted_observations", "confirm_exalted_change")
+
+
+def valid_node_reference(args):
+    return bool(isinstance(args,dict) and args.get("step")=="point_node"
+                and isinstance(args.get("choice"),str) and re.fullmatch(r"[0-9a-f]{32}",args["choice"]))
 
 
 def valid_review(args, *, internal=False):

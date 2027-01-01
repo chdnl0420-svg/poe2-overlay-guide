@@ -76,7 +76,12 @@ def _stop_flags():
 def request(page, args, *, demonstration=False, walking=False, device=False):
     baseline = demo._flags(_stop_flags())
     tick = demo._last_input_tick()
-    if not isinstance(args, dict) or set(args) != {"confirmed", "request_id", "issued_at", "step"}:
+    fields = {"confirmed", "request_id", "issued_at", "step"}
+    if demonstration and device and isinstance(args,dict) and args.get("step")=="point_node":
+        if not guide_control.valid_node_reference(args):
+            return {"error": "지도에서 확인한 선택 번호가 필요합니다."}
+        fields.add("choice")
+    if not isinstance(args, dict) or set(args) != fields:
         return {"error": "잘못된 옵션 변경 요청입니다."}
     rid, issued, step = args["request_id"], args["issued_at"], args["step"]
     steps = guide_control.DEMO_STEPS if demonstration else guide_control.WASD_STEPS
@@ -104,6 +109,13 @@ def request(page, args, *, demonstration=False, walking=False, device=False):
             return {"error": "게임 창, 사용자 입력 또는 직전 시연 단계를 확인할 수 없습니다."}
         if not walking and not follows(step, previous, target, tick):
             return {"error": "같은 게임에서 진행한 직전 시연만 이어갈 수 있습니다."}
+        if step=="point_node":
+            point = previous.get("nodes",{}).get(args["choice"])
+            if not point:
+                return {"error": "유효한 지도 지점이 아닙니다."}
+            previous = dict(previous,anchor=point)
+        if step in ("point_node","select_node"):
+            page._demo_flow = None
         if step in ("inspect_stash","point_stash","inspect_atlas","point_device","observe_supply") or walking:
             page._demo_flow = None
         page._reset_cancel()

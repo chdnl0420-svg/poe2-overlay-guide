@@ -76,6 +76,7 @@ def proof(folder,expected):
     return _input(row,tuple(digests),frames[1],frames[2])
 
 _MARKERS={"open_stash":("point_stash","personal_stash"), "close_stash":("point_close","closed"),
+          "select_node":("point_node","node_selected"),
           "open_device":("point_device","atlas"), "close_atlas":("point_atlas_close","closed")}
 
 
@@ -147,6 +148,9 @@ def credited_rows(rows):
             previous=row
             if row["source"]!="hideout":
                 path.clear()
+                if (row.get("node_preview") and row["source"]==row["destination"]=="atlas"
+                        and row["raw_score"]>0):
+                    result[row["key"]]=row["raw_score"]
             elif row["step"].startswith("move_") and row["destination"]=="hideout":
                 path.move(row["zone"],row["before"],row["after"],row["shift"],row["key"])
             elif row.get("target"):
@@ -211,7 +215,16 @@ def measure(event,reader,net,progress):
         title="atlas" if key in ("open_device","close_atlas") else "stash"
         opening=key.startswith("open_")
         label=key[5:] if opening else "close"
-        if opening:
+        if key=="select_node":
+            from play_runtime import guide_demonstrations as guide
+            label="node"
+            if ((source,dest)!=("atlas","atlas") or not _confirmed(event.frame,first,source)
+                    or not guide.empty_node(guide.atlas_observation(last))
+                    or not guide.confirm_atlas(event.after,last,allow_selected=True)):
+                raise ValueError("unverified node preview")
+            guide.node_view(event.frame,first,point,[])
+            result["node_preview"]=True
+        elif opening:
             if (source,dest)!=("hideout",title) or not _confirmed(event.after,last,dest):
                 raise ValueError("unverified panel arrival")
         elif (source,dest)!=(title,"hideout") or not _confirmed(event.frame,first,source):
