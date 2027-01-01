@@ -38,7 +38,7 @@ def verify_request(directory,fingerprint):
 
 
 def _identity(fingerprint):
-    return hashlib.sha256(("guide-offline-v7/"+fingerprint).encode()).hexdigest()
+    return hashlib.sha256(("guide-offline-v8/"+fingerprint).encode()).hexdigest()
 
 
 def register_request(root,study,fingerprint):
@@ -78,6 +78,11 @@ def valid_pass(root,report):
               for episode in approved["episodes"] if episode["split"]=="validation"
               for receipt in episode["records"] if not receipt["step"].startswith("point_")}
         required={case["id"] for case in controls}|held
+        sampled=item.get("simulation",{})
+        if not (sampled.get("counts")==dict.fromkeys(required,_REPEAT_COUNT)
+                and sampled.get("passed")==sampled.get("tested")==len(required)*_REPEAT_COUNT
+                and sampled.get("repeats")==_REPEAT_COUNT):
+            return False
         return bool(approved["policy"]==baseline and item["reward"]==approved["reward"] and held
                     and item["held_passed"]==item["held_total"]==len(held)
                     and item["archive_passed"]==item["archive_total"]==len(controls)
@@ -116,6 +121,38 @@ def evaluate(model,trials,cancel=None):
     if not cases:
         raise ValueError("empty evaluation")
     return dict(tested=len(cases),failed=[k for k,v in cases.items() if not v["correct"]],cases=cases)
+
+
+_REPEAT_COUNT=100
+_REPLAY_SEED=20270101
+
+
+def simulate_choices(model,trials,cancel):
+    counts={}
+    for case in trials:
+        tag=case["id"]
+        if tag in counts:
+            raise ValueError("repeated trial identifier")
+        correct=0
+        for _ in range(_REPEAT_COUNT):
+            if cancel.is_set():
+                raise InterruptedError
+            chosen=model.choose(case["state"],case["options"])
+            if not 0<=chosen<len(case["options"]):
+                raise ValueError("invalid choice")
+            correct+=int((chosen==case["target"])!=case["avoid"])
+        counts[tag]=correct
+    return dict(tested=len(counts)*_REPEAT_COUNT,passed=sum(counts.values()),
+                counts=counts,repeats=_REPEAT_COUNT)
+
+
+def _rank(item):
+    sim=item.get("simulation",{})
+    return len(item["failed"]),sim.get("tested",0)-sim.get("passed",0)
+
+
+def _complete(item):
+    return _rank(item)==(0,0)
 
 
 def _stored_result(root,item):
@@ -160,12 +197,12 @@ def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifa
                and ("error" in item or not require_artifact or "artifact" in item)
                and _stored_result(path.parent,item)]
         intact=[item for item in valid if "error" not in item]
-        best=min((item for item in intact if eligible(item)),key=lambda item:len(item["failed"]),default=None)
+        best=min((item for item in intact if eligible(item)),key=_rank,default=None)
         if data["attempts"]!=valid or data["best"]!=best:
             data.update(attempts=valid,best=best,stage="running")
         elif (data["stage"] in ("review_passed","needs_evidence") and best and
-              (not best["failed"] or {x["method"] for x in intact}==set(methods))):
-            if (data["stage"]=="review_passed")!=bool(not best["failed"]):
+              (_complete(best) or {x["method"] for x in intact}==set(methods))):
+            if (data["stage"]=="review_passed")!=_complete(best):
                 raise ValueError("inconsistent saved verdict")
             if publish:
                 publish(summary(data))
@@ -173,7 +210,7 @@ def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifa
     done={v["method"] for v in data["attempts"] if "error" not in v}
     pending_errors={x["method"] for x in data["attempts"] if "error" in x}-done
     for name in methods:
-        if data["best"] and not data["best"]["failed"] and not pending_errors:
+        if data["best"] and _complete(data["best"]) and not pending_errors:
             break
         if name in done:
             continue
@@ -204,7 +241,7 @@ def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifa
             pending_errors.discard(name)
         data["attempts"].append(result)
         best=data["best"]
-        if eligible(result) and (best is None or len(result["failed"])<len(best["failed"])):
+        if eligible(result) and (best is None or _rank(result)<_rank(best)):
             data["best"]=result
         save()
     if cancel.is_set():
@@ -212,7 +249,7 @@ def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifa
     elif not data["best"] or pending_errors:
         stage="incomplete"
     else:
-        stage="needs_evidence" if data["best"]["failed"] else "review_passed"
+        stage="review_passed" if _complete(data["best"]) else "needs_evidence"
     data.update(stage=stage,step="",updated=time.time())
     save()
     return data
@@ -250,6 +287,31 @@ def fit_preferences(samples,credit,cancel):
     return weights
 
 
+def train_choices(model,samples,credit,cancel):
+    if any(row.get("split")!="training" for row,*_ in samples):
+        raise ValueError("choice learning requires training evidence only")
+    examples=[(state,options,info["index"],credit[info["key"]])
+              for info,state,options,_ in samples if info["key"] in credit]
+    norm=sum(abs(value) for _,_,_,value in examples)
+    if not norm or not np.isfinite(norm) or any(not 0<=i<len(m) for _,m,i,_ in examples):
+        raise ValueError("missing observed choice or outcome")
+    model.begin_guided_replay()
+    start=model.weights.copy()
+    hidden=model._hidden(np.stack([x for x,_,_,_ in examples]),model.encoder)
+    for _ in range(96):
+        if cancel.is_set():
+            raise InterruptedError
+        corrections=[]
+        for state,options,index,score in examples:
+            prob=model.probabilities(state,options)
+            corrections.append((options[index]-prob@options)*score)
+        direction=hidden.T@np.stack(corrections)/norm
+        model.weights+=.03*(direction-.01*(model.weights-start))
+        model.updates+=1
+    model.slow_weights[:]=model.weights
+    model.slow_encoder[:]=model.encoder
+
+
 class PreferenceModel:
     def __init__(self,weights):
         self.weights=weights
@@ -281,6 +343,7 @@ def diagnose(cases,support):
         count=sum(name==label for name in support.values())
         task=("verify_counterexamples" if reason=="incorrect_target" else
               "missing_outcome" if not count else
+              "unstable" if reason=="unstable" else
               "distinguish_choices" if reason in ("tie","same_label") else "compare_outcomes")
         item=groups.setdefault((label,task),dict(label=label,next=task,support=count,failures=0))
         item["failures"]+=1
@@ -290,23 +353,26 @@ def diagnose(cases,support):
 def review_notice(report):
     names=dict(stone="경로석",node="지도 지점",device="지도 장치",stash="보관함",waypoint="거점",
                close="창 닫기",activate="지도 활성화",ring="포탈")
-    tasks=dict(verify_counterexamples="오인 대조",missing_outcome="성공 자료 부족",
+    tasks=dict(verify_counterexamples="오인 대조",missing_outcome="성공 자료 부족",unstable="반복 오답",
                distinguish_choices="동일 유형 구분",compare_outcomes="결과 비교")
     work=report.get("work")
-    items=[]
+    items={}
     if isinstance(work,list):
         for row in work:
             if isinstance(row,dict):
                 label=names.get(str(row.get("label")),"행동")
                 task=tasks.get(str(row.get("next")),"재검사")
-                items.append(f"{label} {task}")
+                if label not in items or row.get("next")!="unstable":
+                    items[label]=task
     title=(f"실전 후보   저장 화면 {report.get('archive_passed',0)}/{report.get('archive_total',0)}  "
-           f"별도 시험 {report.get('held_passed',0)}/{report.get('held_total',0)}  "
-           f"미통과 {report.get('remaining',0)}건")
+           f"별도 시험 {report.get('held_passed',0)}/{report.get('held_total',0)}")
     diagnostic=report.get("diagnostic")
+    sim=report.get("simulation")
+    if isinstance(sim,dict) and sim.get("tested"):
+        title+=f"   반복 정답 {sim.get('passed',0)}/{sim['tested']}"
     if isinstance(diagnostic,dict) and diagnostic.get("tested"):
         title+=f"   진단 전용 {diagnostic.get('passed',0)}/{diagnostic['tested']}"
-    return title+("\n"+", ".join(items) if items else "")
+    return title+("\n"+", ".join(f"{key} {value}" for key,value in items.items()) if items else "")
 
 
 def summary(data):
@@ -327,14 +393,22 @@ def summary(data):
         category=tag.split("/")[1] if "/" in tag else "other"
         key=category+"/"+reason
         issues[key]=issues.get(key,0)+1
-    verified=data["stage"]=="review_passed" and not missing and tested>0 and best.get("artifact")=="candidate/score_policy_v1.npz"
+    sim=best.get("simulation",{})
+    unstable=[tag for tag,passed in sim.get("counts",{}).items() if passed<_REPEAT_COUNT]
+    details=dict(best.get("cases",{}))
+    for tag in unstable:
+        if tag in details and details[tag]["correct"]:
+            details[tag]=dict(details[tag],correct=False,reason="unstable")
+    verified=(data["stage"]=="review_passed" and not missing and not unstable and tested>0
+              and sim.get("tested")==sim.get("passed")==_REPEAT_COUNT*tested
+              and best.get("artifact")=="candidate/score_policy_v1.npz")
     coverage={k:v for item in data["attempts"] for k,v in item.get("support",{}).items()}
     return dict(stage=data["stage"],identity=data["identity"],attempts=len(data["attempts"]),
-                issues=issues,work=diagnose(best.get("cases",{}),coverage),method=best.get("method",""),
-                diagnostic=separate,
+                issues=issues,work=diagnose(details,coverage),method=best.get("method",""),
+                diagnostic=separate,simulation=sim,unstable=unstable,
                 verified_policy=best["model"] if verified else None,
                 verified_reward=best.get("reward") if verified else None,
-                tested=tested,passed=tested-len(missing),remaining=len(missing),activated=False,
+                tested=tested,passed=tested-len(missing),remaining=len(set(missing)|set(unstable)),activated=False,
                 failed=missing,step=data.get("step",""),updated=data.get("updated"),
                 archive_total=best.get("archive_total",0),held_total=best.get("held_total",0),
                 archive_passed=best.get("archive_passed",0),held_passed=best.get("held_passed",0),
@@ -495,7 +569,7 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
         seen.add(plan["checksums"][file])
     methods={"baseline":("baseline",files[0])}
     methods.update({f"{method}-{k}":(method,file) for k,file in enumerate(files,1)
-                    for method in ("feedback","preference")})
+                    for method in ("feedback","choices","preference")})
     identity=_identity(fingerprint)
     datasets={}
     def attempt(name,folder):
@@ -521,6 +595,17 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
             result=verified.train_copy(training,tests,checkpoint,folder,16,expected=expected,cancel=cancel)
             model=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)
             digest=result["sha256"]
+        elif method=="choices":
+            with verified.open_shared(checkpoint) as stream:
+                if hashlib.file_digest(stream,"sha256").hexdigest()!=expected:
+                    raise ValueError("checkpoint changed")
+                stream.seek(0)
+                candidate=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,
+                                      group_by=pure_action_groups,checkpoint_stream=stream)
+            train_choices(candidate,training,verified.credited_rows([s[0] for s in training]),cancel)
+            candidate.save()
+            digest=candidate.last_saved_sha256
+            model=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)
         else:
             credit=verified.credited_rows([s[0] for s in training])
             weights=fit_preferences(training,credit,cancel)
@@ -531,7 +616,11 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
             with np.load(io.BytesIO(data),allow_pickle=False) as saved:
                 model=PreferenceModel(saved["weights"])
             digest=hashlib.sha256(data).hexdigest()
-        verdict=evaluate(model,controls+_observation_trials(tests),cancel)
+        trials=controls+_observation_trials(tests)
+        verdict=evaluate(model,trials,cancel)
+        if method!="preference":
+            model.rng=np.random.default_rng(_REPLAY_SEED)
+            verdict["simulation"]=simulate_choices(model,trials,cancel)
         rows=[item[0] for item in training]
         verdict["support"]=_coverage(rows,verified.credited_rows(rows)) if method!="baseline" else {}
         verdict.update(model=digest,source=file,archive_total=len(controls),held_total=len(tests))

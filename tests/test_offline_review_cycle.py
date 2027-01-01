@@ -204,6 +204,7 @@ def test_only_a_complete_reproducible_score_policy_can_pass_the_gate(tmp_path,mo
         (path/artifact).write_bytes(b"policy")
         return dict(tested=2,archive_total=1,archive_passed=1,held_total=1,held_passed=1,
                     cases={"archive/device/y":{"correct":True},"held/open_device/x":{"correct":True}},
+                    simulation=dict(tested=200,passed=200,repeats=100,counts={"archive/device/y":100,"held/open_device/x":100}),
                     failed=[],artifact=artifact,source="check.json",reward="b"*64,
                     model=hashlib.sha256(b"policy").hexdigest())
     result=review.run_cycle(root/"offline_reviews",review._identity(fp),["feedback-1"],attempt,Event())
@@ -287,3 +288,50 @@ def test_a_perfect_diagnostic_never_hides_a_policy_failure_or_ends_policy_review
     assert report["passed"]==2 and report["diagnostic"]["passed"]==3 and not report["verified_policy"]
     notice=review_notice(report)
     assert "진단" in notice and "3/3" in notice and "실전 후보" in notice
+
+
+def test_perfect_top_choice_but_repeated_wrong_input_never_unlocks_or_skips_next_candidate(tmp_path):
+    from play_runtime.offline_review import evaluate,simulate_choices,run_cycle,summary
+    class Model:
+        def __init__(self,stable):
+            self.i=0
+            self.stable=stable
+        def probabilities(self,x,actions):
+            return np.array([.9,.1])
+        def choose(self,x,actions):
+            self.i+=1
+            return int(not self.stable and self.i%10==0)
+    tests=[dict(id="archive/stash/x",target=1,avoid=True,state=np.zeros(2),
+                labels=["wait","stash"],options=np.eye(2))]
+    def attempt(name,folder):
+        model=Model(name=="stable")
+        score=evaluate(model,tests)
+        assert not score["failed"]
+        score["simulation"]=simulate_choices(model,tests,Event())
+        return score
+    result=run_cycle(tmp_path,"a"*64,["variable","stable"],attempt,Event())
+    assert result["attempts"][0]["simulation"]["passed"]==90
+    assert len(result["attempts"])==2 and result["best"]["method"]=="stable"
+    assert summary(result)["simulation"]["passed"]==100
+    failed=run_cycle(tmp_path,"b"*64,["variable"],attempt,Event())
+    assert failed["stage"]=="needs_evidence" and not failed["activated"]
+    assert summary(failed)["passed"]==1 and summary(failed)["remaining"]==1
+
+
+def test_verified_choice_training_tracks_outcomes_and_preserves_encoder(tmp_path):
+    from play_runtime.offline_review import train_choices
+    from play_runtime.vision_score_policy import ScorePolicy
+    x=np.ones(4,np.float32)
+    options=np.eye(3,dtype=np.float32)
+    model=ScorePolicy(tmp_path,4,3,seed=3,hidden_dim=6)
+    encoder=model.encoder.copy()
+    for idx in (1,2):
+        row=dict(key="receipt",split="training",index=idx)
+        train_choices(model,[(row,x,options,options[idx])],{"receipt":1.},Event())
+        assert model.probabilities(x,options).argmax()==idx
+        assert np.array_equal(encoder,model.encoder)
+    model.save()
+    restored=ScorePolicy(tmp_path,4,3,seed=3,hidden_dim=6)
+    assert restored.probabilities(x,options).argmax()==2
+    with pytest.raises(ValueError):
+        train_choices(model,[(dict(row,split="validation"),x,options,options[2])],{"receipt":1.},Event())
