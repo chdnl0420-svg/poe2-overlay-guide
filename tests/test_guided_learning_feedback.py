@@ -603,6 +603,40 @@ def test_verified_current_waystone_clears_shortage_without_creating_supply_credi
         run.close()
 
 
+@pytest.mark.parametrize("repeated,personal,paid",[(False,True,False),(True,False,False),(True,True,True)])
+def test_stalled_panel_uses_measured_elapsed_time_not_a_conflicting_prediction(tmp_path,monkeypatch,repeated,personal,paid):
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_score_run import ScoreRun
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path)
+    run.policy.choose=lambda state,m,**kw:len(m)-1
+    run.policy.choice_head=SimpleNamespace(version=2)
+    run.policy.update=Mock()
+    run._queue_audit=lambda *args:None
+    run._maybe_hot_reload_reward_net=lambda:None
+    run.reward_net=SimpleNamespace(predict=lambda *a:(-9.,.1,np.zeros(64,np.float32)))
+    zone=run.book.private_hub="HideoutTrial:1"
+    run._panel_context=(zone,run.book.cycles)
+    if repeated:
+        run._unproductive_panels.add((zone,"stash"))
+    f=np.zeros((576,960,3),np.uint8)
+    try:
+        goal=sc.Scene("hideout",(sc.Target("stash",(382,201)),),inventory_closed=True)
+        picked=run.offer(f,captured=1.,zone=zone,kind="hideout",scene=goal)
+        run.ack(picked,True,1.05)
+        after=f.copy()
+        after[0,0]=1
+        monkeypatch.setattr(sc,"personal_stash_visible",lambda a:personal and bool(a[0,0,0]))
+        panel=sc.Scene("stash",signals=("personal",),frame=after)
+        run.offer(after,captured=2.25,zone=zone,kind="hideout",scene=panel)
+        assert run.policy.update.called==paid
+        assert run.last_rewards["reward_net"]==(-1.25 if paid else 0.)
+    finally:
+        run.policy.choice_head=None
+        run.close()
+
+
 def test_supply_fact_cannot_manufacture_a_delivery_or_repeat_rewards(tmp_path):
     from play_runtime.vision_expedition import Expedition
     book=Expedition(tmp_path)

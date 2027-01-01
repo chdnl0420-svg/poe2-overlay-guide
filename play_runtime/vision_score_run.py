@@ -1348,6 +1348,17 @@ class ScoreRun:
                         and previous.action.label=="close" and scene.screen=="hideout"):
                     rn_score = min(0.,rn_score)
             panel_evidence=""
+            if (conflict=="observed_outcome_conflict" and raw_prediction is not None
+                    and not terminal and not supply_received and not changed_tier
+                    and zone and previous.zone==zone and self._panel_context==(zone,self.book.cycles)
+                    and previous.screen=="hideout" and previous.action.kind=="click"
+                    and previous.observed_target and PANELS.get(previous.observed_target[0])==scene.screen
+                    and (zone,scene.screen) in self._unproductive_panels
+                    and not _in_forbidden_ui(scene.signals) and "non_personal_stash" not in scene.signals
+                    and "inventory_only" not in scene.signals and "covered" not in scene.signals
+                    and (scene.screen!="stash" or "personal" in scene.signals) and 0.<captured-self.ack_time<=2.8):
+                rn_score=0.
+                valid_score=True
             if valid_score and previous.screen=="field" and previous.zone==zone:
                 if deaths_n:
                     rn_score=min(DEATH_PENALTY,rn_score)
@@ -1380,7 +1391,7 @@ class ScoreRun:
                     before_frame,
                     frame,
                     rn_vec,
-                    raw_prediction if valid_score else 0.0,
+                    raw_prediction if valid_score and not conflict else 0.0,
                     float(rn_unc) if math.isfinite(rn_unc) else 1.0,
                     {
                         "session_id": self.session,
