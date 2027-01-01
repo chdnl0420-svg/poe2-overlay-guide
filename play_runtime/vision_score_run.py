@@ -165,6 +165,7 @@ class Offer:
     observed_target: tuple | None = None
     landmarks: tuple = ()
     transfer_points: tuple = ()
+    panel_checks: dict | None = None
 
 
 def _fallback_encode_96(frame):
@@ -1055,6 +1056,10 @@ class ScoreRun:
         resolving_late = self._awaiting_result is not None
         self._awaiting_result = None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
+        panel_checks=None
+        if scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals):
+            from .vision_score_scene import storage_diagnosis
+            panel_checks=storage_diagnosis(frame)
         landmarks = tuple((o.label,*o.point) for o in choices if o.kind=="click" and o.label in PANELS)
         zk = normalize_zone_kind(scene.screen)
         frame = private_observation(frame)
@@ -1279,6 +1284,7 @@ class ScoreRun:
                   if target.point == action.point and target.name == action.label), None),
             landmarks,
             transfer_points=tuple(scene.transfer_points),
+            panel_checks=panel_checks,
         )
         return self.proposal
 
@@ -1342,6 +1348,7 @@ class ScoreRun:
             device_tier=self.book.desired_tier,
             labels=offer.targets,
             signals=offer.signals,
+            panel_checks=offer.panel_checks,
             probability=round(offer.probability, 6),
             life=round(offer.life, 4),
             mana=round(offer.mana, 4),

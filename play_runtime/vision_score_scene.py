@@ -1698,6 +1698,24 @@ def stash_border_only(frame, close):
     return _stash_border(frame,close[0]+12,close[1])
 
 
+def storage_diagnosis(frame):
+    from . import demo_recording as demo
+    from .vision_atlas_mapping import _detect_inventory_panel_header
+    left=_stash_close(frame)
+    right=_close_button(frame,(929,23,953,54))
+    edges=np.diff(cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
+    rows=np.flatnonzero((np.abs(edges)>18).mean(axis=1)>.72)
+    limit=left[0]+12-16 if left else edges.shape[1]
+    outside=np.abs(edges[rows,limit:])>12
+    coverage=(outside.sum(axis=1)*100//max(1,outside.shape[1])).tolist()
+    return dict(left_x=int(left[0]) if left else 0,left_y=int(left[1]) if left else 0,
+                right_x=int(right[0]) if right else 0,edge_inside=bool(stash_border_only(frame,left)),
+                inventory=bool(_detect_inventory_panel_header(frame,576,960,client_y=True)),
+                chat_edge=bool(demo._chat(frame)),grid=bool(demo._stash_grid_explains_chat(frame)),
+                personal=bool(personal_stash_visible(frame)),rows=(rows[:12]+285).tolist(),
+                outside=coverage[:12],total=int(len(rows)))
+
+
 def _stash_glyphs(raw, x, y, width, height):
     h, w = raw.shape[:2]
     crop = raw[round(y * h / 1351):round((y + height) * h / 1351), round(x * w / 2560):round((x + width) * w / 2560)]

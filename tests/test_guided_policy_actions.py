@@ -83,6 +83,22 @@ def test_worker_rejection_records_known_reason_without_private_text():
     assert _rejection_code("worker_dispatch",{})=="worker_dispatch"
 
 
+def test_storage_conflict_proof_records_geometry_not_chat_pixels_or_ocr():
+    from play_runtime.vision_score_scene import storage_diagnosis
+    f=np.zeros((576,960,3),np.uint8)
+    f[29:42,288:301]=(10,10,180)
+    f[29:42,935:948]=(10,10,180)
+    f[402:404,14:304]=85
+    s=storage_diagnosis(f)
+    assert s["left_x"] and s["right_x"] and s["edge_inside"]
+    assert 401 in s["rows"] and s["chat_edge"]
+    f[440:443,14:348]=85
+    t=storage_diagnosis(f)
+    assert not t["edge_inside"] and 439 in t["rows"]
+    assert all(type(v) in (bool,int) or type(v) is list and len(v)<=12 and
+               all(type(n) is int for n in v) for v in t.values())
+
+
 def test_ui_interaction_consumes_fresh_post_preflight_evidence_for_every_send():
     from play_runtime.vision_session import _command_observation,_guided_recheck
     from unittest.mock import Mock
