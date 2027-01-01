@@ -47,6 +47,7 @@ class Scene:
     frame: object = field(default=None,repr=False,compare=False)
     inventory_left: int = 615
     transfer_points: tuple = ()
+    header_point: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -687,6 +688,13 @@ def _covered_world(frame):
 
 def guided_options(scene, bound, *, atlas_bound=False):
     wait = Option("wait")
+    if (scene is not None and scene.screen=="stash" and scene.header_point
+            and set(scene.signals)=={"covered","chat_open"} and scene.frame is not None
+            and not _confirmation_visible(scene.frame)):
+        x,y=scene.header_point
+        if (754<=x<856 and 21<=y<53 and _close_button(scene.frame,(929,23,953,54))
+                and is_safe_grid_point(x,y)):
+            return [wait,Option("hover",point=scene.header_point,label="unread")]
     if (scene is None or scene.screen not in _ALLOWED or not _BLOCKED_SIGNALS.isdisjoint(scene.signals)
             or _confirmation_visible(scene.frame)):
         return [wait]
@@ -2685,7 +2693,11 @@ class Reader:
         for row in self.region(frame,(30,435,290,483),4.):
             if "".join(row["text"].split()).rstrip(".")=="아이템강조하기키워드를입력하십시오":
                 point = 30+round(row["x"]+row["w"]/2),435+round(row["y"]+row["h"]/2)
-                return Scene("stash",(Target("unread",point),),signals=("covered",))
+                header=title[0]
+                position=None
+                if all(k in header for k in ("x","y","w","h")):
+                    position=(754+round(header["x"]+header["w"]/2),21+round(header["y"]+header["h"]/2))
+                return Scene("stash",(Target("unread",point),),signals=("covered",),header_point=position)
 
     def stash(self,frame,cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header

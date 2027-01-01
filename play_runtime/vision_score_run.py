@@ -832,7 +832,8 @@ class ScoreRun:
         stalled=self._panel_idle
         if stalled>2.8:
             start=max(2.8,stalled-elapsed)
-            return min(score,-(stalled**2-start**2)/(2.*2.8)),"stalled"
+            cost=(stalled-start)*(2.-2.8/stalled)
+            return min(0.,max(-2.*elapsed,min(score,-cost))),"stalled"
         return min(0.,score),"no_new_evidence"
 
     def mark_dead_portal_from_log(self, zone):
@@ -1081,6 +1082,11 @@ class ScoreRun:
                 rn_vec = build_vec_in(rn_act_vec, prev_zk)
             conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
                                             supply_verified=supply_received and not terminal)
+            blocked=(previous.screen in ("stash","atlas","vendor","atlas_tree") or
+                     not {"chat_open","unknown_panel","esc_pause","pause_dismiss"}.isdisjoint(previous.signals))
+            if blocked and previous.offered==1 and previous.action.kind=="wait" and not terminal:
+                conflict="no_action_available"
+                self._panel_idle=None
             if (resolving_late and previous.action.kind=="click" and
                     (scene.screen!=PANELS.get(previous.action.label) or _in_forbidden_ui(scene.signals))):
                 conflict = "panel_not_confirmed"
@@ -1126,6 +1132,7 @@ class ScoreRun:
             map_overtime = bool(prev_zone and self.book.is_overtime(prev_zone))
             in_finished_or_overtime_map = bool(previous.screen == "field" and (map_overtime or map_cleared))
             if (isinstance(frame, np.ndarray) and frame.ndim == 3
+                    and conflict!="no_action_available"
                     and (conflict or self._audit_counter % 25 == 0
                          or (self._repeat_streak >= 4 and self._repeat_streak % 4 == 0)
                          or (has_net and math.isfinite(rn_unc) and rn_unc >= 0.45)

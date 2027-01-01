@@ -32,20 +32,32 @@ def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monk
 
 def test_panel_reward_requires_real_new_progress_not_an_idle_or_repeated_view(tmp_path):
     from play_runtime.vision_score_run import ScoreRun
-    from play_runtime.vision_score_scene import Scene
+    from play_runtime.vision_score_scene import Scene,Target
     from types import SimpleNamespace
     run=ScoreRun(tmp_path)
     frame=np.full((576,960,3),55,np.uint8)
+    frame[29:42,934:947]=(10,10,180)
     run.reward_net=SimpleNamespace(predict=lambda *args:(1.8,.1,np.zeros(64,np.float32)))
     run._maybe_hot_reload_reward_net=lambda:None
     run.policy.choose=lambda x,m:0
     run._queue_audit=lambda *args:None
     def step(t,screen,signals):
-        scene=Scene(screen,signals=signals,frame=frame)
-        pick=run.offer(frame,scene=scene,zone="HideoutA:1",kind="hideout",bound={},captured=t)
+        t+=5.
+        scene=Scene(screen,(Target("close",(940,35)),),signals=signals,frame=frame)
+        if screen=="hideout":
+            scene=Scene(screen,inventory_closed=True)
+        pick=run.offer(frame,scene=scene,zone="HideoutA:1",kind="hideout",bound=("move_up",),captured=t)
+        assert pick is not None and pick.offered>1
         run.ack(pick,True,t+.01)
         return run.last_rewards.get("reward_net",0)
     try:
+        frozen=Scene("stash",signals=("chat_open",),frame=frame)
+        for n in (-3.,-2.,-1.):
+            pick=run.offer(frame,zone="HideoutA:1",kind="hideout",scene=frozen,captured=n+5.,bound={})
+            assert pick.offered==1
+            run.ack(pick,True,n+5.01)
+        assert run.policy.updates==0 and not any(run.totals.values())
+        run.interrupt()
         for t in range(1,8):
             score=step(t,"stash",("inventory_only",))
             assert score<=0

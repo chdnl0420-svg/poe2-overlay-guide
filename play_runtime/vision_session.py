@@ -4361,6 +4361,14 @@ def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto=None
     return scene
 
 
+def _rejection_code(code,detail):
+    known=("stale_observation","lost_focus","cursor_move_failed","guard_unavailable",
+           "binding_changed","unaimed_click","cursor_moved","OUTSIDE_GAME","NO_WINDOW")
+    if code in ("worker_dispatch","worker_rejected") and isinstance(detail,str) and detail in known:
+        return code+"/"+detail
+    return code
+
+
 def _command_executed(result):
     return (isinstance(result, dict) and result.get("ok") is True and not _is_cooldown_result(result)
             and not any(result.get(k) for k in ("error", "skipped", "redirected", "vetoed",
@@ -5931,6 +5939,7 @@ def _play(
                                     return {"ok": False, "vetoed": rejection}
                         m4 = command == "click" and params.get("button") == "x1"
                         begin = time.monotonic()
+                        stages["observation_age"]=round((begin-after)*1000)
                         if command != "mouse_curve":
                             stages.setdefault("input",round((begin-start)*1000))
                         approved_action = choice.keys[-1] if choice.keys else choice.label
@@ -5949,7 +5958,7 @@ def _play(
                             wire.record(command, params, result, at)
                         diag.record_attack_response(getattr(session, "worker", None), command, params, result)
                         if not _command_executed(result):
-                            rejection = "worker_rejected"
+                            rejection = _rejection_code("worker_rejected",result.get("vetoed"))
                             return {"ok": False, "vetoed": "worker_rejected"}
                         labels = _sent_command_labels(command, params, choice, bindings)
                         if command != "mouse_curve":
@@ -6000,7 +6009,7 @@ def _play(
                             raise
                         rejection = "unsafe_screen"
                     except _Stop as exc:
-                        rejection = exc.code
+                        rejection = _rejection_code(exc.code,exc.detail)
                         if exc.code not in _PER_ACTION_VETO_CODES:
                             raise
                         diag.record_veto(exc.code, str(exc), exc.detail)

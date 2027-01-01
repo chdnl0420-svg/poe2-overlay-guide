@@ -73,6 +73,14 @@ def test_unobserved_scene_and_equipment_only_offer_wait():
     assert guided_options(scene, {}) == [Option("wait")]
 
 
+def test_worker_rejection_records_known_reason_without_private_text():
+    from play_runtime.vision_session import _rejection_code
+    assert _rejection_code("worker_rejected","stale_observation")=="worker_rejected/stale_observation"
+    assert _rejection_code("worker_dispatch","cursor_move_failed")=="worker_dispatch/cursor_move_failed"
+    assert _rejection_code("worker_dispatch","message from guild chat")=="worker_dispatch"
+    assert _rejection_code("worker_dispatch",{})=="worker_dispatch"
+
+
 def test_dispatch_requires_matching_action_and_scene():
     from play_runtime.vision_score_scene import guided_action_present
     goal = Option("click", point=(490,290), label="device")
@@ -142,6 +150,34 @@ def test_pending_movement_is_revoked_on_instance_change(tmp_path):
 def test_unverified_screens_do_not_issue_inputs(signal):
     scene = Scene("hideout", (Target("close", (480, 120)),), signals=(signal,), inventory_closed=True)
     assert guided_options(scene, {"move_up": "w"}) == [Option("wait")]
+
+
+def test_obscured_panel_can_only_hover_the_verified_header(monkeypatch):
+    from play_runtime import vision_score_scene as s
+    from play_runtime.vision_session import _guided_command_matches
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[150:381,304:306]=180
+    reader=s.Reader()
+    title=[dict(text="소지품창",x=22,y=8,w=45,h=14)]
+    search=[dict(text="아이템 강조하기 키워드를 입력하십시오.",x=105,y=15,w=124,h=11)]
+    monkeypatch.setattr(s,"_close_button",lambda *args,**kw:(941,35))
+    monkeypatch.setattr(s,"_stash_border",lambda *args:True)
+    monkeypatch.setattr(reader,"region",lambda image,b,k:title if b[0]>700 else search)
+    observed=reader.covered_stash(frame)
+    from dataclasses import replace
+    v=replace(observed,signals=("covered","chat_open"),frame=frame)
+    offered=s.guided_options(v,{})
+    assert len(offered)==2 and offered[0]==Option("wait")
+    hover=offered[1]
+    assert hover.kind=="hover" and hover.point==(798,36)
+    assert s.is_safe_grid_point(*hover.point)
+    assert not _guided_command_matches(hover,"click",dict(x=798,y=36,button="left"),(0,0,960,576),{},[])
+    assert s.guided_options(replace(v,signals=v.signals+("unknown_panel",)),{})==[Option("wait")]
+    assert s.guided_options(replace(v,header_point=None),{})==[Option("wait")]
+    assert s.guided_options(replace(v,header_point=(720,130)),{})==[Option("wait")]
+    search[0]["text"]="채팅 입력창"
+    assert reader.covered_stash(frame) is None
+    reader.close()
 
 
 def test_ambiguous_confirmation_freezes_input_even_with_lost_button_border():

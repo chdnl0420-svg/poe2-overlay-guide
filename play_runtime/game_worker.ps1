@@ -3535,12 +3535,13 @@ function Handle-Action([string]$action, $p) {
     }
     'mouse_curve' {
       $moved = [AgComputerUseNative]::MoveCurve([int]$p.x, [int]$p.y, [int]$p.duration, $GameHwnd, $GamePid, $StateDir)
-      if ($InputOptionStep -and -not $moved) {
+      if (($InputOptionStep -or $GuidedOnly) -and -not $moved) {
         $why = 'cursor_move_failed'
         if ([AgComputerUseNative]::EmergencyStopped) { $why = 'emergency_stop' }
         elseif (-not [AgComputerUseNative]::IsGame($GameHwnd, $GamePid)) { $why = 'lost_focus' }
         elseif (-not [AgComputerUseNative]::IsVisionStateDirHealthy($StateDir)) { $why = 'guard_unavailable' }
         elseif (-not [AgComputerUseNative]::ObservationCurrent()) { $why = 'stale_observation' }
+        if (-not $InputOptionStep) { return @{ok=$false;error=$why} }
         return @{ok=$false;vetoed=$why}
       }
       return @{ok=$moved}
