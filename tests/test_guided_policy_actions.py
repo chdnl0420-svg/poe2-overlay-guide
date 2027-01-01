@@ -173,6 +173,21 @@ def test_hover_receipt_cannot_be_reused_for_another_position_or_after_interrupti
         run.close()
 
 
+def test_stock_check_rejects_unknown_title_without_logging_item_text(monkeypatch):
+    from play_runtime.vision_score_scene import StockIdentity
+    from types import SimpleNamespace
+    from dataclasses import replace
+    raw=np.zeros((1080,1920,3),np.uint8)
+    frame=np.zeros((576,960,3),np.uint8)
+    probe=StockIdentity.capture(raw,(175,30,56,15),(31,195),"same",10.,1)
+    probe=replace(probe,completed=10.2,close=(295,35))
+    checks={}
+    result=probe.readback(SimpleNamespace(),Scene("stash",signals=("non_personal_stash",)),
+                          raw,frame,(31,195),"same",11.,checks=checks)
+    assert result is None and checks=={"stage":"screen"}
+    assert not any(isinstance(v,(list,np.ndarray)) for v in checks.values())
+
+
 @pytest.mark.parametrize("bad",["non_personal_stash","inventory_only","chat_open","unknown_panel","personal"])
 def test_first_contradictory_observation_cannot_turn_into_a_stock_offer(tmp_path,monkeypatch,bad):
     from play_runtime.vision_score_run import ScoreRun

@@ -1838,13 +1838,19 @@ class StockIdentity:
     def same_passive_grid(self,frame):
         return self.grid_digest is not None and passive_grid_signature(frame)==self.grid_digest
 
-    def readback(self,reader,scene,raw,frame,cursor,zone,stamp):
+    def readback(self,reader,scene,raw,frame,cursor,zone,stamp,*,checks=None):
         from .vision_waystone_supply import strict_waystone_level,_bag_stock
+        checks={} if checks is None else checks
+        checks["stage"]="screen"
         if (scene.screen!="stash" or set(scene.signals)!={"covered"} or not self.same_passive_grid(frame)
                 or not self.close or not scene.header_point or reader.frame is not frame
-                or reader.original is not raw or reader.captured!=stamp
-                or not self.matches(raw,cursor,zone,stamp,reader.desired_tier)
-                or not stash_border_only(frame,self.close) or _confirmation_visible(frame)):
+                or reader.original is not raw or reader.captured!=stamp):
+            return None
+        checks["stage"]="identity"
+        if not self.matches(raw,cursor,zone,stamp,reader.desired_tier):
+            return None
+        checks["stage"]="borders"
+        if not stash_border_only(frame,self.close) or _confirmation_visible(frame):
             return None
         from .vision_atlas_mapping import _detect_inventory_panel_header
         if not _detect_inventory_panel_header(frame,576,960,client_y=True):
@@ -1852,12 +1858,17 @@ class StockIdentity:
         width=stash_panel_width(frame,self.close)
         if width is None:
             return None
+        checks["stage"]="bag"
         bag,free,_=_bag_stock(reader,frame,None,self.tier)
+        checks.update(bag_known=type(bag)is int,free=bool(free))
         if bag!=0 or not free:
             return None
+        checks["stage"]="tooltip"
         scan=reader._tooltip_scan(frame,cursor)
+        checks["title_count"]=len(scan[2]) if scan else 0
         if not scan or len(scan[2])!=1 or not strict_waystone_level(scan[1],self.tier):
             return None
+        checks["stage"]="confirmed"
         evidence=VerifiedStock(self.point,hashlib.sha256(frame.tobytes()).digest())
         return replace(scene,targets=(Target("stone",self.point),Target("unread",scene.header_point)),
                        signals=("personal","stock","bag_unmarked","verified_tooltip"),frame=frame,

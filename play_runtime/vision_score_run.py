@@ -1013,6 +1013,7 @@ class ScoreRun:
         original_detail=_score_frame_safety(frame)
         if self._stock_checks:
             self._stock_checks["item_context"]=ref is not None
+            self._stock_checks["stage"]="reference"
         detail=_score_frame_safety(frame,inspected_panel=ref) if original_detail and ref is not None else original_detail
         observed = self.reader.read(frame, kind, detail, cursor, atlas, False,
                                     private_hub=str(zone).startswith("Hideout"),verify_movement=verify_movement,
@@ -1020,9 +1021,12 @@ class ScoreRun:
         if self._stock_reference is not None:
             ref=self._stock_reference
             verified=None
+            self._stock_checks.update(stage="active_chat" if detail else "scene_identity",
+                                      occluded=bool(observed and "covered" in observed.signals),
+                                      initial_veto=bool(original_detail))
             if (not detail and observed is not None and observed.screen=="stash"
                     and observed.signals==("covered",)):
-                verified=ref.readback(self.reader,observed,raw,frame,cursor,zone,captured)
+                verified=ref.readback(self.reader,observed,raw,frame,cursor,zone,captured,checks=self._stock_checks)
             if verified is not None:
                 self._stock_checks["confirmed"]=True
                 return verified
@@ -1091,7 +1095,7 @@ class ScoreRun:
         self._awaiting_result = None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
         panel_checks=None
-        if scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals):
+        if self._stock_checks or (scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals)):
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)
             panel_checks["verified_item"]=bool(scene.verified_stock)
