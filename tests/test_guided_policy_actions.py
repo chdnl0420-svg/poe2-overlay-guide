@@ -1208,6 +1208,22 @@ def test_unreleased_skill_key_prevents_restart_without_any_mouse_button(tmp_path
     assert not flag.exists()
 
 
+@pytest.mark.parametrize("size",[(38,67),(710,1936)])
+def test_sparse_components_keep_native_points_counts_and_boundaries(size):
+    import cv2
+    from play_runtime.vision_score_scene import _row_stats
+    rng=np.random.default_rng(341)
+    for density in (0.,.0003,.25):
+        mask=(rng.random(size)<density).astype(np.uint8)*255
+        mask[:3,1:15]=255
+        mask[4:6,2:19]=255
+        mask[-1,-2:]=255
+        mask[size[0]//2,:6]=255
+        expected=cv2.connectedComponentsWithStats(mask)[2][1:]
+        assert sorted(map(tuple,_row_stats(mask)))==sorted(map(tuple,expected))
+    assert len(_row_stats(np.zeros(size,np.uint8)))==0
+
+
 @pytest.mark.parametrize("size",[(1920,1013),(2560,1351)])
 @pytest.mark.parametrize("fraction",[.32,.96])
 def test_paired_shield_edges_recover_the_red_fill_without_counting_the_shield_as_life(size,fraction):

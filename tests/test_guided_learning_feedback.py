@@ -87,6 +87,29 @@ def test_field_repeated_scenery_is_not_exploration_and_combat_breaks_repetition(
         run.close()
 
 
+def test_incident_rewards_only_confirmed_recovery_and_time_in_actionable_panel(tmp_path):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Option,Target
+    run=ScoreRun(tmp_path)
+    prior=SimpleNamespace(screen="death",life=0.,action=Option("wait"),offered=2,
+                          captured=1.,signals=(),zone="MapX:1",transfer_points=(),observed_target=None)
+    dead=Scene("death",targets=(Target("revive",(424,315)),))
+    alive=Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True)
+    try:
+        for t in (2.,3.,4.,5.):
+            score,reason=run._panel_result(prior,dead,prior.zone,t,1.5,False)
+            prior.captured=t
+        assert score<0. and reason=="stalled"
+        assert run._panel_result(prior,alive,prior.zone,6.,-.2,False)[0]<=0.
+        prior.action=Option("click",label="revive",point=(424,315))
+        prior.observed_target=("revive",424,315)
+        assert run._panel_result(prior,Scene("field"),prior.zone,6.,3.,False)[0]<=0.
+        assert 0.<run._panel_result(prior,alive,prior.zone,6.,-.2,False)[0]<=1.
+    finally:
+        run.close()
+
+
 def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monkeypatch):
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import Scene

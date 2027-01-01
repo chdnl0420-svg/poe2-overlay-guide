@@ -167,6 +167,22 @@ def _scaled_overhead_bars(raw):
     return tuple(bars)
 
 
+def _row_stats(mask):
+    rows=mask.any(axis=1)
+    rows[1:]|=rows[:-1].copy()
+    pairs=len(rows)//2*2
+    active=rows[:pairs:2]|rows[1:pairs:2]
+    rows[:pairs:2]=rows[1:pairs:2]=active
+    at=np.flatnonzero(rows)
+    if not len(at):
+        return np.empty((0,5),np.int32)
+    if len(at)==len(rows):
+        return cv2.connectedComponentsWithStats(mask)[2][1:]
+    stats=cv2.connectedComponentsWithStats(mask[at])[2][1:]
+    stats[:,1]=at[stats[:,1]]
+    return stats
+
+
 def _shield_bars(raw,area,top,width,scale):
     h,w=raw.shape[:2]
     gap=round(3*scale)
@@ -174,7 +190,7 @@ def _shield_bars(raw,area,top,width,scale):
     pairs=rim[:-2*gap]&rim[2*gap:]&cv2.bitwise_not(rim[gap:-gap])
     pairs=cv2.morphologyEx(pairs,cv2.MORPH_CLOSE,np.ones((1,5),np.uint8))
     pairs=cv2.morphologyEx(pairs,cv2.MORPH_OPEN,np.ones((1,width//2),np.uint8))
-    for x,y,d,k,_ in cv2.connectedComponentsWithStats(pairs)[2][1:].tolist():
+    for x,y,d,k,_ in _row_stats(pairs).tolist():
         if abs(d-width)>width*.14 or k>4*scale or not 2<x<w-d-3:
             continue
         cy=top+y+gap+k//2
@@ -200,7 +216,7 @@ def overhead_bars(raw):
     mask &= cv2.threshold(cv2.subtract(area[:,:,2],area[:,:,1]),81,255,cv2.THRESH_BINARY)[1]
     bars = []
     width = round(70*scale)
-    for x,y,dx,dy,count in cv2.connectedComponentsWithStats(mask)[2][1:]:
+    for x,y,dx,dy,count in _row_stats(mask):
         if not (1<=dx<=width+2 and 2<=dy<=round(6*scale) and count>=dx*dy*.61):
             continue
         cx,cy = int(x)+width//2,top+int(y)+int(dy)//2

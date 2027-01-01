@@ -154,12 +154,12 @@ def test_same_pixels_learn_different_outcomes_without_priority_or_order_bias(tmp
                                    restored.probabilities(field,options))
 
 
-@pytest.mark.parametrize("panel",["stash","waypoint"])
-def test_unseen_panel_can_adapt_without_changing_other_domains(tmp_path,panel):
+@pytest.mark.parametrize("panel,version",[("stash",1),("waypoint",1),("death",2)])
+def test_unseen_panel_can_adapt_without_changing_other_domains(tmp_path,panel,version):
     from play_runtime.vision_choice_model import ChoiceHead
     p=ScorePolicy(tmp_path,1440,256,seed=42)
     x,m=fixture_choices()
-    p.set_choice_head(ChoiceHead.learn([(x,m,["","ring","device"],2,1.)],[],[],Event()))
+    p.set_choice_head(ChoiceHead.learn([(x,m,["","ring","device"],2,1.)],[],[],Event(),version=version))
     other=encode_visual_state(np.zeros((576,960,3),np.uint8),zone_kind=panel)
     labels=["","close"]
     choices=m[:2]

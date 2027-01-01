@@ -821,7 +821,15 @@ class ScoreRun:
             self._unproductive_panels.clear()
             self._panel_idle=None
             return score,""
-        if previous.screen not in PANEL_SCREENS and scene.screen not in PANEL_SCREENS:
+        if previous.screen=="death" and scene.screen!="death":
+            self._panel_idle=None
+            if (scene.screen=="field" and zone and zone==previous.zone and scene.inventory_closed
+                    and previous.observed_target and previous.observed_target[0]=="revive"
+                    and previous.life==0. and 0.<scene.life<=1. and "life_confirmed" in scene.signals
+                    and not _in_forbidden_ui(scene.signals) and 0.<captured-previous.captured<=2.8):
+                return scene.life,"life_restored"
+            return min(0.,score),"recovery_unconfirmed"
+        if previous.screen not in PANEL_SCREENS and scene.screen not in PANEL_SCREENS and scene.screen!="death":
             self._panel_idle=None
             return score,""
         elapsed=max(0.,captured-previous.captured)
@@ -1208,7 +1216,7 @@ class ScoreRun:
                 rn_vec = build_vec_in(rn_act_vec, prev_zk)
             conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
                                             supply_verified=supply_received and not terminal)
-            blocked=(previous.screen in PANEL_SCREENS or
+            blocked=(previous.screen in PANEL_SCREENS or previous.screen=="death" or
                      not {"chat_open","unknown_panel","esc_pause","pause_dismiss"}.isdisjoint(previous.signals))
             if blocked and previous.offered==1 and previous.action.kind=="wait" and not terminal:
                 conflict="no_action_available"

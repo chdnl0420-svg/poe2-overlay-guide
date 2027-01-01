@@ -159,7 +159,7 @@ class ChoiceHead:
     def tracks(self,state):
         from .vision_score_scene import _PURE_ZONE_KINDS,PANEL_DOMAINS
         return self.supports(state) or any(state[_ZONE][i] for i,zone in enumerate(_PURE_ZONE_KINDS)
-                                           if zone in PANEL_DOMAINS or (self.version==2 and zone=="field"))
+                                           if zone in PANEL_DOMAINS or (self.version==2 and zone in ("field","death")))
 
     def _base(self, actions, labels):
         codes, geometry = _features(labels, actions,self.version)
