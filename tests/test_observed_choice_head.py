@@ -13,6 +13,61 @@ def fixture_choices():
     return encode_visual_state(frame,zone_kind="hideout"),pure_features(frame,opts)
 
 
+def test_archived_entry_requires_bound_input_and_an_independent_live_area_observation():
+    from tools.reviewed_outcomes import verify_entry
+    first=dict(event="decision",source="score_policy",session="s",action="click/ring",
+               point=[512,330],duration=.58,capture_to_ack_ms=400,visual="a",labels=["ring"],
+               ack=True,reason="",instance="HideoutA:1",screen="hideout",captured=5.,t=65.4)
+    result=dict(first,event="result",t=66.8)
+    arrival=dict(first,action="wait",instance="MapMeadow:12",screen="field",visual="b",life=.9,
+                 point=[],labels=[],captured=6.5,t=66.9,ack=False,reason="prediction_stale")
+    second=dict(arrival,ack=True,reason="",visual="c",captured=7.5,t=67.9)
+    rows=[first,result,arrival,second]
+    assert verify_entry(rows)
+    pending=dict(arrival,captured=7.2,t=67.6,visual="d")
+    assert verify_entry([first,result,arrival,pending,second])
+    assert not verify_entry([first,result,arrival,dict(pending,captured=7.6,t=68.),second])
+    for i,k,v in ((0,"point",[430,292]),(0,"action","click/device"),(0,"ack",False),
+                  (0,"labels",[]),(1,"visual","x"),(2,"session","other"),(2,"life",0.),
+                  (2,"instance","MapOther:2"),(2,"ack",True),(2,"visual","c"),(2,"captured",5.1),
+                  (3,"captured",10.),(3,"screen","hideout"),(3,"ack",False),(3,"t",88.)):
+        damaged=[r.copy() for r in rows]
+        damaged[i][k]=v
+        assert not verify_entry(damaged)
+
+
+def test_entry_requires_archived_terminal_state_and_the_selected_portal_vector():
+    import hashlib
+    import io
+    from tools.reviewed_outcomes import _verify_vector
+    states=np.zeros((3,172),np.float32)
+    states[1,98]=states[2,96]=states[2,3]=1.
+    following=np.zeros_like(states)
+    following[0]=states[1]
+    actions=np.zeros((3,43),np.float32)
+    actions[1,[2,21]]=1.
+    actions[1,38]=.29
+    choices=actions[1:2].copy()
+    sizes=np.array([1,0,0])
+    def check():
+        out=io.BytesIO()
+        np.savez(out,states=states,following=following,actions=actions,choices=choices,sizes=sizes)
+        return _verify_vector(out.getvalue(),1,prior,after,entry=True)
+    def digest(i):
+        return hashlib.sha256(states[i,:96].tobytes()).hexdigest()[:16]
+    prior=dict(visual=digest(1),offered=1,point=[480,264],duration=.58)
+    after=dict(visual=digest(2))
+    assert check()[0]=="ring"
+    for array,ix in ((choices,(0,2)),(actions,(1,21)),(states,(2,11)),(following,(1,1)),(states,(1,53))):
+        array[ix]+=1.
+        with pytest.raises(ValueError):
+            check()
+        array[ix]-=1.
+    prior["point"][0]+=1
+    with pytest.raises(ValueError):
+        check()
+
+
 def test_online_outcomes_reverse_overconfident_choices_only_in_observed_context(tmp_path):
     from play_runtime.vision_choice_model import ChoiceHead
     x,_=fixture_choices()
