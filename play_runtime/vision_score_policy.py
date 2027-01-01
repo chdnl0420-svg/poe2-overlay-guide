@@ -773,7 +773,7 @@ class ScorePolicy:
         else:
             self.weights += h.T @ delta
             if anchor > 0.:
-                self.weights += anchor * (self._anchor_weights - self.weights)
+                self.weights += (lr * anchor) * (self._anchor_weights - self.weights)
             self.slow_weights += .01 * (self.weights - self.slow_weights)
 
     def _parameters(self):

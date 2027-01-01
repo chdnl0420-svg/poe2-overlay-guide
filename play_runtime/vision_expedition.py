@@ -181,6 +181,7 @@ class Expedition:
         self.overtime_return = data.get("overtime_return", "")
         self.early_exited = data.get("early_exited", "")
         self.cycles = data.get("cycles", 0)
+        self.hub_outcomes = data.get("hub_outcomes", {})
         self.last_clear = data.get("last_clear", "")
         self.private_hub = data.get("private_hub", "")
         self.closest = data.get("closest", {})
@@ -214,6 +215,7 @@ class Expedition:
                     returned=sorted(self.returned), stages=sorted(self.stages), supplied=self.supplied,
                     portals=sorted(self.portals), mapped=sorted(self.mapped), cycles=self.cycles, last_clear=self.last_clear,
                     private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished,
+                    hub_outcomes=self.hub_outcomes,
                     desired_tier=self.desired_tier,slot_tier=self.slot_tier,paid_stages=sorted(self.paid_stages),
                     play_seconds=self.play_seconds,baseline_runs=sorted(self.baseline_runs),
                     overtime_return=self.overtime_return,early_exited=self.early_exited,

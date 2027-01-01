@@ -1,0 +1,126 @@
+import numpy as np
+
+
+def test_reliable_online_feedback_accumulates_and_can_reverse_after_area_change(tmp_path):
+    from play_runtime.vision_score_policy import ScorePolicy
+    policy=ScorePolicy(tmp_path,5,2,seed=11,hidden_dim=8)
+    policy.updates=100
+    state=np.ones(5,dtype=np.float32)
+    options=np.eye(2,dtype=np.float32)
+    frozen=policy.encoder.copy()
+    def learn(count, preferred):
+        for j in range(count):
+            action=j%2
+            policy.update(state,options[action],1. if action==preferred else -1.,None,None,online=True)
+        return policy.probabilities(state,options)
+    first=learn(32,0)
+    more=learn(224,0)
+    assert more[0]>first[0]+.1
+    policy.save()
+    policy=ScorePolicy(tmp_path,5,2,seed=11,hidden_dim=8)
+    policy.begin_guided_replay()
+    assert np.allclose(more,policy.probabilities(state,options))
+    reversed_result=learn(512,1)
+    assert reversed_result[1]>.6
+    assert np.array_equal(frozen,policy.encoder)
+
+
+def test_zero_learning_rate_does_not_decay_a_validated_update(tmp_path):
+    from play_runtime.vision_score_policy import ScorePolicy
+    policy=ScorePolicy(tmp_path,4,2,seed=9)
+    policy.weights[:]=.1
+    before=policy.weights.copy()
+    x=np.ones(4,dtype=np.float32)
+    policy._train([(x,np.array([0.,1.]),.2,x,())],lr=0.,anchor=.08,update_encoder=False)
+    assert np.array_equal(policy.weights,before)
+
+
+def test_credit_follows_only_a_confirmed_new_result_and_survives_restart(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    from play_runtime.vision_approach import Approach
+    book=Expedition(tmp_path)
+    path=Approach(book)
+    def target(y):
+        return (("device",480,y),)
+    assert path.move("hub",target(50),target(100),(0,50,50),1)
+    assert not path.move("hub",target(100),target(50),(0,-50,50),2)
+    assert not path.move("hub",target(50),target(100),(0,50,50),3)
+    assert path.move("hub",target(100),target(148),(0,48,48),4)
+    reward,delayed=path.confirm("hub", ("device",480,148),"atlas",1.8)
+    assert [step for step,value in delayed]==[1,4]
+    assert all(value>0 for step,value in delayed)
+    assert abs(reward+sum(value for _,value in delayed)-1.8)<1e-6
+    assert path.confirm("hub",("device",480,148),"atlas",1.8)==(0.,[])
+    from_disk=Approach(Expedition(tmp_path))
+    assert from_disk.confirm("hub",("device",480,148),"atlas",1.8)==(0.,[])
+    from_disk.book.cycles+=1
+    assert from_disk.confirm("hub",("device",480,148),"atlas",1.8)==(1.8,[])
+
+
+def test_unconfirmed_or_unrelated_interaction_does_not_receive_path_credit(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    from play_runtime.vision_approach import Approach
+    path=Approach(Expedition(tmp_path))
+    a=(("stash",480,100),)
+    b=(("stash",480,125),)
+    assert not path.move("hub",a,b,(0,0,0),1)
+    assert not path.move("hub",a+a,b,(0,25,25),2)
+    assert not path.move("hub",a,b,(0,-26,26),3)
+    assert path.move("hub",a,b,(0,25,25),4)
+    assert path.confirm("hub",b[0],"waypoint",1.4)==(0.,[])
+    assert path.confirm("hub",b[0],"stash",-1.)==(-1.,[])
+    path.clear()
+    assert path.move("hub",a,b,(0,25,25),5)
+    assert path.confirm("other",b[0],"stash",1.2)==(1.2,[])
+
+
+def test_online_approach_is_settled_only_by_the_actual_panel_once(tmp_path,monkeypatch):
+    from play_runtime import vision_io_core
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene, Target
+    from unittest.mock import Mock
+    run=ScoreRun(tmp_path)
+    run.reward_net=Mock()
+    run.policy.choose=Mock(side_effect=[2,1,0,0,1,0])
+    monkeypatch.setattr(vision_io_core,"estimate_background_shift_vec",lambda *args:(0.,34.,34.))
+    frame=np.full((576,960,3),40,np.uint8)
+    frame[92:432:7,140:610]=100
+    def step(t,view,score):
+        run.reward_net.predict.return_value=(score,0.,np.zeros(64,dtype=np.float32))
+        proposal=run.offer(frame,captured=t,zone="HideoutA:1",kind="hideout",scene=view,bound=("move_up",))
+        run.ack(proposal,True,t+.03)
+        return proposal
+    def home(y):
+        return Scene("hideout",(Target("device",(480,y)),),inventory_closed=True)
+    world=Scene("atlas",signals=("atlas",))
+    try:
+        assert step(1,home(94),0.).action.keys==("move_up",)
+        assert step(2,home(128),-.75).action.label=="device"
+        assert run.policy.updates==0
+        opening=np.zeros_like(frame)
+        assert run.offer(opening,captured=2.8,zone="HideoutA:1",kind="hideout",
+                         scene=Scene("unknown"),bound=("move_up",)) is None
+        assert run.policy.updates==0 and run.pending.action.label=="device"
+        step(3,world,1.6)
+        assert run.policy.updates==2
+        assert abs(sum(row[2] for row in run.policy.replay)-1.6)<.0001
+        assert all(row[2]>0 for row in run.policy.replay)
+        step(4,world,0.)
+        step(5,home(128),0.)
+        step(6,world,1.6)
+        assert run.totals["reward_net"]==1.6
+    finally:
+        run.close()
+
+
+def test_black_map_between_title_and_contents_is_not_arrival():
+    from play_runtime.vision_score_scene import atlas_content_visible
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[5:22,390:612]=230
+    assert not atlas_content_visible(frame)
+    frame[231:260,411:440]=255
+    assert not atlas_content_visible(frame)
+    frame[100:260,155:295]=50
+    assert not atlas_content_visible(frame)
+    frame[104:432,145:597]=48
+    assert atlas_content_visible(frame)

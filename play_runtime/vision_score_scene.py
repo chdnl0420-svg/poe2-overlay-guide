@@ -1506,6 +1506,12 @@ def _stash_close(frame):
     return None
 
 
+def atlas_content_visible(frame):
+    terrain=cv2.cvtColor(frame[90:440,135:612],cv2.COLOR_BGR2GRAY)
+    blocks=[block for row in np.array_split(terrain,2) for block in np.array_split(row,2,axis=1)]
+    return sum(np.mean(block>=16)>=.12 and block.std()>=5. for block in blocks)>=3
+
+
 def paired_storage_panels(frame):
     if not isinstance(frame,np.ndarray) or frame.shape!=(576,960,3) or frame.dtype!=np.uint8:
         return False

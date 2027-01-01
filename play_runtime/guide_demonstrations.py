@@ -340,6 +340,8 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         result = cv2.resize(after[0],(960,576),interpolation=cv2.INTER_AREA)
         matches = (input_options.can_open(after[0]) and not scene.paired_storage_panels(result)
                    if close else confirm(after[0],result))
+        if matches and device and not close:
+            matches = scene.atlas_content_visible(result)
         consecutive = consecutive+1 if matches else 0
         if consecutive >= 2:
             item["outcome"] = "closed" if close else ("atlas" if device else "personal_stash")

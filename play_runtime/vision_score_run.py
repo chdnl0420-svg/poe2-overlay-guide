@@ -21,6 +21,7 @@ import numpy as np
 from . import vision_judge
 from .vision_decision_journal import DecisionJournal
 from .vision_expedition import Expedition
+from .vision_approach import Approach, PANELS
 from .vision_score_policy import ScorePolicy
 from .vision_reward_net import VisionRewardNet, build_vec_in
 from .vision_policy_evidence import open_shared, private_observation, store_policy_input
@@ -31,6 +32,7 @@ from .vision_score_scene import (
     Option,
     Reader,
     Scene,
+    atlas_content_visible,
     _overlay_crop,
     encode_visual_state,
     map_complete,
@@ -160,6 +162,7 @@ class Offer:
     stalled: float = 0.0
     blocked_dir: tuple | None = None
     observed_target: tuple | None = None
+    landmarks: tuple = ()
 
 
 def _fallback_encode_96(frame):
@@ -245,6 +248,7 @@ class ScoreRun:
         self.policy = self._load_or_migrate_policy(folder)
         self.policy.begin_guided_replay()
         self.book = Expedition(folder)
+        self.approach = Approach(self.book)
         self.log_path = folder / "decisions.jsonl"
         self.journal = DecisionJournal(self.log_path)
         self.zone = ""
@@ -739,6 +743,7 @@ class ScoreRun:
             self.book.portals.add(zone)
 
     def hold_failed(self, captured, zone, reason):
+        self.approach.clear()
         self._clear_stash_observation()
         if self.pending is not None:
             self._log(self.pending, "dropped", False, {}, reason=reason)
@@ -746,6 +751,7 @@ class ScoreRun:
         self._reward_net_before = None
 
     def unverified(self, captured, zone, deaths):
+        self.approach.clear()
         self._clear_stash_observation()
         if self.pending is not None:
             self._log(self.pending, "unverified", False, {}, reason="unverified")
@@ -754,6 +760,7 @@ class ScoreRun:
         self._policy_predecessor = None
 
     def interrupt(self):
+        self.approach.clear()
         self._clear_stash_observation()
         self.pending = self.proposal = self._pending_ctx = None
         self._reward_net_before = None
@@ -902,7 +909,14 @@ class ScoreRun:
         if scene is None:
             self.interrupt()
             return None
+        if (previous and previous.zone==zone and not deaths_n and previous.screen=="hideout"
+                and previous.action.kind=="click" and previous.action.label in PANELS
+                and (scene.screen=="unknown" or (scene.screen=="atlas" and not atlas_content_visible(frame)))):
+            if captured-self.ack_time>2.8:
+                self.unverified(captured,zone,0)
+            return None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
+        landmarks = tuple((o.label,*o.point) for o in choices if o.kind=="click" and o.label in PANELS)
         zk = normalize_zone_kind(scene.screen)
         frame = private_observation(frame)
         state = encode_visual_state(
@@ -948,8 +962,35 @@ class ScoreRun:
             conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
                                             supply_verified=supply_received and not terminal)
             valid_score = has_net and math.isfinite(rn_score) and not conflict
+            raw_prediction = float(rn_score) if has_net and math.isfinite(rn_score) else None
+            delayed = []
+            deferred = False
+            if not valid_score or terminal or previous.zone != zone:
+                self.approach.clear()
+                if previous.screen=="hideout" and previous.action.label in PANELS and valid_score:
+                    rn_score = min(0.,rn_score)
+            elif (scene.screen==previous.screen=="hideout" and previous.landmarks
+                    and previous.action.kind=="play" and previous.action.keys
+                    and all(k.startswith("move_") for k in previous.action.keys)):
+                from .vision_io_core import estimate_background_shift_vec
+                shift = estimate_background_shift_vec(before_frame,frame)
+                deferred = self.approach.move(zone,previous.landmarks,landmarks,shift,previous)
+                if deferred:
+                    rn_score = 0.
+                elif self.approach.paths:
+                    rn_score = min(0.,rn_score)
+            elif (previous.screen=="hideout" and previous.action.kind=="click" and previous.action.label in PANELS):
+                covered = _in_forbidden_ui(scene.signals) or (scene.screen=="atlas" and "atlas" not in scene.signals)
+                rn_score,delayed = self.approach.confirm(zone,previous.observed_target,
+                                                         "unknown" if covered else scene.screen,rn_score)
+            else:
+                self.approach.clear()
+                if (previous.screen in PANELS.values() and previous.action.kind=="click"
+                        and previous.action.label=="close" and scene.screen=="hideout"):
+                    rn_score = min(0.,rn_score)
             self.rewards.clear()
-            self.rewards["reward_net"] = round(float(rn_score), 4) if valid_score else 0.0
+            credited = sum(value for _,value in delayed)
+            self.rewards["reward_net"] = round(float(rn_score)+credited, 4) if valid_score else 0.0
             self._audit_counter += 1
             prev_zone = previous.zone
             map_play_sec = float(self.book.play_seconds.get(prev_zone, 0.0)) if prev_zone else 0.0
@@ -969,7 +1010,7 @@ class ScoreRun:
                     before_frame,
                     frame,
                     rn_vec,
-                    float(rn_score) if valid_score else 0.0,
+                    raw_prediction if valid_score else 0.0,
                     float(rn_unc) if math.isfinite(rn_unc) else 1.0,
                     {
                         "session_id": self.session,
@@ -996,7 +1037,9 @@ class ScoreRun:
                 )
             self._reward_net_before = None
             self._policy_predecessor = None
-            if valid_score:
+            if valid_score and not deferred:
+                for move,part in delayed:
+                    self.policy.update(move.state,move.vector,part,None,None,online=True,bootstrap_blocked=True)
                 self.policy.update(
                     previous.state,
                     previous.vector,
@@ -1013,6 +1056,9 @@ class ScoreRun:
                 True,
                 self.last_rewards,
                 reason=conflict,
+                predicted_reward=raw_prediction,
+                approach_deferred=deferred,
+                approach_credit=[(move.captured,round(value,6)) for move,value in delayed],
                 decision_interval_ms=round((captured - previous.captured) * 1000),
             )
             if self.policy.updates % 96 == 0 or terminal:
@@ -1071,6 +1117,7 @@ class ScoreRun:
             None,
             next(((target.name, *target.point) for target in scene.targets
                   if target.point == action.point and target.name == action.label), None),
+            landmarks,
         )
         return self.proposal
 
@@ -1090,6 +1137,7 @@ class ScoreRun:
             stages_ms=stages_ms or {},
         )
         if not approved:
+            self.approach.clear()
             self.rejected += 1
             return
         self.approved += 1
