@@ -8,7 +8,7 @@ import pytest
 
 def test_demo_scope_has_no_free_input_and_requires_a_new_request(monkeypatch, tmp_path):
     from play_runtime import input_options as ctl, guide_control
-    assert set(guide_control.DEMO_STEPS) == {"point_stash", "open_stash", "point_close", "close_stash"}
+    assert set(guide_control.DEMO_STEPS) == {"point_stash", "open_stash", "inspect_stash", "point_close", "close_stash"}
     target = (20, 30, 40.)
     monkeypatch.setattr(ctl, "game_identity", lambda: target)
     monkeypatch.setattr(ctl.demo, "_foreground_game", lambda: target)
@@ -90,7 +90,7 @@ def test_only_a_verified_transition_is_recorded_as_success(monkeypatch,tmp_path,
             return 255-frame,rect,times[-1]
         return frame,rect,times[-1]
     monkeypatch.setattr(d.game_frames,"current_client_frame",capture)
-    monkeypatch.setattr(d,"observed",lambda r,raw,t,c:(d.scene.Scene("hideout",frame=raw),
+    monkeypatch.setattr(d,"observed",lambda r,raw,t,c,**kw:(d.scene.Scene("hideout",frame=raw),
                                                       d.scene.Option("click",point=point,label="stash")))
     monkeypatch.setattr(d.scene,"personal_stash_visible",lambda f:problem!="guild")
     if problem=="guild":
@@ -173,7 +173,7 @@ def test_guide_walk_saves_only_an_independent_unscored_demonstration(monkeypatch
     now=time.monotonic()
     capture=Mock(side_effect=[(pixels,now+t,(31,130)) for t in (-.3,-.1,.01,.42)])
     send=Mock(return_value=dict(keys="A",holdMs=180,releasedAtTick=100))
-    flow,report=d.record_walk("move_left",tmp_path,"HideoutA:1","A",capture,send,Mock())
+    flow,report=d.record_walk("move_left",tmp_path,"HideoutA:1","A",capture,send,Mock(),target=(1,2,3.))
     assert flow is None and report["outcome"]=="needs_review"
     command,params,stamp=send.call_args.args
     assert send.call_count==1 and command=="press_key" and params==dict(keys="A",holdMs=180)
@@ -227,3 +227,86 @@ def test_native_center_is_stable_and_one_ocr_vote_is_never_enough():
     assert s.verified_stash_caption(reader,frame,(300,200))
     reader.read_text.return_value=[dict(text="길드 보관함")]
     assert not s.verified_stash_caption(reader,frame,(300,200))
+
+
+def test_stash_owner_requires_native_headers_at_the_paired_panels(monkeypatch):
+    import ui_header_detector as headers
+    from play_runtime import guide_demonstrations as guide
+    raw=np.zeros((1351,2560,3),np.uint8)
+    small=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(guide.scene,"paired_storage_panels",lambda f:True)
+    monkeypatch.setattr(guide.scene,"stash_border_only",lambda f,c:True)
+    monkeypatch.setattr(guide.scene,"_stash_close",lambda f:(294,35))
+    detected=SimpleNamespace(visible_panels={"stash","inventory"}, scores=dict(stash=.95,inventory=.97),
+                boxes=dict(stash=(254,43,338,68),inventory=(1809,19,530,106)))
+    monkeypatch.setattr(headers,"detect_ui_headers",lambda f:detected if f is raw else None)
+    assert guide.confirm_open(raw,small)
+    titles=[]
+    assert guide.confirm_open(raw,small,titles=titles)
+    fresh=raw.copy()
+    assert guide.confirm_open(fresh,small,titles=titles)
+    fresh[65,336]=1
+    assert not guide.confirm_open(fresh,small,titles=titles)
+    fresh=raw.copy()
+    fresh[66,1920]=1
+    assert not guide.confirm_open(fresh,small,titles=titles)
+    for extra in ({"inventory"}, {"stash"}, {"stash","inventory","guild"}, {"gem_cutting"}):
+        detected.visible_panels=extra
+        assert not guide.confirm_open(raw,small)
+    detected.visible_panels={"stash","inventory"}
+    detected.scores["stash"]=.6
+    assert not guide.confirm_open(raw,small)
+    detected.scores["stash"]=.97
+    detected.boxes["stash"]=(1200,43,338,68)
+    assert not guide.confirm_open(raw,small)
+
+
+def test_standalone_closing_requires_a_fresh_in_memory_inspection_of_the_same_game():
+    from play_runtime import guide_demonstrations as d
+    target=(120,230,502.)
+    assert not d.follows("point_close",None,target,219)
+    assert not d.follows("close_stash",None,target,219)
+    inspect=dict(step="inspect_stash",target=target,tick=219,until=time.monotonic()+10)
+    assert d.follows("point_close",inspect,target,219)
+    assert not d.follows("point_close",dict(inspect,step="open_stash"),target,219)
+    assert not d.follows("close_stash",inspect,target,219)
+    assert not d.follows("point_close",inspect,(120,231,502.),219)
+    assert not d.follows("point_close",inspect,(120,230,505.),219)
+    assert not d.follows("point_close",inspect,target,220)
+    assert not d.follows("point_close",dict(inspect,until=1),target,219)
+
+
+def test_inspection_never_sends_or_replays_an_input(monkeypatch,tmp_path):
+    from play_runtime import guide_demonstrations as d
+    tracker = Mock(instance_key="HideoutA:1")
+    tracker.poll.return_value = ("hideout",False)
+    monkeypatch.setattr(d.session,"_build_zone_tracker",lambda **kw:tracker)
+    rect=(0,0,1200,800)
+    target=(1,2,3.)
+    raw=np.zeros((800,1200,3),np.uint8)
+    monkeypatch.setattr(d.game_frames,"current_client_frame",lambda **kw:(raw,rect,time.monotonic()))
+    monkeypatch.setattr(d.game_frames,"_cursor",lambda:(501,197))
+    monkeypatch.setattr(d.demo,"_last_input_tick",lambda:201)
+    monkeypatch.setattr(d.scene,"Reader",Mock)
+    monkeypatch.setattr(d.scene,"_stash_close",lambda f:(280,38))
+    monkeypatch.setattr(d,"confirm_open",lambda raw,small,titles:True)
+    def probe(reader,raw,stamp,close,*,titles=None):
+        assert close
+        if titles is not None:
+            titles.extend([(np.s_[5:20,20:90],raw[5:20,20:90].copy()),
+                           (np.s_[5:20,900:1050],raw[5:20,900:1050].copy())])
+        return d.scene.Scene("stash",frame=raw),d.scene.Option("click",label="close",point=(280,38))
+    monkeypatch.setattr(d,"observed",probe)
+    send=Mock()
+    flow,res=d.record("inspect_stash",tmp_path/"inspection",None,None,target,rect,"s",lambda:None,send)
+    assert res["outcome"]=="no_input" and flow["target"]==target and flow["tick"]==201
+    assert not list(tmp_path.rglob("evidence.json"))
+    raw[7,35]=10
+    with pytest.raises(RuntimeError):
+        d.record("point_close",tmp_path/"point",flow,None,target,rect,"s",lambda:None,send)
+    send.assert_not_called()
+    raw[7,35]=0
+    flow["titles"][0]=(np.s_[5:20,15:95],raw[5:20,15:95].copy())
+    with pytest.raises(RuntimeError):
+        d.record("point_close",tmp_path/"shifted",flow,None,target,rect,"s",lambda:None,send)
+    send.assert_not_called()

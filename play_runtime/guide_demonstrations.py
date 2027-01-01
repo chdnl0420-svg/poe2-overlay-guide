@@ -10,12 +10,41 @@ from . import vision_score_scene as scene, vision_session as session
 from .vision_score_scene import matching_label
 
 
+def confirm_open(raw, small, *, titles=None):
+    from ui_header_detector import detect_ui_headers
+    if raw.shape == small.shape:
+        return scene.personal_stash_visible(small)
+    close = scene._stash_close(small)
+    if (not close or not scene.paired_storage_panels(small) or not scene.stash_border_only(small,close)
+            or scene._confirmation_visible(small) or session._score_frame_safety(small) or demo._pause_menu(small)):
+        return False
+    if titles:
+        return len(titles)==2 and all(np.array_equal(raw[area],before) for area,before in titles)
+    headers = detect_ui_headers(raw)
+    if headers.visible_panels != {"stash","inventory"}:
+        return False
+    h,w = raw.shape[:2]
+    areas = []
+    for name in ("stash","inventory"):
+        x,y,width,height = headers.boxes[name]
+        if headers.scores.get(name,0.) < .8 or not y <= close[1]*h/576 < y+height:
+            return False
+        if name == "stash" and not 0 < x < x+width < close[0]*w/960:
+            return False
+        if name == "inventory" and not w/2 < x < x+width < w:
+            return False
+        areas.append(np.s_[y:y+height,x:x+width])
+    if titles is not None:
+        titles.extend((area,raw[area].copy()) for area in areas)
+    return True
+
+
 def follows(step, previous, target, tick):
     if tick is None:
         return False
-    if step == "point_stash":
+    if step in ("point_stash","inspect_stash"):
         return True
-    required = {"open_stash": "point_stash", "point_close": "open_stash", "close_stash": "point_close"}
+    required = {"open_stash": "point_stash", "point_close": "inspect_stash", "close_stash": "point_close"}
     return bool(previous and step in required and previous["step"] == required[step]
                 and previous["target"] == target and previous["tick"] == tick
                 and previous["until"] > time.monotonic())
@@ -34,14 +63,14 @@ def save_observation(folder, name, frame, stamp, cursor):
     return dict(file=path.name, captured=stamp, cursor=list(cursor), sha256=hashlib.sha256(data).hexdigest())
 
 
-def observed(reader, raw, stamp, close):
+def observed(reader, raw, stamp, close, *, titles=None):
     small = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
     if session._score_frame_safety(small) or demo._pause_menu(small) or scene._confirmation_visible(small):
         raise RuntimeError("다른 창이 열려 시연을 멈췄습니다.")
     reader.bind(small, raw, stamp)
     if close:
         point = scene._stash_close(small)
-        if not point or not scene.personal_stash_visible(small):
+        if not point or not confirm_open(raw,small,titles=titles):
             raise RuntimeError("개인 보관함과 닫기 표시를 확인하지 못했습니다.")
         view = scene.Scene("stash", (scene.Target("close", point),), frame=small, signals=("personal",))
         label = "close"
@@ -75,7 +104,7 @@ def validate_walk(reader, raw, stamp, step):
     raise RuntimeError("현재 화면의 가이드 선택지에 이 이동이 없습니다.")
 
 
-def record_walk(step, folder, zone, key, capture, send, check):
+def record_walk(step, folder, zone, key, capture, send, check, *, target):
     reader = scene.Reader()
     try:
         reader.warmup()
@@ -102,7 +131,7 @@ def record_walk(step, folder, zone, key, capture, send, check):
     proof = save_observation(folder,"observed",*current)
     end = save_observation(folder,"after",*after)
     check()
-    item = dict(version=1,source="guide_computer_use_demo",autonomous=False,step=step,series=folder.name,
+    item = dict(version=1,source="guide_computer_use_demo",autonomous=False,step=step,series=folder.name,game=target,
                 request_id=folder.name,zone=zone,before=before,proof=proof,after=end,observed=current[1],
                 input="press_key",key=receipt["keys"],holdMs=receipt["holdMs"],released=receipt["releasedAtTick"],
                 issued=issued,completed=completed,created_at=time.time(),outcome="needs_review")
@@ -121,7 +150,7 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     if step in guide_control.WALK_STEPS:
         if walk_key not in ("W","A","S","D"):
             raise RuntimeError("시연 이동 키 오류")
-    elif step != "point_stash" and (not follows(step, previous, target, demo._last_input_tick())
+    elif step not in ("point_stash","inspect_stash") and (not follows(step, previous, target, demo._last_input_tick())
             or previous["zone"] != zone or previous["rect"] != rect or previous["config"] != signature):
         raise RuntimeError("이전 시연과 같은 환경이 아닙니다.")
     def check():
@@ -137,20 +166,22 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         return frame, stamp, (cursor[0]-rect[0],cursor[1]-rect[1])
     folder.mkdir(parents=True, exist_ok=False)
     if step in guide_control.WALK_STEPS:
-        return record_walk(step,folder,zone,walk_key,capture,send,check)
+        return record_walk(step,folder,zone,walk_key,capture,send,check,target=target)
+    inspecting = step == "inspect_stash"
     aim = step in ("point_stash", "point_close")
-    close = step in ("point_close", "close_stash")
+    close = step in ("inspect_stash", "point_close", "close_stash")
+    titles = []
     reader = scene.Reader()
     try:
         reader.warmup()
         first = capture()
         view, action = observed(reader,*first[:2],close)
         point = round(action.point[0]*rect[2]/960),round(action.point[1]*rect[3]/576)
-        if not aim and (point != previous["point"] or first[2] != point):
+        if not aim and not inspecting and (point != previous["point"] or first[2] != point):
             raise RuntimeError("확인한 시연 표지 또는 커서가 이동했습니다.")
         before = save_observation(folder, "before", *first)
         current = capture()
-        latest, choice = observed(reader,*current[:2],close)
+        latest, choice = observed(reader,*current[:2],close,titles=titles)
         stable = (scene.stable_target_patch(view,latest,action.point) if close
                   else matching_label(first[0],current[0],action.point))
         if action != choice or current[2] != first[2] or not first[1] < current[1] or not stable:
@@ -163,14 +194,24 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         raise RuntimeError("입력 직전 화면 시각 또는 커서가 바뀌었습니다.")
     if close:
         small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
-        if (not scene.personal_stash_visible(small) or scene._stash_close(small) != action.point
-                or session._score_frame_safety(small) or demo._pause_menu(small)):
+        if not confirm_open(current[0],small,titles=titles) or scene._stash_close(small) != action.point:
             raise RuntimeError("닫기 직전 개인 보관함을 확인할 수 없습니다.")
+        if inspecting:
+            check()
+            flow = dict(step=step,target=target,rect=rect,point=point,zone=zone,series=folder.name,config=signature,
+                        tick=demo._last_input_tick(),until=time.monotonic()+60.,titles=titles,cursor=current[2])
+            check()
+            return flow,dict(state="observed",message="개인 보관함 확인 완료",series=folder.name,outcome="no_input")
+        if (current[2] != previous["cursor"] or point != previous["point"] or len(previous["titles"])!=2
+                or [area for area,_ in titles] != [area for area,_ in previous["titles"]]
+                or any(not np.array_equal(current[0][area],old) for area,old in previous["titles"])):
+            raise RuntimeError("확인한 창이나 커서가 바뀌었습니다.")
+        titles = previous["titles"]
     elif not input_options.can_open(current[0]) or not matching_label(verified[0],current[0],action.point):
         raise RuntimeError("입력 직전 개인 보관함 글자나 화면이 바뀌었습니다.")
     absolute = rect[0]+point[0],rect[1]+point[1]
     series = folder.name if step == "point_stash" else previous["series"]
-    item = dict(version=1, source="guide_computer_use_demo", autonomous=False, step=step,
+    item = dict(version=1, source="guide_computer_use_demo", autonomous=False, step=step, game=target,
                 series=series, request_id=folder.name, zone=zone, before=before, point=list(point),
                 observed=current[1], issued=time.monotonic(), created_at=time.time(), outcome="unverified")
     check()
@@ -198,7 +239,7 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
             break
         result = cv2.resize(after[0],(960,576),interpolation=cv2.INTER_AREA)
         matches = (input_options.can_open(after[0]) and not scene.paired_storage_panels(result)
-                   if close else scene.personal_stash_visible(result))
+                   if close else confirm_open(after[0],result))
         consecutive = consecutive+1 if matches else 0
         if consecutive >= 2:
             item["outcome"] = "closed" if close else "personal_stash"
@@ -212,5 +253,5 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     if item["outcome"] == "unverified":
         raise RuntimeError("결과가 미확정인 시연은 학습에서 제외했습니다.")
     flow = dict(step=step, target=target, rect=rect, point=point, zone=zone, series=series, config=signature,
-                tick=demo._last_input_tick(), until=time.monotonic()+120.)
+                tick=demo._last_input_tick(), until=time.monotonic()+120.,titles=titles,cursor=after[2])
     return flow, dict(state="recorded", message="가이드 시연 녹화 완료", series=series, outcome=item["outcome"])

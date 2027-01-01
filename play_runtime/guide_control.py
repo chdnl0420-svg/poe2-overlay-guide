@@ -6,7 +6,7 @@ from .state import read
 
 
 WASD_STEPS = ("focus", "open", "input", "selector", "point_wasd", "check_wasd", "wasd", "apply", "close", "restore_selector", "restore_mouse")
-DEMO_STEPS = ("point_stash", "open_stash", "point_close", "close_stash")
+DEMO_STEPS = ("point_stash", "open_stash", "inspect_stash", "point_close", "close_stash")
 WALK_STEPS = ("move_up", "move_down", "move_left", "move_right")
 INPUT_STEPS = {"configure_wasd": WASD_STEPS, "record_stash_demo": DEMO_STEPS, "record_hub_move": WALK_STEPS}
 ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd",
