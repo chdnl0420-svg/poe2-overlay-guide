@@ -120,7 +120,14 @@ def same_titles(raw, titles, *, atlas):
         top = round(.15*original.shape[0])
         bottom = round(.85*original.shape[0])
         if delta.max()>1 or delta[top:bottom,left:right].any() or np.count_nonzero(delta)>delta.size//600:
-            return False
+            if delta.max()>8 or delta[top:bottom,left:right].max()>3:
+                return False
+            glyphs=np.s_[top:bottom,left:right]
+            base=cv2.cvtColor(original[glyphs],cv2.COLOR_BGR2GRAY)
+            actual=cv2.cvtColor(current[glyphs],cv2.COLOR_BGR2GRAY)
+            if (base.std()<12. or actual.std()<12.
+                    or cv2.matchTemplate(actual,base,cv2.TM_CCOEFF_NORMED)[0,0]<.999):
+                return False
     return True
 
 

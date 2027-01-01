@@ -484,6 +484,23 @@ def test_device_must_have_centered_exact_caption_without_a_portal(monkeypatch):
     assert d.clear_device(frame,(120,200))
 
 
+def test_visible_title_survives_subtle_lighting_but_rejects_changed_text_or_shape():
+    from play_runtime import guide_demonstrations as d
+    old=np.full((48,360,3),120,np.uint8)
+    old[14:32,141:219:4]=8
+    titles=[(np.s_[:,:],old.copy())]
+    glow=old.copy()
+    glow[::3,::7,:]+=1
+    glow[2:6,:18]+=5
+    assert d.same_titles(glow,titles,atlas=True)
+    crossed=glow.copy()
+    crossed[24,155:190]=5
+    assert not d.same_titles(crossed,titles,atlas=True)
+    assert not d.same_titles(glow[:,1:],titles,atlas=True)
+    assert not d.same_titles(glow,titles*2,atlas=False)
+    assert not d.same_titles(np.full_like(old,122),[(np.s_[:,:],np.full_like(old,120))],atlas=True)
+
+
 def test_atlas_inspection_requires_world_and_a_safe_close_control(monkeypatch):
     import ui_header_detector as headers
     from play_runtime import guide_demonstrations as d, vision_atlas_mapping as atlas
