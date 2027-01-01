@@ -99,6 +99,43 @@ def test_storage_conflict_proof_records_geometry_not_chat_pixels_or_ocr():
                all(type(n) is int for n in v) for v in t.values())
 
 
+@pytest.mark.parametrize("pitch",[23,26,27])
+def test_periodic_storage_edges_stop_at_sidebar_and_never_cover_chat(pitch):
+    from play_runtime.vision_score_scene import stash_border_only
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[50:465,318:435]=(20,86,45)
+    for i in range(5):
+        y=286+i*pitch
+        frame[y,16:309]=95
+    frame[286,309:316]=50
+    assert stash_border_only(frame,(295,35))
+    for y in (286,319,424):
+        with_chat=frame.copy()
+        with_chat[y,16:348]=130
+        assert not stash_border_only(with_chat,(295,35))
+    dim=frame.copy()
+    dim[420:443,16:348]=13
+    assert not stash_border_only(dim,(295,35))
+    irregular=frame.copy()
+    irregular[286+pitch:286+4*pitch,:,:]=0
+    assert not stash_border_only(irregular,(295,35))
+
+
+def test_recorded_grid_intervals_are_distinct_from_an_added_chat_border():
+    from play_runtime.vision_score_scene import storage_diagnosis
+    f=np.zeros((576,960,3),np.uint8)
+    f[29:42,289:302]=(10,10,185)
+    f[50:465,318:435]=(20,90,35)
+    for y in (286,312,338,364,393):
+        f[y,16:309]=91
+    f[286,309:316]=48
+    check=storage_diagnosis(f)
+    assert check["rows"]==[285,286,311,312,337,338,363,364,392,393]
+    assert check["periodic"] and check["edge_inside"] and not check["personal"]
+    f[363,16:348]=85
+    assert not storage_diagnosis(f)["edge_inside"]
+
+
 def test_ui_interaction_consumes_fresh_post_preflight_evidence_for_every_send():
     from play_runtime.vision_session import _command_observation,_guided_recheck
     from unittest.mock import Mock

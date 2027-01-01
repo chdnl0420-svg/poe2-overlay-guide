@@ -1701,6 +1701,7 @@ def stash_border_only(frame, close):
 def storage_diagnosis(frame):
     from . import demo_recording as demo
     from .vision_atlas_mapping import _detect_inventory_panel_header
+    from ui_header_detector import detect_ui_headers
     left=_stash_close(frame)
     right=_close_button(frame,(929,23,953,54))
     edges=np.diff(cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
@@ -1708,8 +1709,11 @@ def storage_diagnosis(frame):
     limit=left[0]+12-16 if left else edges.shape[1]
     outside=np.abs(edges[rows,limit:])>12
     coverage=(outside.sum(axis=1)*100//max(1,outside.shape[1])).tolist()
+    headers=detect_ui_headers(frame)
+    periodic=bool(left and limit<edges.shape[1] and _periodic_grid_edges(edges,rows,limit))
     return dict(left_x=int(left[0]) if left else 0,left_y=int(left[1]) if left else 0,
                 right_x=int(right[0]) if right else 0,edge_inside=bool(stash_border_only(frame,left)),
+                periodic=periodic,owner_header=bool("stash" in headers.visible_panels and headers.scores.get("stash",0.)>=.8),
                 inventory=bool(_detect_inventory_panel_header(frame,576,960,client_y=True)),
                 chat_edge=bool(demo._chat(frame)),grid=bool(demo._stash_grid_explains_chat(frame)),
                 personal=bool(personal_stash_visible(frame)),rows=(rows[:12]+285).tolist(),
@@ -1736,6 +1740,26 @@ def has_map_stash_anchors(raw):
     return True
 
 
+def _periodic_grid_edges(edges,strong,outer):
+    bands=np.split(strong,np.flatnonzero(np.diff(strong)>3)+1)
+    if len(bands)<4 or any(len(band)<2 or band[-1]-band[0]>3 for band in bands):
+        return False
+    spacing=np.diff([band[0] for band in bands])
+    pitch=float(np.median(spacing))
+    if pitch<8 or np.max(np.abs(spacing-pitch))>pitch*.2:
+        return False
+    transitions=np.median(edges[strong,:outer],axis=1)
+    if np.any(np.abs(transitions)<=18):
+        return False
+    for band in bands:
+        signs=np.sign(np.median(edges[band,:outer],axis=1))
+        if not (signs[0]*signs[-1]<0):
+            return False
+    continuous=np.abs(edges)>5
+    crossing=(continuous[:,:outer].mean(axis=1)>.65)&(continuous[:,outer:].mean(axis=1)>=.4)
+    return not crossing.any()
+
+
 def _stash_border(frame,panel_width,top):
     gray = cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16)
     edges = np.diff(gray,axis=0)
@@ -1752,6 +1776,8 @@ def _stash_border(frame,panel_width,top):
     drop_green = ((drop[:, :, 1].astype(np.int16) - drop[:, :, 0].astype(np.int16) >= 18)
                   & (drop[:, :, 1] >= 55) & (drop[:, :, 1] >= drop[:, :, 2])).mean() if drop.size else 0.
     right_end = max(outer + 8, 316 - 16) if drop_green >= .20 else edges.shape[1]
+    if right_end<edges.shape[1] and _periodic_grid_edges(edges,strong,outer):
+        right_end=edges.shape[1]
     connected = (np.abs(edges[:,outer:min(right_end, outer+12)])>5).mean(axis=1) >= .25
     if np.any(connected[strong] & ((np.abs(edges[strong,outer:right_end])>12).mean(axis=1) > .40)):
         return False
