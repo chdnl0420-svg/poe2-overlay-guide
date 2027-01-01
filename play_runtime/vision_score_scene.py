@@ -2331,6 +2331,44 @@ def _has_portal_plaque(frame, cx, y):
     return bool(np.any((dark_avg[5:-5, 14:-13] >= .5) & (bright_sum[5:-5, 14:-13] >= 30)))
 
 
+def _dim_portals(frame):
+    b,g,r=(channel.astype(np.int16) for channel in cv2.split(frame))
+    dark=(b>r+7)&(b>g+5)&(b<88)
+    mask=cv2.morphologyEx(dark.astype(np.uint8),cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+    contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        area=cv2.contourArea(contour)
+        if len(contour)<5 or not 750<=area<=10000:
+            continue
+        (x,y),(w,h),angle=cv2.fitEllipse(contour)
+        if not (22<w<110 and 48<h<144 and w/h>.28 and 65<=x<895 and 60<=y<435
+                and .82<area*4/(np.pi*w*h)<1.1):
+            continue
+        theta=np.arange(36)*np.pi/18
+        a=np.deg2rad(angle)
+        u,v=np.cos(theta)*(.5*w),np.sin(theta)*(.5*h)
+        radius=np.linspace(.2,1.45,26)[:,None]
+        xx=np.rint(x+radius*(u*np.cos(a)-v*np.sin(a))).astype(int)
+        yy=np.rint(y+radius*(u*np.sin(a)+v*np.cos(a))).astype(int)
+        if xx.min()<0 or yy.min()<0 or xx.max()>=frame.shape[1] or yy.max()>=frame.shape[0]:
+            continue
+        if not dark[round(y),round(x)] or dark[yy[:11],xx[:11]].mean()<.72:
+            continue
+        blue,green,red=(channel[yy[13:],xx[13:]] for channel in (b,g,r))
+        halo=(blue>84)&(blue>green+19)&(blue>red+24)
+        if halo.any(axis=0).mean()>=.78 and (halo&(blue>145)).any(axis=0).mean()>=.3:
+            yield round(x),round(y)
+
+
+def _hub_rings(frame,matcher,kind):
+    locations=list(rings(frame,matcher))
+    if kind=="hideout":
+        for x,y in _dim_portals(frame):
+            if all((cx-x)**2+(cy-y)**2>24**2 for cx,cy in locations):
+                locations.append((x,y))
+    return locations
+
+
 def rings(frame,caption=None):
     ellipses, blue, mask = _portal_ellipses(frame)
     locations = [(x, y) for x, y, _, _, _ in ellipses]
@@ -3575,7 +3613,7 @@ class Reader:
         matcher = (self._portal_caption(frame, lambda text: "".join(text.split()) == "".join(self.return_label.split()))
                    if kind == "hideout" and self.return_label else None)
         ring_pts = tuple(
-            point for point in rings(frame, matcher)
+            point for point in _hub_rings(frame,matcher,kind)
             if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65
         )
         if kind == "hideout":

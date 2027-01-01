@@ -6,6 +6,35 @@ import pytest
 from play_runtime.vision_score_scene import Option, Scene, Target, guided_options
 
 
+@pytest.mark.parametrize("center,axes,angle",[((320,160),(17,43),18),((611,310),(26,37),-28)])
+def test_dim_angled_portal_requires_a_dark_colored_core_and_enclosing_halo(center,axes,angle):
+    import cv2
+    from play_runtime.vision_score_scene import rings,_hub_rings
+    image=np.full((576,960,3),(23,36,71),np.uint8)
+    for core,arc in (((24,24,24),360),((44,12,13),185),((144,54,74),360),((44,12,13),360)):
+        trial=image.copy()
+        cv2.ellipse(trial,center,axes,angle,0,360,core,-1)
+        cv2.ellipse(trial,center,axes,angle,0,arc,(168,64,85),5)
+        found=_hub_rings(trial,None,"hideout")
+        assert not _hub_rings(trial,None,"town")
+        assert not rings(trial)
+        if core==(44,12,13) and arc==360:
+            assert len(found)==1 and np.linalg.norm(np.subtract(found[0],center))<=2
+        else:
+            assert not found
+
+
+def test_dim_ring_does_not_replace_independent_caption_or_hide_a_choice(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[100:180,200:244]=(255,130,30)
+    monkeypatch.setattr(sc,"_dim_portals",lambda f:((340,170),(217,110)))
+    caption=lambda x,y:(x,y+10)
+    original=sc.rings(frame,caption)
+    assert original==[(222,110)]
+    assert sc._hub_rings(frame,caption,"hideout")==original+[(340,170)]
+
+
 def test_close_search_prefilters_blank_centers_and_matches_pixel_reference(monkeypatch):
     from play_runtime import vision_score_scene as sc
     from unittest.mock import Mock
