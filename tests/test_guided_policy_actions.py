@@ -193,7 +193,8 @@ def test_unobserved_scene_and_equipment_only_offer_wait():
 
 def test_worker_rejection_records_known_reason_without_private_text():
     from play_runtime.vision_session import _rejection_code,_sanitize_drop_reason
-    for prefix,reason in (("worker_rejected","stale_observation"),("worker_dispatch","cursor_move_failed")):
+    for prefix,reason in (("worker_rejected","stale_observation"),("worker_dispatch","cursor_move_failed"),
+                          ("worker_rejected","guarded_click"),("worker_rejected","unexpected_click")):
         code=_rejection_code(prefix,reason)
         assert code.replace("_","").isalnum() and code.isascii()
         assert _sanitize_drop_reason(code)!="redacted" and reason in code
@@ -1192,6 +1193,23 @@ def test_framed_dialog_in_front_of_a_world_target_suppresses_game_actions():
     frame[321:323, 151:412] = 99
     scene = Scene("hideout", (Target("stash", (180, 242)),), inventory_closed=True, frame=frame)
     assert guided_options(scene, {"move_up": "w"}) == [Option("wait")]
+
+
+def test_dark_parallel_landscape_edges_need_sides_or_a_distinct_frame():
+    from play_runtime.vision_score_scene import _covered_world
+    rng=np.random.default_rng(8)
+    f=rng.integers(14,30,size=(576,960,3),dtype=np.uint8)
+    f[188:280,235:535]=8
+    for y in range(188,280):
+        f[y,235:235+(y-188)]=20
+        f[y,535-(y-188):535]=20
+    f[188:280,270:494]=8
+    f[187,235:535]=f[280,235:535]=22
+    assert _covered_world(f)
+    assert not _covered_world(f,allow_terrain=True)
+    f[188:280,260:519]=8
+    f[188:280,259]=f[188:280,519]=22
+    assert _covered_world(f,allow_terrain=True)
 
 
 def test_unaligned_texture_cannot_be_a_modal_frame():

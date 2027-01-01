@@ -4368,6 +4368,7 @@ def _score_map_scene(scene, frame, raw, guard, bot, now, detail, panel_veto=None
 
 def _rejection_code(code,detail):
     known=("stale_observation","lost_focus","cursor_move_failed","guard_unavailable",
+           "guarded_click","unexpected_click",
            "binding_changed","unaimed_click","cursor_moved","OUTSIDE_GAME","NO_WINDOW")
     if code in ("worker_dispatch","worker_rejected") and isinstance(detail,str) and detail in known:
         return code+"_"+detail

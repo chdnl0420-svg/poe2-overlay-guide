@@ -1259,6 +1259,12 @@ class ScoreRun:
         self._awaiting_result = None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
         panel_checks=None
+        if (scene.screen in ("field","hideout","town") and len(choices)==1
+                and choices[0].kind=="wait" and scene.frame is not None):
+            from .vision_score_scene import world_input_block,_confirmation_visible
+            block="confirmation" if _confirmation_visible(scene.frame) else world_input_block(scene)
+            if block:
+                panel_checks={"input_block":block}
         if self._stock_checks or (scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals)):
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)
@@ -1313,6 +1319,7 @@ class ScoreRun:
             conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
                                             supply_verified=supply_received and not terminal)
             blocked=(previous.screen in PANEL_SCREENS or previous.screen=="death" or
+                     bool(previous.panel_checks and previous.panel_checks.get("input_block")) or
                      not {"chat_open","unknown_panel","esc_pause","pause_dismiss"}.isdisjoint(previous.signals))
             if blocked and previous.offered==1 and previous.action.kind=="wait" and not terminal:
                 conflict="no_action_available"

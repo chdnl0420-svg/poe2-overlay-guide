@@ -381,6 +381,33 @@ def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monk
         run.close()
 
 
+def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    run=ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(-1.,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda x,m:0
+    frame=np.full((576,960,3),60,np.uint8)
+    try:
+        def step(t,closed):
+            view=Scene("field",life=1.,signals=("life_confirmed",),frame=frame,inventory_closed=closed)
+            pick=run.offer(frame,captured=t,zone="MapA:1",kind="field",scene=view,bound=("move_left",))
+            run.ack(pick,True,t+.01)
+            return pick
+        first=step(1.,False)
+        assert first.offered==1
+        assert step(2.,True).offered>1
+        assert run.policy.updates==0 and not any(run.totals.values())
+        assert first.panel_checks["input_block"]=="inventory"
+        step(3.,True)
+        assert run.policy.updates==1 and run.totals["reward_net"]<0
+    finally:
+        run.close()
+
+
 def test_panel_reward_requires_real_new_progress_not_an_idle_or_repeated_view(tmp_path):
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import Scene,Target

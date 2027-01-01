@@ -704,7 +704,7 @@ def _guided_pointer(scene, action):
     return action.kind == "click" and action.label in _INTERACTIONS.get(scene.screen, ())
 
 
-def _covered_world(frame):
+def _covered_world(frame, *, allow_terrain=False):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_atlas_top_chrome
     if _detect_atlas_top_chrome(frame, *frame.shape[:2]):
@@ -729,10 +729,28 @@ def _covered_world(frame):
         for i, bottom in enumerate(ys):
             eligible = ys[:i][ys[:i] <= bottom - 64]
             if len(eligible):
-                content = gray[eligible[-1]+4:bottom-4, x:x+width]
-                if np.mean(content < 55) >= .89:
+                top=eligible[-1]
+                content = gray[top+4:bottom-4, x:x+width]
+                if np.mean(content < 55) < .89:
+                    continue
+                borders=edges[[top,bottom],x:x+width]
+                if (not allow_terrain or np.median(np.abs(borders))>=18 or np.percentile(content,95)>=55
+                        or np.sign(borders[0].sum())==np.sign(borders[1].sum())):
+                    return True
+                sides=np.diff(gray[top+4:bottom-4].astype(np.int16),axis=1)
+                vertical=np.maximum((sides>6).mean(axis=0),(sides< -6).mean(axis=0))
+                if (vertical[:x+12]>.7).any() and (vertical[x+width-12:]>.7).any():
                     return True
     return False
+
+
+def world_input_block(scene):
+    if not scene.inventory_closed or _is_inventory_panel_open(scene.frame):
+        return "inventory"
+    if scene.frame is None:
+        return ""
+    terrain=scene.screen=="field" and "life_confirmed" in scene.signals and 0.<scene.life<=1.
+    return "panel" if _covered_world(scene.frame,allow_terrain=terrain) else ""
 
 
 def guided_options(scene, bound, *, atlas_bound=False):
@@ -759,8 +777,7 @@ def guided_options(scene, bound, *, atlas_bound=False):
             or not personal_stash_visible(scene.frame)):
         return [wait] + [action for action in options(scene, (), click_durations=(.58,))
                          if action.kind=="click" and action.label=="close" and _guided_pointer(scene,action)]
-    if world and (not scene.inventory_closed or _is_inventory_panel_open(scene.frame)
-                  or (scene.frame is not None and _covered_world(scene.frame))):
+    if world and world_input_block(scene):
         return [wait]
     choices = [wait]
     for action in options(scene, bound, click_durations=(.58,), right_edge=scene.inventory_left):
