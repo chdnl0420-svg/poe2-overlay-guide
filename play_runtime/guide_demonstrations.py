@@ -133,6 +133,9 @@ def rechecked_device(reader,raw,stamp,point,bounds):
 
 
 def atlas_close(frame, reference=None):
+    from .vision_atlas_mapping import _detect_atlas_top_chrome
+    if not _detect_atlas_top_chrome(frame,*frame.shape[:2]):
+        return None
     found = scene._close_button(frame,(585,5,632,43),require_red_base=True)
     if not found or reference is None:
         return found

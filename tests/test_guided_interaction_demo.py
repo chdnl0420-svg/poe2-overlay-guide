@@ -485,6 +485,8 @@ def test_atlas_decoration_and_close_icon_must_not_be_averaged():
     for k in range(-3,4):
         frame[16+k,600+k]=frame[16+k,600-k]=(55,130,210)
     frame[22:42,614:633]=(90,117,136)
+    assert d.atlas_close(frame) is None
+    frame[6:27,410:552]=(42,127,159)
     close=d.atlas_close(frame)
     assert close and abs(close[0]-600)<=2 and abs(close[1]-16)<=2
     frame[9:23,593:607]=0
@@ -650,6 +652,8 @@ def test_atlas_inspection_requires_world_and_a_safe_close_control(monkeypatch):
 
 def test_atlas_close_reference_must_still_be_inside_the_same_red_x(monkeypatch):
     from play_runtime import guide_demonstrations as d
+    from play_runtime import vision_atlas_mapping
+    monkeypatch.setattr(vision_atlas_mapping,"_detect_atlas_top_chrome",lambda *args:True)
     frame=np.zeros((576,960,3),np.uint8)
     monkeypatch.setattr(d.scene,"_close_button",lambda f,b,**kw:(600,16))
     monkeypatch.setattr(d.scene.panels,"_is_red_close_at",lambda f,x,y,**kw:y==15)
