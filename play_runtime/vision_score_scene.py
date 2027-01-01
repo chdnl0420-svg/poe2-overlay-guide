@@ -3154,11 +3154,11 @@ class Reader:
         if not read_stash_title():
             return Scene("stash", (Target("close", close),), signals=("non_personal_stash",))
         targets = [Target("close",close)]
-        if header_only:
-            return Scene("stash",tuple(targets),signals=("personal",))
         from .vision_waystone_supply import visible_tier_tabs
         tier_tabs=visible_tier_tabs(self.original) if self.frame is frame else ()
         targets.extend(Target("tab",pt) for pt,_ in tier_tabs)
+        if header_only:
+            return Scene("stash",tuple(targets),signals=("personal",),tier_tabs=tier_tabs)
         bag_known = True
         if self.frame is frame:
             bag_stones = stamped_cells(self.original)
@@ -3171,15 +3171,15 @@ class Reader:
                 if self.desired_tier == 1 and not self._bag_tiers:
                     confirmed=(pointed and self.item_tier(frame,pointed)==1 and self.confirmed_waystone(frame,pointed,1,{}))
                     return Scene("stash",tuple(targets),signals=("personal","bag_marked"),
-                                 carried_tier=1 if confirmed else None)
+                                 carried_tier=1 if confirmed else None,tier_tabs=tier_tabs)
                 bag = self._bag_candidates(frame,bag_stones,cursor,bag_stones)
                 if any(t.name == "stone" for t in bag):
                     confirmed=(pointed and any(t.name=="stone" and t.point==pointed for t in bag)
                                and self.confirmed_waystone(frame,pointed,self.desired_tier,{}))
                     return Scene("stash",tuple(targets),signals=("personal","bag_marked"),
-                                 carried_tier=self.desired_tier if confirmed else None)
+                                 carried_tier=self.desired_tier if confirmed else None,tier_tabs=tier_tabs)
                 if bag:
-                    return Scene("stash",tuple(targets+bag),signals=("personal",))
+                    return Scene("stash",tuple(targets+bag),signals=("personal",),tier_tabs=tier_tabs)
             stock = stock_cells(self.original)
             if stock:
                 for x,y in stock:
@@ -3508,6 +3508,9 @@ class Reader:
                                     button = (bx, by)
                     if button:
                         targets.append(Target("activate", button))
+                    elif not obs.activate_button_enabled and not any(v.startswith("slot_tier_") for v in signals):
+                        signals.remove("occupied")
+                        signals.append("slot_unverified")
             elif obs.inventory_open:
                 if getattr(obs,"waystone_slot_point",None) and obs.waystone_inserted is False:
                     signals.append("slot_empty")

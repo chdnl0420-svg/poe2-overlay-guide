@@ -1244,6 +1244,7 @@ class ScoreRun:
             cur_need_supply=self.need_waystone_supply()
         changed_tier=False
         if (previous and previous.tier_choice and previous.zone==zone==self.book.private_hub
+                and "bag_unmarked" in previous.signals
                 and kind=="hideout" and not deaths_n and 0.<captured-self.ack_time<=2.8
                 and scene.screen=="stash" and set(scene.signals)=={"personal","bag_unmarked","stock"}
                 and previous.observed_target==("tab",*previous.action.point)

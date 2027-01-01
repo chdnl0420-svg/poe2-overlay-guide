@@ -452,6 +452,33 @@ def _scan_dynamic_blue_nodes(
     ]
 
 
+def _empty_grid_y(bgr,wx0,wx1,wy0,wy1):
+    import cv2
+    import numpy as np
+    h,w=bgr.shape[:2]
+    cw,ch=(wx1-wx0)*w/2,(wy1-wy0)*h/2
+    x0,x1=round(wx0*w-cw),round(wx1*w+cw)
+    y0,y1=round(wy0*h-2*ch),round(wy1*h+ch)
+    if cw<10 or ch<10 or x0<0 or y0<0 or x1>w or y1>h:
+        return None
+    crop=bgr[y0:y1,x0:x1,:3]
+    gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+    cells=[]
+    for x,y,dx,dy,n in cv2.connectedComponentsWithStats((gray<12).astype(np.uint8))[2][1:].tolist():
+        if (not .62*cw<=dx<=1.12*cw or not .62*ch<=dy<=1.12*ch or n<.83*dx*dy
+                or abs(x0+x+dx/2-(wx0*w+1.5*cw))>.5*cw or x-dx<0 or x+dx>=gray.shape[1]):
+            continue
+        right=crop[y+2:y+dy-2,x+2:x+dx-2]
+        left=crop[y+2:y+dy-2,x-dx+1:x-3]
+        if (not left.size or not right.size or any(np.median(v)<2 or v.max()>25 for v in (left,right))
+                or (gray[y:y+dy,x-1]>14).mean()<.75):
+            continue
+        cells.append((x,y,dx,dy))
+    centers=[(y0+y+dy/2)/h for x,y,dx,dy in cells for u,v,du,dv in cells
+             if abs(x-u)<=1 and abs(du-dx)<=2 and abs(dv-dy)<=2 and 0<v-y-dy<=.18*ch]
+    return centers[0] if len(centers)==1 else None
+
+
 def _evaluate_node_panel_at_offset(
     bgr: Any,
     h: int,
@@ -676,6 +703,9 @@ def build_atlas_observation_from_frame(
 
     if top_chrome_open:
         dy_offsets = (0.0, -0.072, -0.08, -0.064, -0.056, -0.048, -0.04, -0.032, -0.024, -0.016, -0.008, 0.012, 0.024)
+        empty_y=_empty_grid_y(bgr,wx0,wx1,wy0,wy1) if inventory_open else None
+        if empty_y is not None:
+            dy_offsets=(empty_y-(wy0+(wy1-wy0)*.25),)
         best_panel: Optional[Dict[str, Any]] = None
         for dy in dy_offsets:
             cand = _evaluate_node_panel_at_offset(
@@ -695,6 +725,8 @@ def build_atlas_observation_from_frame(
                 dy=dy,
                 require_card_backdrop=(dy != 0.0),
             )
+            if empty_y is not None and cand and (cand["waystone_inserted"] or cand["activate_enabled"]):
+                continue
             if (cand is not None and (inventory_open or cand["backdrop_visible"])
                     and (best_panel is None or cand["score"] > best_panel["score"])):
                 best_panel = cand

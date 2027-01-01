@@ -5781,7 +5781,8 @@ def _play(
                             return None
                         moving = (recheck and resolved_kind=="hideout" and choice.kind=="play" and
                                   not choice.point and choice.keys and all(k.startswith("move_") for k in choice.keys))
-                        header_only=(recheck and selected.screen=="stash" and choice.kind=="click" and choice.label=="close")
+                        header_only=(recheck and selected.screen=="stash" and choice.kind=="click"
+                                     and (choice.label=="close" or (choice.label=="tab" and selected.tier_choice is not None)))
                         scene = score_run.observe_choices(frame_to_read, resolved_kind, zone_id, position,
                                                           zone_tracker.is_atlas_map, when, raw, verify_movement=bool(moving),
                                                           header_only=header_only)

@@ -539,8 +539,13 @@ def test_panel_header_recheck_does_not_rescan_bag_and_still_checks_title(monkeyp
     monkeypatch.setattr(sc,"_stash_close",lambda f:(294,35))
     check=reader.stash(frame,None,header_only=True)
     assert check.targets==(Target("close",(294,35)),) and "personal" in check.signals
+    from play_runtime import vision_waystone_supply as supply
+    monkeypatch.setattr(supply,"visible_tier_tabs",lambda f:(((115,99),3),))
+    checked=reader.stash(frame,None,header_only=True)
+    assert Target("tab",(115,99)) in checked.targets and not checked.transfer_points
     title[0]="길드 보관함"
     other=reader.stash(frame,None,header_only=True)
+    assert all(t.name!="tab" for t in other.targets)
     assert "personal" not in other.signals and all(t.name=="close" for t in other.targets)
     frame[29:42,934:947]=0
     assert reader.stash(frame,None,header_only=True) is None
@@ -851,6 +856,41 @@ def test_bag_hover_is_not_a_transfer_permit_and_no_equipment_can_be_a_stone():
     assert [c.point for c in guided_options(verified, ()) if c.kind == "transfer"] == [bag]
     for signals in ((), ("atlas", "selected", "occupied")):
         assert not any(c.kind == "transfer" for c in guided_options(replace(verified, signals=signals), ()))
+
+
+@pytest.mark.parametrize("top",[251,266,294])
+def test_socket_alignment_needs_four_empty_cells_and_ignores_tablet_art(top):
+    from play_runtime import vision_atlas_mapping as mapping
+    img=np.full((576,960,3),38,np.uint8)
+    for y in (top,top+28):
+        for x in (383,408):
+            img[y:y+26,x:x+24]=5
+            img[y+4:y+22,x+7:x+16]=7
+    img[top+65:top+86,385:432]=205
+    assert mapping._empty_grid_y(img,.399,.465,.52,.638)==pytest.approx((top+13)/576,abs=.003)
+    blocked=img.copy()
+    blocked[top+3:top+23,386:402]=(59,95,200)
+    assert mapping._empty_grid_y(blocked,.399,.465,.52,.638) is None
+    img[top:top+54,383:432]=0
+    assert mapping._empty_grid_y(img,.399,.465,.52,.638) is None
+
+
+def test_disabled_unidentified_socket_cannot_claim_a_delivery(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_atlas_mapping import AtlasObservation
+    frame=np.full((576,960,3),45,np.uint8)
+    reader=sc.Reader()
+    reader.bind(frame,frame,2.)
+    monkeypatch.setattr(reader,"region",lambda *a:[])
+    obs=AtlasObservation(zone_kind="hideout",atlas_ui_open=True,atlas_node_selected=True,
+                         inventory_open=True,waystone_inserted=True,activate_button_enabled=False,
+                         waystone_slot_point=(.42,.55))
+    try:
+        view=reader.atlas(frame,obs,None)
+        assert "occupied" not in view.signals and "slot_empty" not in view.signals
+        assert all(t.name not in ("stone","activate")for t in view.targets)
+    finally:
+        reader.close()
 
 
 def test_name_ocr_reuse_requires_all_pixels_and_read_scale(monkeypatch):
