@@ -737,11 +737,37 @@ def _cover_reason(frame,allow_terrain):
                 content = gray[top+4:bottom-4, x:x+width]
                 if np.mean(content < 55) < .89:
                     continue
-                borders=edges[[top,bottom],x:x+width]
                 if not allow_terrain:
                     return "covered_panel"
-                if np.median(np.abs(borders))>=18 or np.percentile(content,95)>=55:
-                    return "panel_contrast"
+                borders=edges[[top,bottom]]
+                if np.median(np.abs(borders[:,x:x+width]))>=18 or np.percentile(content,95)>=55:
+                    def extent(line):
+                        stroke=line*np.sign(np.median(line[x:x+width]))>6
+                        density=np.convolve(stroke,np.ones(16),mode="same")
+                        body=np.flatnonzero(density[x:x+width]>=8)
+                        if not len(body):
+                            return None
+                        center=x+body[len(body)//2]
+                        left=np.flatnonzero(density[:center]<8)
+                        right=np.flatnonzero(density[center:]<8)
+                        return (left[-1] if len(left) else 0, center+right[0] if len(right) else len(line))
+                    first,last=map(extent,borders)
+                    if not first or not last or max(abs(a-b)for a,b in zip(first,last))<=width//4:
+                        return "panel_bounds"
+                ink=cv2.morphologyEx(content,cv2.MORPH_TOPHAT,np.ones((9,9),np.uint8))
+                strokes=(ink>max(12.,ink.mean()+3*ink.std())).astype(np.uint8)
+                glyphs=cv2.connectedComponentsWithStats(strokes)[2][1:]
+                letters=[(u+w//2,row+h,h) for u,row,w,h,n in glyphs if 1<=w<=36 and 6<=h<=32 and n>=6]
+                for u,v,size in letters:
+                    aligned=[p-u for p,q,h in letters if abs(q-v)<=2 and abs(p-u)<=2*size and size/2<=h<=2*size]
+                    if min(aligned)<0<max(aligned):
+                        return "panel_text"
+                def rim(y):
+                    band=edges[max(0,y-6):y+7,x:x+width]
+                    return ((band>12).sum(axis=1).max()>=width*.65
+                            and (band< -12).sum(axis=1).max()>=width*.65)
+                if rim(top) and rim(bottom):
+                    return "panel_rims"
                 sides=np.diff(gray[top+4:bottom-4].astype(np.int16),axis=1)
                 vertical=np.maximum((sides>6).mean(axis=0),(sides< -6).mean(axis=0))
                 if (vertical[:x+12]>.7).any() and (vertical[x+width-12:]>.7).any():
@@ -2649,9 +2675,12 @@ class Reader:
         return self.frontier
 
     def bind(self, frame, original, captured=None):
+        same_sample=(captured is not None and captured==self.captured
+                     and frame is self.frame and original is self.original)
         continuous=captured is not None and self.captured is not None and 0<captured-self.captured<=.35
         self._previous_rings=self._rings if continuous else ()
-        self._prior_marks=self._aim_marks if continuous else ()
+        if not same_sample:
+            self._prior_marks=self._aim_marks if continuous else ()
         self._aim_marks=()
         self._rings=()
         self.frame = frame

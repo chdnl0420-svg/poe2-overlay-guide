@@ -381,6 +381,40 @@ def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monk
         run.close()
 
 
+@pytest.mark.parametrize("changed,expired,death",[(False,False,False),(True,False,False),(False,True,False),(False,False,True)])
+def test_ended_hold_preserves_executed_result_only_for_same_fresh_field(tmp_path,changed,expired,death):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,guided_options
+    from play_runtime.vision_expedition import DEATH_PENALTY
+    run=ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(.6,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    f=np.full((576,960,3),60,np.uint8)
+    bound={"move_up":"w","mouse_right":"Ice_Shot"}
+    live=Scene("field",life=1.,inventory_closed=True,bars=((478,201,60),),signals=("life_confirmed",))
+    choices=guided_options(live,bound)
+    idx=next(i for i,o in enumerate(choices) if o.keys==("move_up","mouse_right") and o.duration>1.)
+    run.policy.choose=lambda s,m:idx
+    try:
+        pick=run.offer(f,scene=live,zone="MapA:1",kind="field",captured=1.,bound=bound)
+        run.ack(pick,True,1.3)
+        run.hold_failed(1.5,"MapA:1","choice_no_longer_available")
+        assert run.pending is None and not run.policy.replay
+        run.policy.choose=lambda s,m:0
+        run.offer(f,scene=Scene("death") if death else live,zone="MapA:2" if changed else "MapA:1",
+                  kind="field",captured=5. if expired else 1.8,bound=bound,deaths=int(death))
+        assert run.pending is None
+        if changed or expired:
+            assert not run.policy.replay
+        else:
+            assert len(run.policy.replay)==1
+            assert run.policy.replay[0][2]==pytest.approx(DEATH_PENALTY if death else .6)
+    finally:
+        run.close()
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun

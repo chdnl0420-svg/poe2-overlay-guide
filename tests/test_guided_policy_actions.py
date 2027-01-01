@@ -1215,6 +1215,20 @@ def test_dark_parallel_landscape_edges_need_sides_or_a_distinct_frame():
     assert _covered_world(f,allow_terrain=True)
 
 
+def test_high_contrast_wall_is_not_a_framed_dialog_in_a_confirmed_field():
+    from play_runtime.vision_score_scene import world_input_block
+    frame=np.full((576,960,3),48,np.uint8)
+    for y in range(171,310):
+        frame[y,80+y:610+y//3]=9
+    frame[211:221,300:495]=72
+    view=Scene("field",life=.8,signals=("life_confirmed",),inventory_closed=True,frame=frame)
+    assert not world_input_block(view)
+    assert world_input_block(Scene("field",life=.8,inventory_closed=True,frame=frame))
+    frame[170:173,254:610]=116
+    frame[308:311,254:610]=116
+    assert world_input_block(view)
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
@@ -1222,6 +1236,19 @@ def test_unaligned_texture_cannot_be_a_modal_frame():
         frame[y:y+2, 211:482:2] = 35
         frame[y:y+2, 212:482:2] = 5
     assert not _covered_world(frame)
+
+
+@pytest.mark.parametrize("intensity",[182,75,39])
+@pytest.mark.parametrize("text",["Continue","OK",""])
+def test_dark_overlay_with_text_and_faint_sides_still_blocks_field_input(intensity,text):
+    import cv2
+    from play_runtime.vision_score_scene import world_input_block
+    frame=np.full((576,960,3),42,np.uint8)
+    frame[165:326]=12
+    cv2.putText(frame,text,(330,260),cv2.FONT_HERSHEY_SIMPLEX,.64,(intensity,)*3,1)
+    view=Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True,frame=frame)
+    assert world_input_block(view)
+    assert guided_options(view,{"move_left":"a"})==[Option("wait")]
 
 
 def test_overtextured_ground_is_not_an_inventory_grid():
@@ -1431,6 +1458,7 @@ def test_ranged_hold_requires_continuous_unique_enemy_under_the_aim(monkeypatch,
         held=next(o for o in guided_options(start,controls) if o.keys==("move_up","mouse_right"))
         def present(t,*bars):
             return sc.guided_action_present(held,"field",view(t,*bars),controls)
+        assert present(1.14,(x+4,164,49))
         assert present(1.14,(x+4,164,49))
         assert present(1.21,(x+7,167,36))
         assert not present(1.3,(x+4,164,29),(x+2,155,60))

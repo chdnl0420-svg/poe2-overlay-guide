@@ -910,6 +910,13 @@ class ScoreRun:
         pending = self.pending or self._awaiting_result
         if pending is not None:
             self._log(pending, "dropped", False, {}, reason=reason)
+        if (pending is self.pending and pending is not None and pending.screen=="field"
+                and pending.action.kind=="play" and pending.action.keys and zone and pending.zone==zone
+                and reason in ("choice_no_longer_available","death_observed")
+                and 0.<captured-self.ack_time<=2.8):
+            self.pending=None
+            self._awaiting_result=pending
+            return
         self._awaiting_result = None
         self.pending = None
         self._reward_net_before = None
@@ -1171,8 +1178,12 @@ class ScoreRun:
         recovery=bool(self._revive_zone is not None and receipt and receipt.screen=="death" and receipt.observed_target
                       and receipt.observed_target[0]=="revive" and receipt.action.kind=="click"
                       and receipt.action.label=="revive" and not deaths_n)
+        released=self._awaiting_result is not None and self._awaiting_result.screen=="field"
         if self._awaiting_result is not None and not recovery and (
-                not zone or self._awaiting_result.zone!=zone or deaths_n or captured-self.ack_time>2.8):
+                not zone or self._awaiting_result.zone!=zone or (deaths_n and not released)
+                or captured-self.ack_time>2.8 or (released and not deaths_n and
+                    (scene is None or scene.screen!="field" or not scene.inventory_closed
+                     or "life_confirmed" not in scene.signals or _in_forbidden_ui(scene.signals)))):
             self.unverified(captured,zone,deaths_n)
             self.interrupt()
         previous = self.pending or self._awaiting_result
@@ -1188,7 +1199,7 @@ class ScoreRun:
         cur_dead_portal, cur_map_cleared, cur_map_overtime, cur_need_supply = self._progress_sensors(
             zone, kind or "other", bool(atlas)
         )
-        holding = (previous is not None and zone == previous.zone and not deaths_n
+        holding = (self.pending is not None and zone == previous.zone and not deaths_n
                    and captured - self.ack_time < previous.action.duration)
         if holding:
             if previous.screen!="death" and scene is not None and scene.screen=="death":
