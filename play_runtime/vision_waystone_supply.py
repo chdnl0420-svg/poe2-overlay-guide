@@ -455,6 +455,21 @@ def _inspected_item(reader,frame,cursor):
     return 0
 
 
+def confirmed_empty_bag(native,frame,tier):
+    from types import SimpleNamespace
+    from .vision_score_scene import paired_storage_panels, _confirmation_visible, _bag_occupied_cells
+    from ui_header_detector import detect_ui_headers
+    if (not isinstance(native,np.ndarray) or native.ndim!=3 or native.shape[0]<1080
+            or not paired_storage_panels(frame) or _confirmation_visible(frame)):
+        return False
+    result=_bag_stock(SimpleNamespace(original=native),frame,None,tier)
+    if result!=(0,60,()) or _bag_occupied_cells(native):
+        return False
+    headers=detect_ui_headers(native)
+    return headers.visible_panels=={"stash","inventory"} and all(
+        headers.scores.get(key,0.)>=.8 for key in ("stash","inventory"))
+
+
 def _bag_stock(reader, frame, cursor, desired=1, supply=None):
     from .vision_score_scene import _grid_axis, _tier_marks
     raw = reader.original

@@ -104,7 +104,7 @@ def request(page, args, *, demonstration=False, walking=False, device=False):
             return {"error": "게임 창, 사용자 입력 또는 직전 시연 단계를 확인할 수 없습니다."}
         if not walking and not follows(step, previous, target, tick):
             return {"error": "같은 게임에서 진행한 직전 시연만 이어갈 수 있습니다."}
-        if step in ("inspect_stash","point_stash","inspect_atlas","point_device") or walking:
+        if step in ("inspect_stash","point_stash","inspect_atlas","point_device","observe_supply") or walking:
             page._demo_flow = None
         page._reset_cancel()
         page._demo_result = dict(step=step, request_id=rid, state="checking", issued_at=issued)
@@ -550,7 +550,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
             vs._hands_off()
             vs._require_idle_keyboard()
         guard()
-        if recording and step in ("inspect_stash","inspect_atlas"):
+        if recording and step in ("inspect_stash","inspect_atlas","observe_supply"):
             from .guide_demonstrations import record
             source = game_frames.GameFrames(lambda: target[0] if demo._target(target) else 0,
                                            itertools.count(1).__next__, True).start()

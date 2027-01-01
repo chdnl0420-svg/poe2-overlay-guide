@@ -8,7 +8,7 @@ import pytest
 
 def test_demo_scope_has_no_free_input_and_requires_a_new_request(monkeypatch, tmp_path):
     from play_runtime import input_options as ctl, guide_control
-    assert set(guide_control.DEMO_STEPS) == {"point_stash", "open_stash", "inspect_stash", "point_close", "close_stash"}
+    assert set(guide_control.DEMO_STEPS) == {"point_stash", "open_stash", "inspect_stash", "point_close", "close_stash","observe_supply"}
     target = (20, 30, 40.)
     monkeypatch.setattr(ctl, "game_identity", lambda: target)
     monkeypatch.setattr(ctl.demo, "_foreground_game", lambda: target)

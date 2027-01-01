@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 
 def test_reliable_online_feedback_accumulates_and_can_reverse_after_area_change(tmp_path):
@@ -113,6 +114,30 @@ def test_online_approach_is_settled_only_by_the_actual_panel_once(tmp_path,monke
         run.close()
 
 
+def test_supply_fact_cannot_manufacture_a_delivery_or_repeat_rewards(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book=Expedition(tmp_path)
+    book.kind="hideout"
+    book.private_hub=book.zone="HideoutA:1"
+    book.supplied=True
+    book.paid_stages.add("supplied")
+    book.save()
+    assert not book.correct_empty_bag("HideoutB:1")
+    for field in ("active_tier","slot_tier"):
+        setattr(book,field,1)
+        assert not book.correct_empty_bag(book.zone)
+        setattr(book,field,None)
+    for stage in ("inserted","activated"):
+        book.stages.add(stage)
+        assert not book.correct_empty_bag(book.zone)
+        book.stages.remove(stage)
+    assert book.correct_empty_bag(book.zone)
+    assert not book.correct_empty_bag(book.zone)
+    restored=Expedition(tmp_path)
+    assert restored.need_supply and not restored.supplied
+    assert restored.paid_stages=={"supplied"} and not restored.cycles
+
+
 def test_black_map_between_title_and_contents_is_not_arrival():
     from play_runtime.vision_score_scene import atlas_content_visible
     frame=np.zeros((576,960,3),np.uint8)
@@ -124,3 +149,80 @@ def test_black_map_between_title_and_contents_is_not_arrival():
     assert not atlas_content_visible(frame)
     frame[104:432,145:597]=48
     assert atlas_content_visible(frame)
+
+
+def test_empty_bag_corrects_stale_supply_even_on_non_map_tab(tmp_path,monkeypatch):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_expedition import Expedition
+    from play_runtime import vision_waystone_supply as stock
+    from play_runtime import vision_score_scene as scene
+    from types import SimpleNamespace
+    import ui_header_detector as ui
+    run=ScoreRun(tmp_path)
+    frame=np.zeros((576,960,3),np.uint8)
+    native=np.zeros((1351,2560,3),np.uint8)
+    run.book.private_hub=run.book.zone=zone="HideoutA:1"
+    run.book.kind="hideout"
+    run.book.supplied=run._hideout_resupplied=True
+    run.book.save()
+    actual=[(0,60,())]
+    headers=SimpleNamespace(visible_panels={"stash","inventory"},scores=dict(stash=.96,inventory=.97))
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:headers)
+    monkeypatch.setattr(scene,"paired_storage_panels",lambda frame:True)
+    monkeypatch.setattr(scene,"_bag_occupied_cells",lambda raw:())
+    monkeypatch.setattr(stock,"stash_tier_slot",lambda *args:None)
+    monkeypatch.setattr(stock,"_bag_stock",lambda *args:actual[0])
+    def observe(t):
+        assert not run._observed_stash_withdrawal(native,frame,None,t,zone,"hideout",0)
+    try:
+        observe(1.)
+        assert run.book.supplied
+        actual[0]=(0,59,())
+        observe(1.5)
+        actual[0]=(0,60,())
+        observe(2.)
+        assert run.book.supplied
+        run.book.slot_tier=1
+        observe(3.)
+        assert run.book.supplied
+        run.book.slot_tier=None
+        headers.visible_panels={"inventory"}
+        observe(4.)
+        headers.visible_panels={"stash","inventory"}
+        observe(5.)
+        assert run.book.supplied
+        observe(5.5)
+        assert not run.book.supplied and not run._hideout_resupplied
+        assert run.need_waystone_supply() and run._progress_sensors(zone,"hideout",False)[3]
+        restored=Expedition(tmp_path/"score_rl")
+        assert restored.need_supply and not restored.supplied
+        assert not run.approved and not run.policy.updates
+    finally:
+        run.close()
+
+
+def test_guide_inventory_probe_updates_only_verified_supply_facts(tmp_path,monkeypatch):
+    from play_runtime import guide_demonstrations as d, vision_waystone_supply
+    from play_runtime.vision_expedition import Expedition
+    from unittest.mock import Mock
+    import json
+    book=Expedition(tmp_path/"score_rl")
+    book.zone=book.private_hub="HideoutA:1"
+    book.kind="hideout"
+    book.supplied=True
+    book.atlas_reset_for_supply=True
+    book.paid_stages.add("supplied")
+    book.save()
+    before=json.loads(book.path.read_text())
+    frame=np.zeros((1080,1920,3),np.uint8)
+    def views():
+        return Mock(side_effect=[(frame,21.,(502,290)),(frame.copy(),21.5,(502,290))])
+    monkeypatch.setattr(vision_waystone_supply,"confirmed_empty_bag",lambda *args:True)
+    monkeypatch.setattr(d,"confirm_open",lambda *args,**kw:True)
+    check=Mock(side_effect=[None,RuntimeError("stopped")])
+    with pytest.raises(RuntimeError):
+        d.observe_supply(tmp_path,book.zone,views(),check)
+    assert json.loads(book.path.read_text())==before
+    _,data=d.observe_supply(tmp_path,book.zone,views(),lambda:None)
+    assert data["outcome"]=="empty_inventory" and data["changed"] is True
+    assert json.loads(book.path.read_text())==dict(before,supplied=False,need_supply=True)

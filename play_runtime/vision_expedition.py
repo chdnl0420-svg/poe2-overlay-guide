@@ -150,9 +150,10 @@ class Expedition:
     hub_events = ("atlas", "selected", "inserted", "activated")
     points = {"atlas": .9, "selected": .65, "inserted": 1.25, "activated": 2.}
 
-    def __init__(self, root):
+    def __init__(self, root, *, inspection=False):
         self.path = Path(root) / "expedition_v1.json"
         data = json.loads(self.path.read_text(encoding="utf8")) if self.path.is_file() else {}
+        self._inspection = data if inspection else None
         self.zone = data.get("zone", "")
         self.kind = data.get("kind", "")
         self.seen = set(data.get("seen", ()))
@@ -197,7 +198,7 @@ class Expedition:
         self.active_tier = data.get("active_tier")
         self.run_deaths = data.get("run_deaths",0)
         self.streak = 0
-        if (self.supplied and (not self.unfinished or self._replacement())
+        if (not inspection and self.supplied and (not self.unfinished or self._replacement())
                 and not self.atlas_reset_for_supply
                 and self.stages.isdisjoint(("inserted", "activated"))):
             self.stages.difference_update(("atlas", "selected"))
@@ -226,8 +227,27 @@ class Expedition:
                     shortage_from=self.shortage_from,
                     atlas_reset_for_supply=self.atlas_reset_for_supply,
                     need_supply=self.need_supply)
+        if self._inspection is not None:
+            if json.loads(self.path.read_text(encoding="utf8"))!=self._inspection:
+                raise OSError("stale inventory observation")
+            data=dict(self._inspection,supplied=self.supplied,need_supply=self.need_supply)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
+
+    def correct_empty_bag(self,zone):
+        if (not self.supplied or not zone or self.zone!=zone or self.slot_tier or self.active_tier
+                or not self.stages.isdisjoint(("inserted","activated")) or not self._matches_hub(self.kind,zone)):
+            return False
+        prior=self.need_supply
+        self.supplied=False
+        self.need_supply=True
+        try:
+            self.save()
+        except OSError:
+            self.supplied=True
+            self.need_supply=prior
+            return False
+        return True
 
     def note_result(self, zone, scores):
         if zone in self.play_seconds:

@@ -278,6 +278,7 @@ class ScoreRun:
         self._hideout_resupplied = bool(self.book.supplied and not self.book.need_supply)
         self._stash_stock = None
         self._stash_probe = None
+        self._empty_bag_view = None
         self._repeat_action_key = None
         self._repeat_streak = 0
         self._stagnant_since = None
@@ -567,14 +568,38 @@ class ScoreRun:
         )
         return panel is not None
 
+    def _reconcile_supply(self,native,frame,captured,zone):
+        from .vision_waystone_supply import confirmed_empty_bag
+        previous,self._empty_bag_view = self._empty_bag_view,None
+        if (not self.book.supplied or self.book.slot_tier or self.book.active_tier
+                or not self.book.stages.isdisjoint(("inserted","activated"))
+                or not confirmed_empty_bag(native,frame,self.book.desired_tier)):
+            return
+        identity=zone,native.shape,self.book.desired_tier
+        if not previous or previous[0]!=identity or not 0<captured-previous[1]<=3.:
+            self._empty_bag_view=identity,captured
+            return
+        if captured-previous[1]<.3:
+            self._empty_bag_view=previous
+            return
+        if not self.book.correct_empty_bag(zone):
+            return
+        self._need_waystone_supply=True
+        self._hideout_resupplied=False
+        self.journal.append(dict(event="supply_observation",reason="verified_empty_inventory",
+                                 session=self.session,instance=zone,captured=captured,
+                                 first_seen=previous[1],free_cells=60,t=time.time()))
+
     def _observed_stash_withdrawal(self, native, frame, cursor, captured, zone, kind, deaths):
         from .vision_waystone_supply import _bag_stock, stash_tier_slot
 
         if (deaths or not zone or normalize_zone_kind(kind) != "hideout"
                 or not (zone == self.book.private_hub or self.book.is_endgame_town(zone))
                 or not isinstance(native, np.ndarray) or native.ndim != 3 or native.shape[0] < 1080):
+            self._empty_bag_view=None
             self._clear_stash_observation()
             return False
+        self._reconcile_supply(native,frame,captured,zone)
         tier = self.book.desired_tier
         slot = stash_tier_slot(native, tier)
         if not slot or type(slot[1]) is not int:
@@ -743,6 +768,7 @@ class ScoreRun:
             self.book.portals.add(zone)
 
     def hold_failed(self, captured, zone, reason):
+        self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
         if self.pending is not None:
@@ -751,6 +777,7 @@ class ScoreRun:
         self._reward_net_before = None
 
     def unverified(self, captured, zone, deaths):
+        self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
         if self.pending is not None:
@@ -760,6 +787,7 @@ class ScoreRun:
         self._policy_predecessor = None
 
     def interrupt(self):
+        self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
         self.pending = self.proposal = self._pending_ctx = None

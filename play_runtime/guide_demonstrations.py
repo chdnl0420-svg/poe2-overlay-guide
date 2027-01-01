@@ -42,7 +42,7 @@ def confirm_open(raw, small, *, titles=None):
 def follows(step, previous, target, tick):
     if tick is None:
         return False
-    if step in ("point_stash","inspect_stash","point_device","inspect_atlas"):
+    if step in ("point_stash","inspect_stash","point_device","inspect_atlas","observe_supply"):
         return True
     required = {"open_stash": "point_stash", "point_close": "inspect_stash", "close_stash": "point_close",
                 "open_device":"point_device","point_atlas_close":"inspect_atlas","close_atlas":"point_atlas_close"}
@@ -229,6 +229,27 @@ def record_walk(step, folder, zone, key, capture, send, check, *, target):
     return None,dict(state="recorded",message="이동 시연 저장 완료",series=folder.name,outcome=item["outcome"])
 
 
+def observe_supply(root,zone,capture,check):
+    from .vision_expedition import Expedition
+    from .vision_waystone_supply import confirmed_empty_bag
+    book=Expedition(root/"score_rl",inspection=True)
+    titles=[]
+    first=None
+    for _ in range(2):
+        raw,stamp,cursor=capture()
+        frame=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
+        if (not confirm_open(raw,frame,titles=titles)
+                or not confirmed_empty_bag(raw,frame,book.desired_tier)):
+            raise RuntimeError("개인 보관함과 가방의 빈 60칸을 모두 확인하지 못했습니다.")
+        if first and (first[1]!=cursor or not .3<=stamp-first[0]<=3.):
+            raise RuntimeError("가방 상태를 독립된 두 화면에서 확인하지 못했습니다.")
+        first=stamp,cursor
+        check()
+    changed=book.correct_empty_bag(zone)
+    return None,dict(state="observed",message="가방 보급 상태 확인 완료",outcome="empty_inventory",
+                     changed=changed,need_supply=book.need_supply)
+
+
 def record(step, folder, previous, source, target, rect, signature, watch, send, *, walk_key=None):
     from . import controller
     tracker = session._build_zone_tracker(controller=controller)
@@ -240,7 +261,7 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     if step in guide_control.WALK_STEPS:
         if walk_key not in ("W","A","S","D"):
             raise RuntimeError("시연 이동 키 오류")
-    elif step not in ("point_stash","inspect_stash","point_device","inspect_atlas") and (not follows(step, previous, target, demo._last_input_tick())
+    elif step not in ("point_stash","inspect_stash","point_device","inspect_atlas","observe_supply") and (not follows(step, previous, target, demo._last_input_tick())
             or previous["zone"] != zone or previous["rect"] != rect or previous["config"] != signature):
         raise RuntimeError("이전 시연과 같은 환경이 아닙니다.")
     def check():
@@ -254,6 +275,8 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
             raise RuntimeError("게임 화면 크기가 변경되었습니다.")
         cursor = game_frames._cursor()
         return frame, stamp, (cursor[0]-rect[0],cursor[1]-rect[1])
+    if step=="observe_supply":
+        return observe_supply(folder.parent.parent,zone,capture,check)
     folder.mkdir(parents=True, exist_ok=False)
     if step in guide_control.WALK_STEPS:
         return record_walk(step,folder,zone,walk_key,capture,send,check,target=target)
