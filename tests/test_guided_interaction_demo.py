@@ -208,6 +208,40 @@ def test_foreground_motion_outside_unchanged_lettering_is_not_a_changed_caption(
     assert not matching_label(frame,current,(120,153))
 
 
+def test_confirmed_caption_separates_neighbouring_glare_without_losing_either_side():
+    from play_runtime import guide_demonstrations as d
+    old=np.full((1152,1920,3),22,np.uint8)
+    old[298:314,210:271:3]=219
+    new=old.copy()
+    new[277:320,173:199]=245
+    bounds=[(105,135),(105,136)]
+    assert d.isolated_caption(old,new,(120,153),bounds)
+    for start in (211,238,265):
+        other=new.copy()
+        other[298:314,start:start+5]=0
+        assert not d.isolated_caption(old,other,(120,153),bounds)
+    new[298:314,196:218]=241
+    assert not d.isolated_caption(old,new,(120,153),bounds)
+
+
+def test_ocr_span_keeps_external_characters_past_dark_spaces_in_the_middle():
+    from play_runtime import guide_demonstrations as d
+    before=np.full((576,960,3),18,np.uint8)
+    before[157:164,290:311:2]=225
+    before[157:164,282:285]=before[157:164,316:319]=225
+    assert not d.isolated_caption(before,before,(300,160),[])
+    spans=[(282,319),(281,319)]
+    assert d.isolated_caption(before,before,(300,160),spans)
+    changed=before.copy()
+    changed[157:164,316:319]=0
+    assert not d.isolated_caption(before,changed,(300,160),spans)
+    changed=before.copy()
+    changed[157:164,322:324]=225
+    probe=Mock()
+    probe.region.side_effect=lambda f,box,scale:[dict(text="지도 장치 외",x=282-box[0],y=157-box[1],w=42,h=7)]
+    assert not d.rechecked_device(probe,changed,3.,(300,160),spans)
+
+
 def test_native_center_is_stable_and_one_ocr_vote_is_never_enough():
     from play_runtime import vision_score_scene as s
     frame=np.zeros((576,960,3),np.uint8)

@@ -74,7 +74,37 @@ def clear_device(frame, point):
             and scene._safe_device_point(*point,ellipses,blue,frame=frame,ring_pts=scene.rings(frame))==point)
 
 
-def device_caption(reader,frame,point):
+def isolated_caption(prior,current,point,bounds):
+    if prior.shape!=current.shape or prior.ndim!=3 or len(bounds)<2:
+        return False
+    h,w=prior.shape[:2]
+    x,y=point
+    if not 26<x<934 or not 7<y<569:
+        return False
+    area=np.s_[round((y-5)*h/576):round((y+5)*h/576),round((x-24)*w/960):round((x+24)*w/960)]
+    a,b=prior[area],current[area]
+    if not a.size:
+        return False
+    dark=np.maximum(a.max(axis=(0,2)),b.max(axis=(0,2)))<100
+    center=len(dark)//2
+    if not all(start<x<end for start,end in bounds):
+        return False
+    radius=max(max(x-start,end-x) for start,end in bounds)
+    base=int(np.ceil(radius*w/960))
+    gutter=max(2,round(3*w/960))
+    edge=next((r for r in range(base,center-gutter+1)
+               if dark[center-r-gutter:center-r].all() and dark[center+r:center+r+gutter].all()),None)
+    if edge is None:
+        return False
+    a,b=a[:,center-edge:center+edge],b[:,center-edge:center+edge]
+    ink=(a.min(axis=2)>120)|(b.min(axis=2)>120)
+    if min(ink[:,:edge].sum(),ink[:,edge:].sum())<6:
+        return False
+    delta=cv2.absdiff(a,b).max(axis=2)
+    return bool(delta[ink].max()<80 and np.mean((delta>30)&ink)<.006)
+
+
+def device_caption(reader,frame,point,*,bounds=None):
     if not clear_device(frame,point):
         return False
     x,y = point
@@ -88,10 +118,18 @@ def device_caption(reader,frame,point):
             start = min(r["x"] for r in words)+box[0]
             end = max(r["x"]+r["w"] for r in words)+box[0]
             if start<x<end and abs((start+end)/2-x)<=5:
+                if bounds is not None:
+                    bounds.append((start,end))
                 break
         else:
             return False
     return True
+
+
+def rechecked_device(reader,raw,stamp,point,bounds):
+    small=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
+    reader.bind(small,raw,stamp)
+    return device_caption(reader,small,point,bounds=bounds)
 
 
 def atlas_close(frame, reference=None):
@@ -259,7 +297,8 @@ def inventory_close(raw,small,titles=None):
     return pt
 
 
-def observed(reader, raw, stamp, close, *, titles=None, device=False, reference=None, node=False, inventory=False):
+def observed(reader, raw, stamp, close, *, titles=None, device=False, reference=None, node=False, inventory=False,
+             caption_bounds=None):
     small = cv2.resize(raw, (960, 576), interpolation=cv2.INTER_AREA)
     if session._score_frame_safety(small) or demo._pause_menu(small) or scene._confirmation_visible(small):
         raise RuntimeError("다른 창이 열려 시연을 멈췄습니다.")
@@ -296,8 +335,8 @@ def observed(reader, raw, stamp, close, *, titles=None, device=False, reference=
     if len(choices) != 1:
         raise RuntimeError("유일한 안전 시연 대상을 확인하지 못했습니다.")
     x, y = choices[0].point
-    verify = device_caption if device else scene.verified_stash_caption
-    if not close and not verify(reader,small,(x,y)):
+    if not close and not (device_caption(reader,small,(x,y),bounds=caption_bounds) if device
+                          else scene.verified_stash_caption(reader,small,(x,y))):
         raise RuntimeError("시연 대상 표지와 주변 글씨를 구분하지 못했습니다.")
     return view, choices[0]
 
@@ -417,22 +456,33 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         reader.warmup()
         first = capture()
         reference = previous["anchor"] if node or (device and close and not inspecting) else None
-        view, action = observed(reader,*first[:2],close,device=device,reference=reference,node=node,inventory=inventory)
+        bounds=[]
+        extra=dict(caption_bounds=bounds) if device and not close and not node else {}
+        view, action = observed(reader,*first[:2],close,device=device,reference=reference,node=node,inventory=inventory,**extra)
         point = round(action.point[0]*rect[2]/960),round(action.point[1]*rect[3]/576)
         if not aim and not inspecting and (point != previous["point"] or first[2] != point):
             raise RuntimeError("확인한 시연 표지 또는 커서가 이동했습니다.")
         before = save_observation(folder, "before", *first)
         current = capture()
-        latest, choice = observed(reader,*current[:2],close,titles=titles,device=device,reference=action.point,node=node,inventory=inventory)
+        latest, choice = observed(reader,*current[:2],close,titles=titles,device=device,reference=action.point,node=node,inventory=inventory,**extra)
+        def match_caption(first_frame,last_frame,point):
+            if device:
+                return len(bounds) in (4,6) and isolated_caption(first_frame,last_frame,point,bounds)
+            return matching_label(first_frame,last_frame,point)
         stable = (stable_node(view,latest,action.point) if node else
                   scene.stable_target_patch(view,latest,action.point) if close
-                  else matching_label(first[0],current[0],action.point))
+                  else match_caption(first[0],current[0],action.point))
         if action != choice or current[2] != first[2] or not first[1] < current[1] or not stable:
             raise RuntimeError("시연 표지가 달라졌습니다.")
+        verified = current
+        if extra:
+            current = capture()
+            if not rechecked_device(reader,*current[:2],action.point,bounds) or len(bounds)!=6:
+                raise RuntimeError("입력 직전 장치 이름을 확인하지 못했습니다.")
     finally:
         reader.close()
-    verified = current
-    current = capture()
+    if not extra:
+        current = capture()
     if current[2] != verified[2] or not 0 < current[1] - verified[1] <= .55:
         raise RuntimeError("입력 직전 화면 시각 또는 커서가 바뀌었습니다.")
     if node:
@@ -470,10 +520,8 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
                     else not same_titles(current[0],previous["titles"],atlas=device))):
             raise RuntimeError("확인한 창이나 커서가 바뀌었습니다.")
         titles = previous["titles"]
-    elif not input_options.can_open(current[0]) or not matching_label(verified[0],current[0],action.point):
+    elif not input_options.can_open(current[0]) or not match_caption(verified[0],current[0],action.point):
         raise RuntimeError("입력 직전 표지나 화면이 바뀌었습니다.")
-    elif device and not clear_device(cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA),action.point):
-        raise RuntimeError("장치 표지 근처에 포탈이 나타났습니다.")
     absolute = rect[0]+point[0],rect[1]+point[1]
     series = folder.name if step in ("point_stash","point_device") else previous["series"]
     item = dict(version=1, source="guide_computer_use_demo", autonomous=False, step=step, game=target,
