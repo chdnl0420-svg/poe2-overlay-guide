@@ -1,10 +1,12 @@
 import argparse
+import io
 import json
 import math
 import os
 from pathlib import Path
 import random
 import sys
+import tempfile
 
 import cv2
 import numpy as np
@@ -14,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from play_runtime.vision_reward_net import VisionRewardNet
+from play_runtime.vision_policy_evidence import open_shared
 from play_runtime.vision_score_policy import ScorePolicy
 from play_runtime.vision_score_scene import (
     ACTION_DIM,
@@ -115,11 +118,46 @@ def _match_pure_option(all_opts, actions, cursor, dt=0.5):
     return all_opts[0]
 
 
+def checked_panel_action(actions, cursor, dt, before, after, score):
+    from play_runtime.vision_score_scene import Option, verified_panel_score
+    from tools.demonstration_inputs import verified_socket_source
+    if (not isinstance(actions,(list,tuple)) or not actions
+            or not isinstance(cursor,(list,tuple)) or len(cursor)!=2
+            or any(type(v) not in (float,int) or not math.isfinite(v) for v in cursor)):
+        return None
+    x,y=map(round,_to_960_point(cursor))
+    if not (0<=x<960 and 0<=y<576 and 0<dt<=3.):
+        return None
+    names=[str(value).strip().lower() for value in actions]
+    labels=[a for a in names if a.startswith(("click/","transfer/"))]
+    if len(labels)>1:
+        return None
+    if labels:
+        kind,label=labels[0].split("/",1)
+        if not label or len(names)!=1:
+            return None
+    else:
+        kind="transfer" if any(a in ("ctrl","control") or a.startswith("transfer") for a in names) else "click"
+        label=""
+    candidate=Option(kind,point=(x,y),duration=dt,label=label)
+    if kind=="transfer" and (label!="stone" or not verified_socket_source(before,(x,y))):
+        return None
+    if not label and score is not None and score>0:
+        return None
+    if verified_panel_score(candidate,before,after,score):
+        return None
+    return candidate
+
+
 def _load_image_960(path_str):
     p = Path(path_str)
     if not p.is_file():
         return None
-    img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+    with open_shared(p) as stream:
+        image = stream.read()
+    if not image:
+        return None
+    img = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
     if img is None or img.ndim != 3:
         return None
     if img.shape[:2] != (576, 960):
@@ -135,7 +173,9 @@ def _collect_scored_rows(scored_files, max_samples):
         p = Path(fpath)
         if not p.is_file():
             continue
-        with p.open("r", encoding="utf-8", errors="ignore") as fh:
+        with open_shared(p) as source:
+            snapshot=source.read()
+        with io.StringIO(snapshot.decode("utf-8",errors="ignore")) as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -206,7 +246,9 @@ def _collect_recording_rows(recording_dirs, max_per_dir=120):
         if not manifest_path.is_file():
             continue
         entries = []
-        with manifest_path.open("r", encoding="utf-8", errors="ignore") as fh:
+        with open_shared(manifest_path) as source:
+            snapshot=source.read()
+        with io.StringIO(snapshot.decode("utf-8",errors="ignore")) as fh:
             for line in fh:
                 try:
                     entries.append(json.loads(line))
@@ -280,8 +322,6 @@ def bootstrap_pure_policy(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     target_npz = out_path / "score_policy_v1.npz"
-    if fresh and target_npz.is_file():
-        target_npz.unlink()
     all_opts = pure_options(_ALL_BOUND, atlas_bound=True)
     rep_opts = [
         all_opts[0],
@@ -310,6 +350,10 @@ def bootstrap_pure_policy(
             continue
         f_prev = _load_image_960(prev_bp) if prev_bp else None
         opt = _match_pure_option(all_opts, acts, cur, dt=dt)
+        if opt.kind in ("click","transfer"):
+            opt=checked_panel_action(acts,cur,dt,f_b,f_a,score)
+            if opt is None:
+                continue
         if score is None:
             if net is None:
                 continue
@@ -317,12 +361,18 @@ def bootstrap_pure_policy(
             score, _, _ = net.predict(f_b, f_a, opt.point, rn_vec, zk)
             if not math.isfinite(score):
                 continue
+            if opt.kind in ("click","transfer") and checked_panel_action(acts,cur,dt,f_b,f_a,score) is None:
+                continue
         st = encode_visual_state(f_b, f_prev, zone_kind=zk, prev_cursor=_to_960_point(cur))
         vec = pure_features(f_b, [opt], prev_frame=f_prev)[0]
         next_st = encode_visual_state(f_a, f_b, zone_kind=zk, prev_cursor=opt.point, prev_action_vec=vec)
         next_vecs = pure_features(f_a, rep_opts, prev_frame=f_b)
         prepared.append((st, vec, float(score), next_st, next_vecs, 2 if is_fresh else 1))
-    policy = ScorePolicy(out_path, STATE_DIM, ACTION_DIM, seed=seed, group_by=pure_action_groups)
+    if not prepared:
+        raise ValueError("no verified samples for pretraining")
+    with tempfile.TemporaryDirectory(dir=out_path) as staging:
+        policy = ScorePolicy(staging if fresh else out_path, STATE_DIM, ACTION_DIM, seed=seed, group_by=pure_action_groups)
+    policy.path = target_npz
     rng = random.Random(seed)
     for _ in range(max(1, int(epochs))):
         rng.shuffle(prepared)

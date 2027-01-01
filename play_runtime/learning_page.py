@@ -2206,9 +2206,8 @@ class LearningPage(QtWidgets.QWidget):
                 return ""
             return "현재 사용 중인 모델과 시험 통과 모델을 대조해야 합니다."
         if report.get("stage") == "needs_evidence":
-            return (f"저장 화면 {report.get('archive_passed', 0)}/{report.get('archive_total', 0)}  "
-                    f"별도 시험 {report.get('held_passed', 0)}/{report.get('held_total', 0)}  "
-                    f"미통과 {report.get('remaining', 0)}건. 추가 자료가 필요합니다.")
+            from .offline_review import review_notice
+            return review_notice(report)
         return "저장 화면 검증을 마쳐야 AI 플레이를 시작할 수 있습니다."
 
     def _vision_model_snapshot(self):

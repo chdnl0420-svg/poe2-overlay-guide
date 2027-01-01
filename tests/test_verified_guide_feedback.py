@@ -123,6 +123,30 @@ def test_brief_occlusion_preserves_only_verified_net_progress_not_the_hidden_ste
         credited_rows([a,b,c,dict(click,split="validation")])
 
 
+def test_archived_positive_cannot_teach_a_misopened_stash_or_replace_an_existing_checkpoint(monkeypatch,tmp_path):
+    import cv2
+    from tools import pretrain_pure_score_policy as prep
+    from play_runtime import vision_score_scene as scene
+    f=np.full((576,960,3),50,np.uint8)
+    image=tmp_path/"sample.png"
+    cv2.imwrite(str(image),f)
+    checkpoint=tmp_path/"score_policy_v1.npz"
+    checkpoint.write_bytes(b"existing")
+    log=tmp_path/"history.jsonl"
+    data=dict(actions=["click/stash"],cursor=[.31,.34],api_score=1.5,kind="hideout",
+              before_path=str(image),after_path=str(image))
+    log.write_text(json.dumps(data)+"\n")
+    monkeypatch.setattr(scene,"personal_stash_visible",lambda f:False)
+    with pytest.raises(ValueError):
+        prep.bootstrap_pure_policy(tmp_path,scored_files=[log],epochs=1)
+    assert checkpoint.read_bytes()==b"existing"
+    assert prep.checked_panel_action(data["actions"],data["cursor"],.5,f,f,1.5) is None
+    assert prep.checked_panel_action(["transfer/stone"],data["cursor"],.5,f,f,1.5) is None
+    monkeypatch.setattr(scene,"personal_stash_visible",lambda frame:frame is not f)
+    candidate=prep.checked_panel_action(data["actions"],data["cursor"],.5,f,f.copy(),1.5)
+    assert candidate.label=="stash" and candidate.point==(298,196)
+
+
 def test_pinned_reviews_and_offline_training_leave_the_active_model_untouched(tmp_path):
     from play_runtime.vision_score_scene import STATE_DIM,ACTION_DIM
     from play_runtime.vision_score_policy import ScorePolicy

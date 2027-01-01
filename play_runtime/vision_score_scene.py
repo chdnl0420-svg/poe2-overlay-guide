@@ -1522,7 +1522,18 @@ def atlas_content_visible(frame):
 def paired_storage_panels(frame):
     if not isinstance(frame,np.ndarray) or frame.shape!=(576,960,3) or frame.dtype!=np.uint8:
         return False
-    return bool(_stash_close(frame) and _close_button(frame,(929,23,953,54)) and _is_inventory_panel_open(frame))
+    close=_stash_close(frame)
+    if not (close and _close_button(frame,(929,23,953,54)) and _is_inventory_panel_open(frame)):
+        return False
+    if not stash_border_only(frame,close):
+        from ui_header_detector import detect_ui_headers
+        from .vision_atlas_mapping import _detect_atlas_top_chrome
+        if _detect_atlas_top_chrome(frame,576,960) and _close_button(frame,(585,5,632,43),require_red_base=True):
+            headers=detect_ui_headers(frame)
+            if (headers.visible_panels in ({"world"},{"world","inventory"})
+                    and headers.scores.get("world",0.)>=.8):
+                return False
+    return True
 
 
 def personal_stash_visible(frame):
@@ -1545,7 +1556,7 @@ def verified_socket_change(before, after):
     views = []
     for image in (before, after):
         if (not isinstance(image,np.ndarray) or image.shape!=(576,960,3) or _confirmation_visible(image)
-                or "world" not in detect_ui_headers(image).visible_panels):
+                or detect_ui_headers(image).visible_panels not in ({"world"},{"world","inventory"})):
             return False
         observation = build_atlas_observation_from_frame(image, zone_kind="hideout")
         if not (observation.atlas_ui_open and observation.inventory_open and observation.atlas_node_selected

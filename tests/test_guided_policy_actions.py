@@ -274,6 +274,29 @@ def test_stash_click_requires_two_positioned_stable_views_after_pointer_motion()
         assert run(stable,stale)==(False,["mouse_curve"])
 
 
+def test_world_and_inventory_are_not_a_stash_when_only_an_unrelated_red_patch_is_present(monkeypatch):
+    import ui_header_detector
+    from play_runtime import vision_score_scene as s,vision_atlas_mapping as m
+    f=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(s,"_stash_close",lambda frame:(334,43))
+    monkeypatch.setattr(s,"_close_button",lambda *a,**kw:(942,35))
+    monkeypatch.setattr(s,"_is_inventory_panel_open",lambda frame:True)
+    monkeypatch.setattr(s,"stash_border_only",lambda *a:False)
+    monkeypatch.setattr(m,"_detect_atlas_top_chrome",lambda *a:True)
+    ui=SimpleNamespace(visible_panels={"world"},scores={"world":.9})
+    monkeypatch.setattr(ui_header_detector,"detect_ui_headers",lambda f:ui)
+    assert not s.paired_storage_panels(f)
+    ui.visible_panels={"world","inventory"}
+    assert not s.paired_storage_panels(f)
+    for names in (set(),{"inventory"},{"stash"},{"world","stash"}):
+        ui.visible_panels=names
+        assert s.paired_storage_panels(f)
+    ui.visible_panels={"world"}
+    monkeypatch.setattr(s,"stash_border_only",lambda *a:True)
+    assert s.paired_storage_panels(f)
+    assert not s.personal_stash_visible(f)
+
+
 def test_wrong_ownership_cannot_be_relabelled_as_a_generic_world_click(monkeypatch):
     from play_runtime import vision_score_scene as module
     before=np.zeros((576,960,3),np.uint8)

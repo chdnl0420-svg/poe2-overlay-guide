@@ -38,7 +38,7 @@ def verify_request(directory,fingerprint):
 
 
 def _identity(fingerprint):
-    return hashlib.sha256(("guide-offline-v5/"+fingerprint).encode()).hexdigest()
+    return hashlib.sha256(("guide-offline-v6/"+fingerprint).encode()).hexdigest()
 
 
 def register_request(root,study,fingerprint):
@@ -111,7 +111,7 @@ def evaluate(model,trials,cancel=None):
         reason=("tie" if not unique else "incorrect_target" if case["avoid"] else
                 "same_label" if labels and labels[idx]==labels[chosen] else "different_action")
         cases[tag]=dict(correct=bool(valid),selected=chosen,expected=idx,avoid=bool(case["avoid"]),
-                        reason="" if valid else reason,
+                        reason="" if valid else reason,label=labels[idx] if labels else "",
                         target_probability=round(float(p[idx]),9),choice=labels[chosen] if labels else "")
     if not cases:
         raise ValueError("empty evaluation")
@@ -257,6 +257,52 @@ class PreferenceModel:
         return relative/relative.sum()
 
 
+def _coverage(training,credit):
+    support={}
+    for row in training:
+        if row.get("split")!="training":
+            raise ValueError("evaluation evidence cannot count as training")
+        if credit.get(row["key"],0)>0:
+            label=row["labels"][row["index"]]
+            support[row["key"]]=label
+    return support
+
+
+def diagnose(cases,support):
+    groups={}
+    for case in cases.values():
+        if case["correct"]:
+            continue
+        label=case["label"]
+        reason=case["reason"]
+        count=sum(name==label for name in support.values())
+        task=("verify_counterexamples" if reason=="incorrect_target" else
+              "missing_outcome" if not count else
+              "distinguish_choices" if reason in ("tie","same_label") else "compare_outcomes")
+        item=groups.setdefault((label,task),dict(label=label,next=task,support=count,failures=0))
+        item["failures"]+=1
+    return list(groups.values())
+
+
+def review_notice(report):
+    names=dict(stone="경로석",node="지도 지점",device="지도 장치",stash="보관함",waypoint="거점",
+               close="창 닫기",activate="지도 활성화",ring="포탈")
+    tasks=dict(verify_counterexamples="오인 대조",missing_outcome="성공 자료 부족",
+               distinguish_choices="동일 유형 구분",compare_outcomes="결과 비교")
+    work=report.get("work")
+    items=[]
+    if isinstance(work,list):
+        for row in work:
+            if isinstance(row,dict):
+                label=names.get(str(row.get("label")),"행동")
+                task=tasks.get(str(row.get("next")),"재검사")
+                items.append(f"{label} {task}")
+    title=(f"저장 화면 {report.get('archive_passed',0)}/{report.get('archive_total',0)}  "
+           f"별도 시험 {report.get('held_passed',0)}/{report.get('held_total',0)}  "
+           f"미통과 {report.get('remaining',0)}건")
+    return title+("\n"+", ".join(items) if items else "")
+
+
 def summary(data):
     best=data.get("best") or {}
     missing=best.get("failed",[])
@@ -270,8 +316,10 @@ def summary(data):
         key=category+"/"+reason
         issues[key]=issues.get(key,0)+1
     verified=data["stage"]=="review_passed" and not missing and tested>0 and best.get("artifact")=="candidate/score_policy_v1.npz"
+    coverage={k:v for item in data["attempts"] for k,v in item.get("support",{}).items()}
     return dict(stage=data["stage"],identity=data["identity"],attempts=len(data["attempts"]),
-                issues=issues,method=best.get("method",""),verified_policy=best["model"] if verified else None,
+                issues=issues,work=diagnose(best.get("cases",{}),coverage),method=best.get("method",""),
+                verified_policy=best["model"] if verified else None,
                 verified_reward=best.get("reward") if verified else None,
                 tested=tested,passed=tested-len(missing),remaining=len(missing),activated=False,
                 failed=missing,step=data.get("step",""),updated=data.get("updated"),
@@ -471,6 +519,8 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
                 model=PreferenceModel(saved["weights"])
             digest=hashlib.sha256(data).hexdigest()
         verdict=evaluate(model,controls+_observation_trials(tests),cancel)
+        rows=[item[0] for item in training]
+        verdict["support"]=_coverage(rows,verified.credited_rows(rows)) if method!="baseline" else {}
         verdict.update(model=digest,source=file,archive_total=len(controls),held_total=len(tests))
         verdict["archive_passed"]=sum(verdict["cases"][x["id"]]["correct"] for x in controls)
         verdict["held_passed"]=sum(case["correct"] for k,case in verdict["cases"].items() if k.startswith("held/"))

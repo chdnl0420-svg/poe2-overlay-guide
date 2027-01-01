@@ -235,3 +235,28 @@ def test_different_supply_context_is_only_used_for_the_authenticated_training_ep
     path.write_bytes(contents+b" ")
     with pytest.raises(ValueError):
         training_contexts(tmp_path,[group],"HideoutA:1")
+
+
+def test_next_work_is_derived_from_verified_training_only_and_preserves_failures():
+    from play_runtime.offline_review import _coverage,diagnose,review_notice
+    rows=[dict(labels=["","node","node"],index=2,key="n",split="training"),
+          dict(labels=["","stash"],index=1,key="s",split="training")]
+    cases={
+        "a":dict(correct=False,reason="different_action",label="stone"),
+        "b":dict(correct=False,reason="same_label",label="node"),
+        "c":dict(correct=False,reason="incorrect_target",label="stash"),
+        "d":dict(correct=True,reason="",label="stone"),
+    }
+    work=diagnose(cases,_coverage(rows,{"n":1.2,"s":2.}))
+    from play_runtime.offline_review import summary
+    first=dict(cases=cases,failed=["a","b","c"],tested=4,support={"s":"stash"})
+    second=dict(support={"s":"stash","n":"node"})
+    joined=summary(dict(stage="needs_evidence",identity="e"*64,attempts=[first,second,second],best=first))
+    assert joined["work"]==work
+    assert [(r["label"],r["next"],r["support"])for r in work]==[
+        ("stone","missing_outcome",0),("node","distinguish_choices",1),("stash","verify_counterexamples",1)]
+    assert all(r["failures"]==1 for r in work)
+    text=review_notice(dict(work=work,archive_passed=9,archive_total=12,held_passed=2,held_total=2,remaining=3))
+    assert all(t in text for t in ("경로석","지도 지점","보관함","9/12","2/2"))
+    with pytest.raises(ValueError):
+        _coverage(rows+[dict(rows[0],split="validation")],{"n":1.2})
