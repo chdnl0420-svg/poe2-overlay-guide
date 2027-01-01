@@ -82,7 +82,7 @@ class TestMCPServer(unittest.TestCase):
                 "calculate_build_metrics",
                 "get_play_status", "get_play_log", "get_play_screenshot",
                 "configure_wasd", "get_input_settings",
-                "record_stash_demo", "get_stash_demo_status",
+                "record_stash_demo", "record_hub_move", "get_stash_demo_status",
                 "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
                 "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
                 "get_pending_exalted_observations", "confirm_exalted_change",

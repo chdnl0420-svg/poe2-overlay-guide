@@ -96,7 +96,55 @@ def observed(reader, raw, stamp, close):
     return view, choices[0]
 
 
-def record(step, folder, previous, source, target, rect, signature, watch, send):
+def validate_walk(reader, raw, stamp, step):
+    if step not in guide_control.WALK_STEPS or not input_options.can_open(raw):
+        raise RuntimeError("게임 화면에서 이동 시연을 할 수 없습니다.")
+    small = cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
+    reader.bind(small,raw,stamp)
+    view = reader.read(small,"hideout","",None,False,False,private_hub=True)
+    if view and view.screen == "hideout" and view.inventory_closed:
+        for option in scene.guided_options(replace(view,frame=small),guide_control.WALK_STEPS):
+            if option.kind == "play" and option.keys == (step,) and not option.point:
+                return option
+    raise RuntimeError("현재 화면의 가이드 선택지에 이 이동이 없습니다.")
+
+
+def record_walk(step, folder, zone, key, capture, send, check):
+    reader = scene.Reader()
+    try:
+        reader.warmup()
+        first = capture()
+        action = validate_walk(reader,*first[:2],step)
+        before = save_observation(folder,"before",*first)
+        current = capture()
+        if (current[2] != first[2] or current[1] <= first[1]
+                or validate_walk(reader,*current[:2],step) != action):
+            raise RuntimeError("시연 도중 이동 선택지 또는 커서가 바뀌었습니다.")
+    finally:
+        reader.close()
+    check()
+    issued = time.monotonic()
+    receipt = send("press_key",dict(keys=key,holdMs=180),current[1])
+    completed = time.monotonic()
+    after = capture()
+    while after[1] < completed+.32:
+        if after[2] != current[2] or not input_options.can_open(after[0]):
+            raise RuntimeError("시연 중 다른 창이나 커서 이동을 감지했습니다.")
+        after = capture()
+    if after[2] != current[2] or not input_options.can_open(after[0]):
+        raise RuntimeError("시연 후 화면을 확인하지 못했습니다.")
+    proof = save_observation(folder,"observed",*current)
+    end = save_observation(folder,"after",*after)
+    check()
+    item = dict(version=1,source="guide_computer_use_demo",autonomous=False,step=step,series=folder.name,
+                request_id=folder.name,zone=zone,before=before,proof=proof,after=end,observed=current[1],
+                input="press_key",key=receipt["keys"],holdMs=receipt["holdMs"],released=receipt["releasedAtTick"],
+                issued=issued,completed=completed,created_at=time.time(),outcome="needs_review")
+    guide_control._write(folder / "evidence.json",item)
+    return None,dict(state="recorded",message="이동 시연 저장 완료",series=folder.name,outcome=item["outcome"])
+
+
+def record(step, folder, previous, source, target, rect, signature, watch, send, *, walk_key=None):
     from . import controller
     tracker = session._build_zone_tracker(controller=controller)
     tracker.bind_target(*target[1:])
@@ -104,7 +152,10 @@ def record(step, folder, previous, source, target, rect, signature, watch, send)
     zone = tracker.instance_key
     if not zone.lower().startswith("hideout"):
         raise RuntimeError("현재 게임의 은신처 기록을 확인할 수 없습니다.")
-    if step != "point_stash" and (not follows(step, previous, target, demo._last_input_tick())
+    if step in guide_control.WALK_STEPS:
+        if walk_key not in ("W","A","S","D"):
+            raise RuntimeError("시연 이동 키 오류")
+    elif step != "point_stash" and (not follows(step, previous, target, demo._last_input_tick())
             or previous["zone"] != zone or previous["rect"] != rect or previous["config"] != signature):
         raise RuntimeError("이전 시연과 같은 환경이 아닙니다.")
     def check():
@@ -119,6 +170,8 @@ def record(step, folder, previous, source, target, rect, signature, watch, send)
         cursor = game_frames._cursor()
         return frame, stamp, (cursor[0]-rect[0],cursor[1]-rect[1])
     folder.mkdir(parents=True, exist_ok=False)
+    if step in guide_control.WALK_STEPS:
+        return record_walk(step,folder,zone,walk_key,capture,send,check)
     aim = step in ("point_stash", "point_close")
     close = step in ("point_close", "close_stash")
     reader = scene.Reader()

@@ -887,6 +887,7 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
         (Test-InputOptionCommand 'point_wasd' 'mouse_curve' @{approvedAction='point_wasd';duration=90})
         (Test-InputOptionCommand 'point_stash' 'mouse_curve' @{approvedAction='point_stash';duration=90})
         (Test-InputOptionCommand 'close_stash' 'click' @{approvedAction='close_stash';button='left';approvedGesture='click';aimed=$true;holdMs=40})
+        (Test-InputOptionCommand 'move_up' 'press_key' @{approvedAction='move_up';keys='W';approvedKey='W';holdMs=180})
     )
     $bad=@(
         (Test-InputOptionCommand 'open' 'click' $click)
@@ -903,12 +904,16 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
         (Test-InputOptionCommand 'point_stash' 'click' @{approvedAction='point_stash';button='left';approvedGesture='click';aimed=$true;holdMs=40})
         (Test-InputOptionCommand 'open_stash' 'click' @{approvedAction='open_stash';button='left';approvedGesture='click';aimed=$true;holdMs=40;ctrl=$true})
         (Test-InputOptionCommand 'close_stash' 'game_panel' @{})
+        (Test-InputOptionCommand 'move_up' 'press_key' @{approvedAction='move_down';keys='W';approvedKey='W';holdMs=180})
+        (Test-InputOptionCommand 'move_right' 'press_key' @{approvedAction='move_right';keys='Q';approvedKey='Q';holdMs=180})
+        (Test-InputOptionCommand 'move_left' 'press_key' @{approvedAction='move_left';keys='A';approvedKey='A';holdMs=180;ctrl=$true})
+        (Test-InputOptionCommand 'move_up' 'click' $click)
     )
     $open.keys='P'
     $bad+=Test-InputOptionCommand 'open' 'press_key' $open
     @{valid=$valid;bad=$bad} | ConvertTo-Json -Compress
     """)
-    assert result == {"valid":[True]*7,"bad":[False]*15}
+    assert result == {"valid":[True]*8,"bad":[False]*19}
 
 
 def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):
@@ -919,7 +924,7 @@ def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):
     config.write_text("[GENERAL]\nlast_selected_KBM_input_mode=wasd\nuser_input_mode=wasd\n"
                       "[ACTION_KEYS]\nuse_flask_in_slot1=49\n"
                       "[WASD_ACTION_KEYS]\nuse_flask_in_slot1=51\nopen_map=9\nuse_bound_skill4=81\n"
-                      "use_bound_skill3=2\nuse_dodge_roll=32\nclose_panels=32\n", encoding="utf-8")
+                      "use_bound_skill3=2\nuse_dodge_roll=32\nclose_panels=32\nmove_up=87\n", encoding="utf-8")
     script = tmp_path / "test_binding.ps1"
     script.write_text(validator[1] + f"\n$path = '{config}'\n" + """
 @(
@@ -932,11 +937,16 @@ def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):
     (Test-GuidedBinding 'Q' 'skill_5' $path)
     (Test-GuidedBinding 'right' 'skill_3' $path)
     (Test-GuidedBinding 'right' 'skill_4' $path)
+    (Test-GuidedBinding 'W' 'move_up' $path)
+    $InputOptionStep='move_up'
+    (Test-GuidedBinding 'W' 'move_up' $path)
+    (Test-GuidedBinding 'A' 'move_up' $path)
+    (Test-GuidedBinding 'W' 'move_down' $path)
 ) | ConvertTo-Json -Compress
 """, encoding="utf-8-sig")
     result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                              "-File", str(script)], capture_output=True, check=True, timeout=20)
-    assert json.loads(result.stdout) == [True, False, False, True, True, True, False, True, False]
+    assert json.loads(result.stdout) == [True, False, False, True, True, True, False, True, False, False, True, False, False]
 
 
 def test_final_check_blocks_moved_key_aim_and_stop_during_geometry_read(tmp_path: Path):

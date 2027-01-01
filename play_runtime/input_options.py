@@ -73,13 +73,15 @@ def _stop_flags():
     return bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG
 
 
-def request(page, args, *, demonstration=False):
+def request(page, args, *, demonstration=False, walking=False):
     baseline = demo._flags(_stop_flags())
     tick = demo._last_input_tick()
     if not isinstance(args, dict) or set(args) != {"confirmed", "request_id", "issued_at", "step"}:
         return {"error": "잘못된 옵션 변경 요청입니다."}
     rid, issued, step = args["request_id"], args["issued_at"], args["step"]
     steps = guide_control.DEMO_STEPS if demonstration else guide_control.WASD_STEPS
+    if demonstration and walking:
+        steps = guide_control.WALK_STEPS
     if (args["confirmed"] is not True or step not in steps
             or type(issued) not in (int, float) or not -.5 <= time.time() - issued <= 4.
             or not isinstance(rid, str) or not re.fullmatch("[a-f0-9]{32}", rid)):
@@ -96,7 +98,7 @@ def request(page, args, *, demonstration=False):
     if demonstration:
         from .guide_demonstrations import follows
         previous = getattr(page, "_demo_flow", None)
-        if demo._foreground_game() != target or not follows(step, previous, target, tick):
+        if demo._foreground_game() != target or tick is None or (not walking and not follows(step, previous, target, tick)):
             return {"error": "게임 창, 사용자 입력 또는 직전 시연 단계를 확인할 수 없습니다."}
         page._reset_cancel()
         page._demo_result = dict(step=step, request_id=rid, state="checking", issued_at=issued)
@@ -445,6 +447,14 @@ def click_receipt(result):
     return tick
 
 
+def walk_receipt(result, key):
+    tick = result.get("releasedAtTick")
+    if (type(tick) is not int or tick <= 0 or tick != demo._last_input_tick()
+            or result.get("keys") != key or result.get("holdMs") != 180):
+        raise RuntimeError("이동 키 해제 또는 입력 시각을 확인하지 못했습니다.")
+    return tick
+
+
 def click_tab(observe, send):
     point, stamp = observe()
     if not point:
@@ -490,7 +500,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
     bot = controller.bot
     try:
         recording = destination is not None
-        steps = guide_control.DEMO_STEPS if recording else guide_control.WASD_STEPS
+        steps = guide_control.DEMO_STEPS + guide_control.WALK_STEPS if recording else guide_control.WASD_STEPS
         if (demo._flags(_stop_flags()) != baseline or PAUSE_FLAG.exists()
                 or game_frames.GameFrames.current or WORKER_FILE.exists() or step not in steps
                 or not -.5 <= time.time() - issued < 4.
@@ -507,7 +517,10 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
         signature = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if not recording and not next_step(step, previous, target, tick, signature, time.monotonic()):
             raise RuntimeError("이전 설정 변경과 이어지지 않습니다.")
-        mode = skill_bar.movement_bindings(text)[0]
+        mode, keys = skill_bar.movement_bindings(text)
+        walk_key = keys.get(step.removeprefix("move_")) if step in guide_control.WALK_STEPS else None
+        if step in guide_control.WALK_STEPS and walk_key not in ("W","A","S","D"):
+            raise RuntimeError("게임의 이동 키를 확인하지 못했습니다.")
         if recording and (mode != "wasd" or vs._desktop_idle_seconds() < 3):
             raise RuntimeError("WASD 설정과 3초간 입력 대기를 확인하지 못했습니다.")
         if step == "close" and mode != "wasd":
@@ -610,7 +623,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
                 params = dict(params, approvedAction=step)
             try:
                 result = vs._dispatch(bot.call_worker, session.cancelled, command, params, observed_at=stamp,
-                                      observed_client=rect, approved_key="O", approved_gesture="click",
+                                      observed_client=rect, approved_key=walk_key or "O", approved_gesture="click",
                                       approved_action="open_options" if step=="open" else step)
             except vs._Stop as exc:
                 raise RuntimeError(input_error(command, exc.detail or exc.code, time.monotonic()-stamp)) from exc
@@ -622,6 +635,9 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
             if recording and command == "click":
                 tick = click_receipt(result)
                 verified_worker(session, bot.call_worker("status"), seq)
+            if walk_key and command == "press_key":
+                tick = walk_receipt(result,walk_key)
+                verified_worker(session, bot.call_worker("status"), seq)
             return result
 
         if recording:
@@ -632,7 +648,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
                     raise RuntimeError("시연 중지 요청을 확인했습니다.")
                 if prepared and any(path.exists() for path in session.flags):
                     raise RuntimeError("시연 정지 상태가 변경됐습니다.")
-            return record(step, destination, previous, source, target, rect, signature, watch, send)
+            return record(step, destination, previous, source, target, rect, signature, watch, send, walk_key=walk_key)
         if step == "open":
             available, stamp = observe()
             if not available:

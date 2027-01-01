@@ -130,3 +130,53 @@ def test_native_glyph_change_in_new_frame_is_not_a_new_lease():
     assert not matching_label(raw,shifted,(120,153))
     assert not matching_label(raw,raw[:500],(120,153))
     assert not matching_label(raw,raw,(700,240))
+
+
+def test_guide_step_accepts_only_an_observed_movement_choice(monkeypatch):
+    from play_runtime import guide_demonstrations as d, guide_control
+    assert set(guide_control.WALK_STEPS)=={"move_up","move_right","move_down","move_left"}
+    frame=np.zeros((576,960,3),np.uint8)
+    r=Mock()
+    r.read.return_value=d.scene.Scene("hideout",inventory_closed=True)
+    monkeypatch.setattr(d.input_options,"can_open",lambda frame:True)
+    assert d.validate_walk(r,frame,1.,"move_up").keys == ("move_up",)
+    for invalid in ("open_market","skill_1","W","move_up+left","flask"):
+        with pytest.raises(RuntimeError):
+            d.validate_walk(r,frame,1.,invalid)
+    for panel in ("town","field","stash","unknown"):
+        r.read.return_value=d.scene.Scene(panel,inventory_closed=True)
+        with pytest.raises(RuntimeError):
+            d.validate_walk(r,frame,1.,"move_up")
+    r.read.return_value=d.scene.Scene("hideout",inventory_closed=False)
+    with pytest.raises(RuntimeError):
+        d.validate_walk(r,frame,1.,"move_up")
+
+
+def test_movement_receipt_must_match_key_release_and_last_user_input(monkeypatch):
+    from play_runtime import input_options as s
+    monkeypatch.setattr(s.demo,"_last_input_tick",lambda:121)
+    receipt=dict(keys="W",holdMs=180,releasedAtTick=121)
+    assert s.walk_receipt(receipt,"W")==121
+    for change in (dict(keys="A"),dict(releasedAtTick=119),dict(holdMs=125),dict(releasedAtTick=None)):
+        with pytest.raises(RuntimeError):
+            s.walk_receipt(dict(receipt,**change),"W")
+
+
+def test_guide_walk_saves_only_an_independent_unscored_demonstration(monkeypatch,tmp_path):
+    from play_runtime import guide_demonstrations as d
+    import json
+    pixels = np.full((576,960,3),40,np.uint8)
+    reader=Mock()
+    reader.read.return_value=d.scene.Scene("hideout",inventory_closed=True)
+    monkeypatch.setattr(d.scene,"Reader",lambda:reader)
+    monkeypatch.setattr(d.input_options,"can_open",lambda a:True)
+    now=time.monotonic()
+    capture=Mock(side_effect=[(pixels,now+t,(31,130)) for t in (-.3,-.1,.01,.42)])
+    send=Mock(return_value=dict(keys="A",holdMs=180,releasedAtTick=100))
+    flow,report=d.record_walk("move_left",tmp_path,"HideoutA:1","A",capture,send,Mock())
+    assert flow is None and report["outcome"]=="needs_review"
+    command,params,stamp=send.call_args.args
+    assert send.call_count==1 and command=="press_key" and params==dict(keys="A",holdMs=180)
+    data=json.loads((tmp_path/"evidence.json").read_text(encoding="utf8"))
+    assert data["proof"]["captured"]==stamp and data["after"]["captured"] > data["completed"]
+    assert data["autonomous"] is False and "reward" not in data

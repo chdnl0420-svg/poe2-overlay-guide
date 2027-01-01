@@ -1,5 +1,5 @@
 ﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid, [switch]$GuidedOnly, [string]$ApprovedBindingHash, [string]$InputOptionStep)
-if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse','point_stash','open_stash','point_close','close_stash')) { throw 'INVALID_OPTION_MODE' }
+if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse','point_stash','open_stash','point_close','close_stash','move_up','move_down','move_left','move_right')) { throw 'INVALID_OPTION_MODE' }
 $PreferredPort = 47842
 $ErrorActionPreference = 'Stop'
 $owner = Get-Process -Id $OwnerPid
@@ -2295,10 +2295,19 @@ public static class AgComputerUseNative
         inp[0].type = INPUT_KEYBOARD;
         inp[0].U.ki = BuildKeyInput(vk, keyUp);
         BeginBotInput();
-        try { return SendVerifiedInput(inp, keyUp, aimX, aimY, transfer) == 1; }
+        try
+        {
+            bool sent = SendVerifiedInput(inp, keyUp, aimX, aimY, transfer) == 1;
+            if (keyUp && GuidedOnly)
+            {
+                LastGuidedKeyUpTick = sent ? GetLastInputTick() : 0u;
+            }
+            return sent;
+        }
         finally { EndBotInput(false); }
     }
 
+    public static uint LastGuidedKeyUpTick { get; private set; }
     public static uint LastGuidedLeftUpTick { get; private set; }
 
     private static bool SendMouseFlagVerified(uint flag, uint data = 0, int aimX = int.MinValue,
@@ -3087,6 +3096,10 @@ function Test-GuidedBinding([string]$Key, [string]$LogicalAction, [string]$Confi
     default { [int][char]$Key }
   }
   $name = switch -CaseSensitive -Regex ($LogicalAction) {
+    '^move_(up|down|left|right)$' {
+      if ($InputOptionStep -cne $LogicalAction) { return $false }
+      $LogicalAction
+    }
     '^flask$' { 'use_flask_in_slot1' }
     '^open_tab_map$' { 'open_map' }
     '^dodge$' { 'use_dodge_roll' }
@@ -3299,6 +3312,11 @@ function Get-HoldStateSnapshot {
 
 function Test-InputOptionCommand([string]$step, [string]$action, $p) {
   if ($action -cin 'emergency_stop','status','shutdown') { return $true }
+  if ($step -cin 'move_up','move_down','move_left','move_right') {
+    return ($action -ceq 'press_key' -and $p.approvedAction -ceq $step -and
+            $p.keys -cin 'W','A','S','D' -and $p.approvedKey -ceq $p.keys -and $p.holdMs -eq 180 -and
+            $null -eq $p.aimX -and $null -eq $p.aimY -and -not $p.ctrl)
+  }
   if ($step -ceq 'open') {
     return ($action -ceq 'press_key' -and $p.keys -ceq 'O' -and $p.approvedKey -ceq 'O' -and
             $p.approvedAction -ceq 'open_options' -and $p.holdMs -eq 40)
@@ -3656,7 +3674,8 @@ function Handle-Action([string]$action, $p) {
       $hold = [Math]::Max(0, [Math]::Min(1500, [int]$p.holdMs))
       $aimX = [int]::MinValue
       $aimY = [int]::MinValue
-      if ($GuidedOnly -and $InputOptionStep -cne 'open' -and ($p.approvedAction -notin 'flask','open_tab_map' -or $null -ne $p.aimX -or $null -ne $p.aimY)) {
+      $walkDemo = $InputOptionStep -cin 'move_up','move_down','move_left','move_right'
+      if ($GuidedOnly -and $InputOptionStep -cne 'open' -and -not $walkDemo -and ($p.approvedAction -notin 'flask','open_tab_map' -or $null -ne $p.aimX -or $null -ne $p.aimY)) {
         if (-not (Test-StrictInt $p.aimX) -or -not (Test-StrictInt $p.aimY)) {
           return @{ok=$false; vetoed='unverified_aim'}
         }
@@ -3667,6 +3686,9 @@ function Handle-Action([string]$action, $p) {
           return @{ok=$false}
       }
       if ([AgComputerUseNative]::EmergencyStopped) { return @{ok=$false; error='EMERGENCY_STOPPED'} }
+      if ($walkDemo) {
+        return @{ok=$true;keys=$keys;holdMs=$hold;releasedAtTick=[AgComputerUseNative]::LastGuidedKeyUpTick}
+      }
       return @{ok=$true;keys=$keys;holdMs=$hold}
     }
     'vision_hold' {
