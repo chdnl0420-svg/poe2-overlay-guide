@@ -140,9 +140,17 @@ def credited_rows(rows):
     from play_runtime.vision_expedition import Expedition
     result={}
     with TemporaryDirectory() as temp:
-        path=Approach(Expedition(Path(temp)))
+        paths={}
+        seen=set()
         previous=None
         for row in rows:
+            if row["key"] in seen:
+                raise ValueError("replayed input receipt")
+            seen.add(row["key"])
+            episode=row.get("episode")
+            if episode not in paths:
+                paths[episode]=Approach(Expedition(Path(temp)/str(len(paths))))
+            path=paths[episode]
             if row.get("break_before") or previous is not None and (not 0<row["issued"]-previous["issued"]<=120
                     or previous.get("episode")!=row.get("episode")
                     or previous.get("game")!=row.get("game") or previous["zone"]!=row["zone"]):
@@ -265,7 +273,7 @@ def reviewed_study(path,expected):
     return study
 
 
-def replay(library,net,progress,study,*,appearance,cancel=None):
+def replay(library,net,progress,study,*,appearance,cancel=None,contexts=None):
     from play_runtime.vision_score_scene import Reader
     from types import SimpleNamespace
     if (appearance is None or hashlib.sha256(appearance.groups.tobytes()+appearance.features.tobytes()).hexdigest()
@@ -283,6 +291,9 @@ def replay(library,net,progress,study,*,appearance,cancel=None):
         last=None
         hover=None
         series=episode["records"][0]["request_id"]
+        if "progress" in episode and (split!="training" or series not in (contexts or {})):
+            raise ValueError("unverified training context")
+        episode_progress=contexts[series] if "progress" in episode else progress
         try:
             for receipt in episode["records"]:
                 if cancel is not None and cancel.is_set():
@@ -309,7 +320,7 @@ def replay(library,net,progress,study,*,appearance,cancel=None):
                     raise ValueError("interleaved movement")
                 digests=item.digests+(hover.digests if hover else ())
                 hover=None
-                observation=measure(item,reader,net,progress)
+                observation=measure(item,reader,net,episode_progress)
                 observation[0]["episode"]=series
                 groups[split].append(observation)
                 identifiers[split].append(SimpleNamespace(row=row,digests=digests))

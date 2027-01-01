@@ -38,7 +38,7 @@ def verify_request(directory,fingerprint):
 
 
 def _identity(fingerprint):
-    return hashlib.sha256(("guide-offline-v3/"+fingerprint).encode()).hexdigest()
+    return hashlib.sha256(("guide-offline-v4/"+fingerprint).encode()).hexdigest()
 
 
 def register_request(root,study,fingerprint):
@@ -328,14 +328,45 @@ def read_controls(directory,plan):
     return baseline["sha256"],trials
 
 
+def _sensors(book):
+    from types import SimpleNamespace
+    from .vision_score_run import ScoreRun
+    flags=ScoreRun._progress_sensors(SimpleNamespace(book=book,_need_waystone_supply=book.need_supply),
+                                     book.zone,book.kind,False)
+    return dict(zip(("dead_hideout_portal","map_cleared","map_overtime","need_waystone_supply"),flags))
+
+
+def training_contexts(directory,episodes,zone):
+    from tempfile import TemporaryDirectory
+    from tools.verified_guide_feedback import snapshot
+    from .vision_expedition import Expedition
+    contexts={}
+    for episode in episodes:
+        if "progress" not in episode:
+            continue
+        fingerprint=episode["progress"]
+        if (episode["split"]!="training" or not episode["records"]
+                or not isinstance(fingerprint,str) or not re.fullmatch("[a-f0-9]{64}",fingerprint)):
+            raise ValueError("invalid training context")
+        data=snapshot(directory/"contexts"/(fingerprint+".json"),8<<20)
+        if hashlib.sha256(data).hexdigest()!=fingerprint:
+            raise ValueError("training context changed")
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)
+            (path/"expedition_v1.json").write_bytes(data)
+            book=Expedition(path,inspection=True)
+            if book.kind!="hideout" or book.zone!=zone:
+                raise ValueError("training context does not match recording")
+            contexts[episode["records"][0]["request_id"]]=_sensors(book)
+    return contexts
+
+
 def _dataset(directory,manifest,checksum,cancel):
     from tempfile import TemporaryDirectory
-    from types import SimpleNamespace
     from tools import verified_guide_feedback as verified
     from .vision_expedition import Expedition
     from .vision_nameplates import LabelBank
     from .vision_reward_net import VisionRewardNet
-    from .vision_score_run import ScoreRun
     study=verified.reviewed_study(directory/manifest,checksum)
     base=directory/"snapshot"
     policy=base/"score_rl"/"score_policy_v1.npz"
@@ -358,13 +389,11 @@ def _dataset(directory,manifest,checksum,cancel):
         (temp/"reward.npz").write_bytes(reward)
         net=VisionRewardNet.load(temp/"reward.npz")
         book=Expedition(temp,inspection=True)
-        flags=ScoreRun._progress_sensors(SimpleNamespace(book=book,_need_waystone_supply=book.need_supply),
-                                        book.zone,book.kind,False)
     if net is None or book.kind!="hideout":
         raise ValueError("invalid snapshot")
-    progress=dict(zip(("dead_hideout_portal","map_cleared","map_overtime","need_waystone_supply"),flags))
-    training,tests=verified.replay(directory/"recordings",net,progress,study,
-                                   appearance=LabelBank.load(base),cancel=cancel)
+    training,tests=verified.replay(directory/"recordings",net,_sensors(book),study,
+                                   appearance=LabelBank.load(base),cancel=cancel,
+                                   contexts=training_contexts(directory,study["episodes"],book.zone))
     if any(v[0]["zone"]!=book.zone for v in training+tests):
         raise ValueError("scene does not match snapshot")
     return study,training,tests,policy
@@ -396,9 +425,10 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
     for file in files:
         spec=verified.reviewed_study(directory/file,plan["checksums"][file])
         holdout=[v for v in spec["episodes"] if v["split"]=="validation"]
-        if not holdout or common is not None and common!=holdout:
+        exam=(holdout,spec["reward"],spec["progress"],spec["appearance"],spec["game"])
+        if not holdout or common is not None and common!=exam:
             raise ValueError("holdout changed")
-        common=holdout
+        common=exam
         if spec["policy"]!=expected or plan["checksums"][file] in seen:
             raise ValueError("duplicate or incompatible review")
         seen.add(plan["checksums"][file])

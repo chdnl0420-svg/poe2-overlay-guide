@@ -90,6 +90,18 @@ def test_incomplete_or_repeated_progress_is_not_a_positive_training_example():
     assert "m" not in credited_rows([dict(evidence[0],episode="a"),dict(evidence[1],episode="b")])
 
 
+def test_independent_demonstrations_count_once_each_without_mixing_travel_or_replaying_ids():
+    from tools.verified_guide_feedback import credited_rows
+    def click(episode,key,t):
+        return dict(key=key,step="open_device",source="hideout",destination="atlas",
+                    zone="HideoutA:1",target=("device",420,150),episode=episode,raw_score=1.2,issued=t)
+    rows=[click("episode1","original",1.),click("episode1","same",4.),
+          click("episode2","second",10.),click("episode1","again",12.)]
+    assert credited_rows(rows)=={"original":1.2,"second":1.2}
+    with pytest.raises(ValueError):
+        credited_rows(rows+[click("episode3","original",16.)])
+
+
 def test_pinned_reviews_and_offline_training_leave_the_active_model_untouched(tmp_path):
     from play_runtime.vision_score_scene import STATE_DIM,ACTION_DIM
     from play_runtime.vision_score_policy import ScorePolicy

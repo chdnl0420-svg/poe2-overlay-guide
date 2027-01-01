@@ -214,3 +214,24 @@ def test_only_a_complete_reproducible_score_policy_can_pass_the_gate(tmp_path,mo
     directory=root/"offline_reviews"/report["identity"]/result["best"]["run"]
     (directory/"result.json").write_bytes(b"{}")
     assert not review.valid_pass(root,report)
+
+
+def test_different_supply_context_is_only_used_for_the_authenticated_training_episode(tmp_path):
+    import hashlib
+    from play_runtime.offline_review import training_contexts
+    contents=json.dumps(dict(zone="HideoutA:1",kind="hideout",need_supply=True,supplied=False)).encode()
+    key=hashlib.sha256(contents).hexdigest()
+    path=tmp_path/"contexts"/(key+".json")
+    path.parent.mkdir()
+    path.write_bytes(contents)
+    group=dict(split="training",progress=key,records=[dict(request_id="a"*32)])
+    hold=dict(split="validation",records=[dict(request_id="b"*32)])
+    out=training_contexts(tmp_path,[group,hold],"HideoutA:1")
+    assert set(out)=={"a"*32} and out["a"*32]["need_waystone_supply"]
+    with pytest.raises(ValueError):
+        training_contexts(tmp_path,[group,dict(hold,progress=key)],"HideoutA:1")
+    with pytest.raises(ValueError):
+        training_contexts(tmp_path,[group],"HideoutB:1")
+    path.write_bytes(contents+b" ")
+    with pytest.raises(ValueError):
+        training_contexts(tmp_path,[group],"HideoutA:1")

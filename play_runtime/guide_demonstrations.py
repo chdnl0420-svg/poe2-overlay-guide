@@ -221,10 +221,16 @@ def inventory_close(raw,small,titles=None):
             or not scene._has_inventory_grid_frame(small) or not scene._is_inventory_panel_open(small)
             or scene._stash_close(small) or atlas_close(small)):
         return None
-    headers=detect_ui_headers(raw)
-    if headers.visible_panels!={"inventory"} or headers.scores.get("inventory",0.)<.8:
-        return None
-    x,y,w,h=headers.boxes["inventory"]
+    if titles:
+        if len(titles)!=1 or not np.array_equal(raw[titles[0][0]],titles[0][1]):
+            return None
+        rows,cols=titles[0][0]
+        x,y,w,h=cols.start,rows.start,cols.stop-cols.start,rows.stop-rows.start
+    else:
+        headers=detect_ui_headers(raw)
+        if headers.visible_panels!={"inventory"} or headers.scores.get("inventory",0.)<.8:
+            return None
+        x,y,w,h=headers.boxes["inventory"]
     height,width=raw.shape[:2]
     if not width/2<x<x+w<width or not 0<=y<y+h<height*.12:
         return None
@@ -232,11 +238,8 @@ def inventory_close(raw,small,titles=None):
     if (not pt or not x+w<pt[0]*width/960<width or not y<=pt[1]*height/576<y+h
             or not scene.panels._is_red_close_at(small,*pt,min_y=6)):
         return None
-    area=np.s_[y:y+h,x:x+w]
-    if titles:
-        if len(titles)!=1 or titles[0][0]!=area or not np.array_equal(raw[area],titles[0][1]):
-            return None
-    elif titles is not None:
+    if titles is not None and not titles:
+        area=np.s_[y:y+h,x:x+w]
         titles.append((area,raw[area].copy()))
     return pt
 
@@ -427,7 +430,7 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
         if inventory:
             current_close=inventory_close(current[0],small,titles)
-            matches=bool(current_close)
+            matches=bool(current_close and scene.stable_target_patch(latest,replace(latest,frame=small),action.point))
         else:
             current_close = atlas_close(small,action.point) if device else scene._stash_close(small)
             matches=confirm_atlas(current[0],small,titles=titles,allow_selected=True) if device else confirm(current[0],small,titles=titles)

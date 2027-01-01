@@ -529,6 +529,34 @@ def test_visible_title_survives_subtle_lighting_but_rejects_changed_text_or_shap
     assert not d.same_titles(np.full_like(old,122),[(np.s_[:,:],np.full_like(old,120))],atlas=True)
 
 
+def test_fresh_inventory_check_reuses_only_an_identical_title_and_checks_red_x_again(monkeypatch):
+    import ui_header_detector as headers
+    from play_runtime import guide_demonstrations as d
+    raw=np.zeros((1152,1920,3),np.uint8)
+    frame=raw[::2,::2].copy()
+    box=(1310,19,420,66)
+    check=Mock(return_value=SimpleNamespace(visible_panels={"inventory"},boxes={"inventory":box},scores={"inventory":.99}))
+    monkeypatch.setattr(headers,"detect_ui_headers",check)
+    monkeypatch.setattr(d.scene,"_has_inventory_grid_frame",lambda f:True)
+    monkeypatch.setattr(d.scene,"_is_inventory_panel_open",lambda f:True)
+    monkeypatch.setattr(d,"atlas_close",lambda f:None)
+    monkeypatch.setattr(d.scene,"_stash_close",lambda f:None)
+    monkeypatch.setattr(d.scene,"_close_button",lambda f,area:(942,34))
+    monkeypatch.setattr(d.scene.panels,"_is_red_close_at",lambda *a,**kw:True)
+    titles=[]
+    assert d.inventory_close(raw,frame,titles)==(942,34)
+    assert d.inventory_close(raw,frame,titles)==(942,34)
+    assert check.call_count==1
+    changed=raw.copy()
+    changed[35,1510]=1
+    assert d.inventory_close(changed,frame,titles) is None
+    monkeypatch.setattr(d,"atlas_close",lambda f:(600,14))
+    assert d.inventory_close(raw,frame,titles) is None
+    monkeypatch.setattr(d,"atlas_close",lambda f:None)
+    monkeypatch.setattr(d.scene.panels,"_is_red_close_at",lambda *a,**kw:False)
+    assert d.inventory_close(raw,frame,titles) is None
+
+
 def test_atlas_inspection_requires_world_and_a_safe_close_control(monkeypatch):
     import ui_header_detector as headers
     from play_runtime import guide_demonstrations as d, vision_atlas_mapping as atlas
