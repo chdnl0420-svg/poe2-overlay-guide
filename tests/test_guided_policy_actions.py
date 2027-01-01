@@ -1229,6 +1229,17 @@ def test_high_contrast_wall_is_not_a_framed_dialog_in_a_confirmed_field():
     assert world_input_block(view)
 
 
+def test_parallel_bands_need_two_measured_corners_on_both_edges():
+    from play_runtime.vision_score_scene import world_input_block
+    image=np.full((576,960,3),9,np.uint8)
+    scene=Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True,frame=image)
+    image[110:150,232:463]=48
+    image[246:282,237:442]=43
+    assert not world_input_block(scene)
+    image[246:282,442:463]=43
+    assert world_input_block(scene)
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

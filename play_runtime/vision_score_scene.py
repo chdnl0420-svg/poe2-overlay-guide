@@ -708,6 +708,25 @@ def _covered_world(frame, *, allow_terrain=False):
     return bool(_cover_reason(frame,allow_terrain))
 
 
+def _edge_bounds(line,x,width):
+    window=16
+    stroke=line*np.sign(np.median(line[x:x+width]))>6
+    density=np.convolve(stroke,np.ones(window),mode="same")
+    body=np.flatnonzero(density[x:x+width]>=window//2)
+    if not len(body):
+        return None
+    center=x+body[len(body)//2]
+    left=np.flatnonzero(density[:center]<window//2)
+    right=np.flatnonzero(density[center:]<window//2)
+    start=int(left[-1]) if len(left) else 0
+    end=int(center+right[0]) if len(right) else len(line)
+    def limits(point):
+        if point in (0,len(line)):
+            return point,point
+        return point-window//4,point+window//4
+    return limits(start),limits(end)
+
+
 def _cover_reason(frame,allow_terrain):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_atlas_top_chrome
@@ -741,18 +760,8 @@ def _cover_reason(frame,allow_terrain):
                     return "covered_panel"
                 borders=edges[[top,bottom]]
                 if np.median(np.abs(borders[:,x:x+width]))>=18 or np.percentile(content,95)>=55:
-                    def extent(line):
-                        stroke=line*np.sign(np.median(line[x:x+width]))>6
-                        density=np.convolve(stroke,np.ones(16),mode="same")
-                        body=np.flatnonzero(density[x:x+width]>=8)
-                        if not len(body):
-                            return None
-                        center=x+body[len(body)//2]
-                        left=np.flatnonzero(density[:center]<8)
-                        right=np.flatnonzero(density[center:]<8)
-                        return (left[-1] if len(left) else 0, center+right[0] if len(right) else len(line))
-                    first,last=map(extent,borders)
-                    if not first or not last or max(abs(a-b)for a,b in zip(first,last))<=width//4:
+                    first,last=(_edge_bounds(line,x,width) for line in borders)
+                    if not first or not last or all(a<=d and c<=b for (a,b),(c,d) in zip(first,last)):
                         return "panel_bounds"
                 ink=cv2.morphologyEx(content,cv2.MORPH_TOPHAT,np.ones((9,9),np.uint8))
                 strokes=(ink>max(12.,ink.mean()+3*ink.std())).astype(np.uint8)
