@@ -18,6 +18,32 @@ if str(ROOT) not in sys.path:
 TEMPLATE_DIR = ROOT / "data" / "ui_templates"
 
 
+def test_template_batch_uses_contents_and_ratio_not_reused_dictionary_id():
+    import ui_header_detector as h
+    templates={"label":np.zeros((100,140),np.uint8)}
+    first=h._scaled_templates(templates,[.8],.5)
+    assert first is h._scaled_templates(templates,[.8],.5)
+    assert first[0][2][0][1].shape==(40,56)
+    templates["label"][:]=230
+    second=h._scaled_templates(templates,[.8],.5)
+    assert int(second[0][2][0][0].mean())==230
+    assert not np.any(first[0][2][0][0])
+    third=h._scaled_templates(templates,[.8],.25)
+    assert third[0][2][0][1].shape==(20,28)
+    assert not third[0][2][0][1].flags.writeable
+
+
+def test_template_batches_are_stable_across_parallel_resolutions():
+    import ui_header_detector as h
+    from concurrent.futures import ThreadPoolExecutor
+    def run(i):
+        template=np.full((32,60),i%7,np.uint8)
+        _,source,levels=h._scaled_templates({"label":template},[.5,1.],.5)[0]
+        return (int(source[0,0]),int(levels[0][0].max()),int(levels[1][1].min()))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(run,range(96)))==[(i%7,)*3 for i in range(96)]
+
+
 def test_distributed_color_noise_skips_full_template_matching(monkeypatch):
     import ui_header_detector as headers
     frame = _make_dark_frame(960, 576)

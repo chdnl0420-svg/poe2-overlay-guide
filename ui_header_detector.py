@@ -12,6 +12,7 @@ import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from functools import lru_cache
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -65,7 +66,6 @@ _DEFAULT_GOLD_BANDS: Dict[str, Tuple[float, float]] = {
 
 _DEFAULT_TEMPLATES_CACHE: Optional[Dict[str, np.ndarray]] = None
 _GOLD_BANDS_CACHE: Dict[str, Tuple[float, float]] = dict(_DEFAULT_GOLD_BANDS)
-_SCALED_TPL_CACHE: Dict[Tuple[int, str, float], Tuple[np.ndarray, np.ndarray]] = {}
 
 
 @dataclass
@@ -154,34 +154,35 @@ def has_ui_header_templates() -> bool:
     return len(load_ui_templates()) > 0
 
 
-def _get_scaled_template(
-    templates_id: int,
-    key: str,
-    tpl_gray: np.ndarray,
-    scale: float,
-    coarse_ratio: float = 0.5,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """원본 스케일 템플릿(정밀 검증용)과 1/2 축소 템플릿(고속 1차 매칭용)을 캐시 반환합니다."""
-    s_key = round(float(scale), 3)
-    ckey = (templates_id, key, s_key)
-    cached = _SCALED_TPL_CACHE.get(ckey)
-    if cached is not None:
-        return cached
-
-    if abs(s_key - 1.0) < 0.005:
+def _scale_pair(tpl_gray, scale, coarse_ratio):
+    if abs(scale - 1.0) < 0.005:
         full = tpl_gray
     else:
-        interp = cv2.INTER_AREA if s_key < 1.0 else cv2.INTER_CUBIC
-        full = cv2.resize(tpl_gray, None, fx=s_key, fy=s_key, interpolation=interp)
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+        full = cv2.resize(tpl_gray, None, fx=scale, fy=scale, interpolation=interp)
 
     cw = max(6, int(round(full.shape[1] * coarse_ratio)))
     ch = max(4, int(round(full.shape[0] * coarse_ratio)))
     coarse = cv2.resize(full, (cw, ch), interpolation=cv2.INTER_AREA)
 
-    if len(_SCALED_TPL_CACHE) > 512:
-        _SCALED_TPL_CACHE.clear()
-    _SCALED_TPL_CACHE[ckey] = (full, coarse)
+    full.flags.writeable = False
+    coarse.flags.writeable = False
     return full, coarse
+
+
+@lru_cache(maxsize=4)
+def _template_batch(snapshot, scales, coarse_ratio):
+    result = []
+    for key, shape, dtype, data in snapshot:
+        source = np.frombuffer(data, dtype=dtype).reshape(shape)
+        levels = tuple(_scale_pair(source, scale, coarse_ratio) for scale in scales)
+        result.append((key, source, levels))
+    return tuple(result)
+
+
+def _scaled_templates(templates, scales, coarse_ratio):
+    snapshot = tuple((key, a.shape, a.dtype.str, a.tobytes()) for key, a in templates.items())
+    return _template_batch(snapshot, tuple(round(float(sc),3) for sc in scales), coarse_ratio)
 
 
 def flat_drop_plates(hsv,frame_height=None):
@@ -415,18 +416,16 @@ def _detect_headers(frame_bgr,templates,threshold):
         sc_clamped = max(0.35, min(2.2, float(sc)))
         if not any(abs(sc_clamped - prev) < 0.035 for prev in scales):
             scales.append(sc_clamped)
-    templates_id = id(tpl_map)
 
     # 후보: (key, full_score, ink_score, box_xywh, center_x)
     candidates: List[Tuple[str, float, float, Tuple[int, int, int, int], float]] = []
 
-    for key, tpl_gray in tpl_map.items():
+    for key, tpl_gray, levels in _scaled_templates(tpl_map, scales, coarse_ratio):
         best_score = -1.0
         best_ink = -1.0
         best_box: Optional[Tuple[int, int, int, int]] = None
 
-        for sc in scales:
-            tpl_full, tpl_coarse = _get_scaled_template(templates_id, key, tpl_gray, sc, coarse_ratio=coarse_ratio)
+        for tpl_full, tpl_coarse in levels:
             tch, tcw = tpl_coarse.shape[:2]
             if c_h < tch or c_w < tcw:
                 continue
