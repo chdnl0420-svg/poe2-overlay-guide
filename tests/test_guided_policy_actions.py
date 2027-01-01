@@ -170,6 +170,9 @@ def test_first_contradictory_observation_cannot_turn_into_a_stock_offer(tmp_path
         observed=run.observe_choices(frame,"hideout","Hideout:1",(31,195),False,8.,frame)
         ref.readback.assert_not_called()
         assert run._stock_reference is None
+        assert run._stock_checks["prior_hover"] is True
+        assert run._stock_checks["same_point"] is False
+        assert not run._stock_checks["confirmed"]
         assert observed is None or not any(a.kind=="transfer" for a in guided_options(observed,()))
     finally:
         run.close()
@@ -296,6 +299,26 @@ def test_independent_panel_bands_have_a_real_seam_and_never_hide_an_input_line()
     no_panel[50:465,348:435]=45
     no_panel[393:406,348:435]=54
     assert not stash_border_only(no_panel,(295,35))
+
+
+def test_storage_border_is_bound_to_the_visible_divider_not_close_hover():
+    from play_runtime.vision_score_scene import stash_panel_width,stash_border_only
+    f=np.zeros((576,960,3),np.uint8)
+    f[90:399,304:306]=(78,91,98)
+    f[90:399,312:315]=90
+    f[50:465,318:435]=(20,79,47)
+    f[340,16:302]=89
+    widths={stash_panel_width(f,(x,35)) for x in (293,294,295)}
+    assert widths=={304}
+    assert all(stash_border_only(f,(x,35)) for x in (293,294,295))
+    invisible=f.copy()
+    invisible[100:230,300:317]=0
+    assert stash_panel_width(invisible,(295,35)) is None
+    inconsistent=f.copy()
+    inconsistent[150:230,304:306]=0
+    assert stash_panel_width(inconsistent,(295,35)) is None
+    f[425:441,16:348]=140
+    assert not any(stash_border_only(f,(x,35)) for x in (293,294,295))
 
 
 def test_ui_interaction_consumes_fresh_post_preflight_evidence_for_every_send():

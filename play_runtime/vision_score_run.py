@@ -286,6 +286,7 @@ class ScoreRun:
         self._stash_stock = None
         self._stash_probe = None
         self._stock_reference = None
+        self._stock_checks={}
         self._empty_bag_view = None
         self._repeat_action_key = None
         self._repeat_streak = 0
@@ -989,6 +990,7 @@ class ScoreRun:
 
     def observe_choices(self, frame, kind, zone, cursor, atlas, captured, native_frame=None, *, verify_movement=False,
                         header_only=False):
+        self._stock_checks={}
         from . import demo_recording as demo
         from .vision_score_scene import inventory_boundary, _confirmation_visible
         from .vision_session import _score_frame_safety
@@ -1000,10 +1002,16 @@ class ScoreRun:
         self.reader.bind(frame, raw, captured)
         self.reader.desired_tier = self.book.desired_tier
         ref=self._stock_reference
+        if ref is not None:
+            self._stock_checks=dict(prior_hover=True,same_point=bool(cursor==ref.point),
+                                    same_zone=bool(zone==self.book.private_hub),need_supply=bool(self.book.need_supply),
+                                    same_chat_area=bool(ref.unchanged_panel(frame)),confirmed=False)
         if ref is not None and not (kind=="hideout" and zone==self.book.private_hub and self.book.need_supply
                                     and ref.matches(raw,cursor,zone,captured,self.book.desired_tier)):
             ref=self._stock_reference=None
         original_detail=_score_frame_safety(frame)
+        if self._stock_checks:
+            self._stock_checks["item_context"]=ref is not None
         detail=_score_frame_safety(frame,inspected_panel=ref) if original_detail and ref is not None else original_detail
         observed = self.reader.read(frame, kind, detail, cursor, atlas, False,
                                     private_hub=str(zone).startswith("Hideout"),verify_movement=verify_movement,
@@ -1015,6 +1023,7 @@ class ScoreRun:
                     and observed.signals==("covered",)):
                 verified=ref.readback(self.reader,observed,raw,frame,cursor,zone,captured)
             if verified is not None:
+                self._stock_checks["confirmed"]=True
                 return verified
             self._stock_reference=None
             if original_detail:
@@ -1085,6 +1094,8 @@ class ScoreRun:
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)
             panel_checks["verified_item"]=bool(scene.verified_stock)
+        if self._stock_checks:
+            panel_checks=dict(panel_checks or {},**self._stock_checks)
         landmarks = tuple((o.label,*o.point) for o in choices if o.kind=="click" and o.label in PANELS)
         zk = normalize_zone_kind(scene.screen)
         frame = private_observation(frame)
@@ -1334,6 +1345,7 @@ class ScoreRun:
             "decision",
             approved,
             {},
+            stock_reference=proposal.stock_reference is not None,
             reason="" if approved else reason,
             capture_to_ack_ms=round((at - proposal.captured) * 1000),
             stages_ms=stages_ms or {},

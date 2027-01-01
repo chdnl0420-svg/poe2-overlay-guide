@@ -1557,7 +1557,8 @@ def personal_stash_visible(frame):
     if not paired_storage_panels(frame):
         return False
     close = _stash_close(frame)
-    if not close or not stash_border_only(frame,close) or _confirmation_visible(frame):
+    if (not close or stash_panel_width(frame,close) is None or not stash_border_only(frame,close)
+            or _confirmation_visible(frame)):
         return False
     headers = detect_ui_headers(frame)
     if "stash" not in headers.visible_panels or headers.visible_panels - {"stash","inventory"}:
@@ -1700,10 +1701,22 @@ def verified_stash_caption(reader,frame,point):
     return True
 
 
+def stash_panel_width(frame,close):
+    start=close[0]+5
+    area=cv2.cvtColor(frame[100:int(frame.shape[0]*.4),start:start+12],cv2.COLOR_BGR2GRAY).astype(np.int16)
+    edges=np.abs(np.diff(area,axis=1))>10
+    upper,lower=np.array_split(edges,2)
+    supported=(upper.mean(axis=0)>.9)&(lower.mean(axis=0)>.9)
+    positions=np.flatnonzero(supported)
+    paired=np.flatnonzero(np.diff(positions)<=3)
+    return start+int(positions[paired[0]])+1 if paired.size else None
+
+
 def stash_border_only(frame, close):
     if not close:
         return False
-    return _stash_border(frame,close[0]+12,close[1])
+    width=stash_panel_width(frame,close)
+    return _stash_border(frame,width if width is not None else close[0]+12,close[1])
 
 
 def matching_veiled_label(clear,current):
@@ -1819,7 +1832,8 @@ class StockIdentity:
             return None
         edges=np.diff(cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
         rows=np.flatnonzero((np.abs(edges)>18).mean(axis=1)>.72)
-        if not _periodic_grid_edges(edges,rows,self.close[0]-4,frame):
+        width=stash_panel_width(frame,self.close)
+        if width is None or not _periodic_grid_edges(edges,rows,width-14,frame):
             return None
         bag,free,_=_bag_stock(reader,frame,None,self.tier)
         if bag!=0 or not free:
@@ -1854,7 +1868,8 @@ def storage_diagnosis(frame):
     right=_close_button(frame,(929,23,953,54))
     edges=np.diff(cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
     rows=np.flatnonzero((np.abs(edges)>18).mean(axis=1)>.72)
-    limit=left[0]+12-16 if left else edges.shape[1]
+    width=stash_panel_width(frame,left) if left else None
+    limit=(width or left[0]+12)-14 if left else edges.shape[1]
     outside=np.abs(edges[rows,limit:])>12
     coverage=(outside.sum(axis=1)*100//max(1,outside.shape[1])).tolist()
     headers=detect_ui_headers(frame)
@@ -1867,7 +1882,8 @@ def storage_diagnosis(frame):
     far=((np.abs(overlay[joins[:12]])>5).sum(axis=1)*100//overlay.shape[1]).tolist()
     return dict(left_x=int(left[0]) if left else 0,left_y=int(left[1]) if left else 0,
                 right_x=int(right[0]) if right else 0,edge_inside=bool(stash_border_only(frame,left)),
-                periodic=periodic,owner_header=bool("stash" in headers.visible_panels and headers.scores.get("stash",0.)>=.8),
+                periodic=periodic,panel_width=width or 0,
+                owner_header=bool("stash" in headers.visible_panels and headers.scores.get("stash",0.)>=.8),
                 inventory=bool(_detect_inventory_panel_header(frame,576,960,client_y=True)),
                 chat_edge=bool(demo._chat(frame)),grid=bool(demo._stash_grid_explains_chat(frame)),
                 personal=bool(personal_stash_visible(frame)),rows=(rows[:12]+285).tolist(),
