@@ -102,6 +102,27 @@ def test_independent_demonstrations_count_once_each_without_mixing_travel_or_rep
         credited_rows(rows+[click("episode3","original",16.)])
 
 
+def test_brief_occlusion_preserves_only_verified_net_progress_not_the_hidden_steps():
+    from tools.verified_guide_feedback import credited_rows
+    def move(key,t,y,end,shift):
+        targets=lambda a:[("device",480,a)] if a else []
+        return dict(key=key,step="move_up",source="hideout",destination="hideout",zone="HideoutA:1",
+                    before=targets(y),after=targets(end),shift=(0,shift,abs(shift)),raw_score=-1.,
+                    episode="a",issued=t,continuous=True)
+    a=move("approach",1,110,155,45)
+    b=move("hidden",2,155,None,25)
+    c=move("back",3,None,145,-35)
+    click=dict(key="opened",step="open_device",source="hideout",destination="atlas",
+               zone="HideoutA:1",target=("device",480,145),episode="a",raw_score=1.4,issued=4.,continuous=True)
+    scores=credited_rows([a,b,c,click])
+    assert set(scores)=={"approach","opened"} and abs(sum(scores.values())-1.4)<1e-6
+    assert scores["approach"]==pytest.approx(1.4*35/154)
+    for broken in (dict(b,continuous=False),dict(b,episode="b"),dict(b,shift=(30.,30.,42.4))):
+        assert credited_rows([a,broken,c,click])=={"opened":1.4}
+    with pytest.raises(ValueError):
+        credited_rows([a,b,c,dict(click,split="validation")])
+
+
 def test_pinned_reviews_and_offline_training_leave_the_active_model_untouched(tmp_path):
     from play_runtime.vision_score_scene import STATE_DIM,ACTION_DIM
     from play_runtime.vision_score_policy import ScorePolicy

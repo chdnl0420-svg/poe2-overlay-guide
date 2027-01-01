@@ -431,6 +431,32 @@ def test_hover_change_cannot_replace_a_map_landmark_or_hide_panning():
     assert not d.same_node_scene(old,np.zeros_like(old),point,nodes,nodes)
 
 
+def test_masked_map_uses_visible_quadrants_without_relaxing_live_preconditions():
+    from play_runtime import guide_demonstrations as d
+    rng=np.random.default_rng(551)
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[90:230,135:612]=rng.integers(20,128,(140,477,3),np.uint8)
+    frame[230:440,384:404]=rng.integers(20,128,(210,20,3),np.uint8)
+    assert not d.scene.atlas_content_visible(frame)
+    assert d.recorded_atlas_content(frame)
+    assert not d.recorded_atlas_content(np.zeros_like(frame))
+    frame[90:230,135:612]=0
+    assert not d.recorded_atlas_content(frame)
+
+
+def test_atlas_decoration_and_close_icon_must_not_be_averaged():
+    from play_runtime import guide_demonstrations as d
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[9:23,593:607]=(10,25,100)
+    for k in range(-3,4):
+        frame[16+k,600+k]=frame[16+k,600-k]=(55,130,210)
+    frame[22:42,614:633]=(90,117,136)
+    close=d.atlas_close(frame)
+    assert close and abs(close[0]-600)<=2 and abs(close[1]-16)<=2
+    frame[9:23,593:607]=0
+    assert d.atlas_close(frame) is None
+
+
 def test_node_preview_requires_repeated_observations_and_no_activation(monkeypatch,tmp_path):
     from play_runtime import guide_demonstrations as d
     from play_runtime.vision_atlas_mapping import AtlasObservation
@@ -591,10 +617,10 @@ def test_atlas_inspection_requires_world_and_a_safe_close_control(monkeypatch):
 def test_atlas_close_reference_must_still_be_inside_the_same_red_x(monkeypatch):
     from play_runtime import guide_demonstrations as d
     frame=np.zeros((576,960,3),np.uint8)
-    monkeypatch.setattr(d.scene,"_close_button",lambda f,b:(600,16))
+    monkeypatch.setattr(d.scene,"_close_button",lambda f,b,**kw:(600,16))
     monkeypatch.setattr(d.scene.panels,"_is_red_close_at",lambda f,x,y,**kw:y==15)
     assert d.atlas_close(frame,(600,15))==(600,15)
     assert not d.atlas_close(frame,(598,15))
     assert not d.atlas_close(frame,(600,17))
-    monkeypatch.setattr(d.scene,"_close_button",lambda f,b:None)
+    monkeypatch.setattr(d.scene,"_close_button",lambda f,b,**kw:None)
     assert not d.atlas_close(frame,(600,15))

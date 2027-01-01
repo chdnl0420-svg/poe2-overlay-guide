@@ -95,7 +95,7 @@ def device_caption(reader,frame,point):
 
 
 def atlas_close(frame, reference=None):
-    found = scene._close_button(frame,(585,5,632,43))
+    found = scene._close_button(frame,(585,5,632,43),require_red_base=True)
     if not found or reference is None:
         return found
     if (max(abs(a-b) for a,b in zip(found,reference))<=1
@@ -138,9 +138,24 @@ def empty_node(atlas):
                 and not atlas.activate_button_enabled and not atlas.activate_button_point)
 
 
-def available_nodes(small,atlas,*,inventory_left=615):
+def recorded_atlas_content(frame):
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    visible=np.ones(gray.shape,bool)
+    h,w=gray.shape
+    visible[round(.40*h):round(.86*h),:round(.40*w)]=False
+    area=np.s_[90:440,135:612]
+    y,x=np.nonzero(visible[area])
+    tiles=[]
+    for row in np.array_split(np.arange(len(x)),2):
+        for indices in np.array_split(row[np.argsort(x[row])],2):
+            tiles.append(gray[area][y[indices],x[indices]])
+    return sum(tile.size>0 and np.mean(tile>=16)>=.12 and tile.std()>=5. for tile in tiles)>=3
+
+
+def available_nodes(small,atlas,*,inventory_left=615,recorded=False):
+    visible=recorded_atlas_content if recorded else scene.atlas_content_visible
     if (not atlas.atlas_ui_open or atlas.atlas_node_selected or atlas.waystone_inserted or atlas.inventory_open
-            or atlas.destroy_confirm_open or atlas.activate_button_point or not scene.atlas_content_visible(small)):
+            or atlas.destroy_confirm_open or atlas.activate_button_point or not visible(small)):
         return ()
     targets=tuple(scene.Target("node",scene._pixel((n.x,n.y))) for n in atlas.atlas_nodes
                   if n.reachable and not n.completed and .12<n.y<.79)
@@ -203,11 +218,11 @@ def confirm_atlas(raw,small,*,titles=None,allow_selected=False):
     return True
 
 
-def node_view(raw,small,reference,titles):
+def node_view(raw,small,reference,titles,*,recorded=False):
     if not reference or not confirm_atlas(raw,small,titles=titles):
         raise RuntimeError("선택 전 세계 지도 제목을 확인하지 못했습니다.")
     points=available_nodes(small,atlas_observation(small),inventory_left=scene.inventory_boundary(
-        raw.shape[1],raw.shape[0]))
+        raw.shape[1],raw.shape[0]),recorded=recorded)
     matching=[p for p in points if max(abs(x-y) for x,y in zip(reference,p))<=1]
     if len(matching)!=1:
         raise RuntimeError("확인한 지도 지점이 이동했거나 가려졌습니다.")

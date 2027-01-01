@@ -1396,10 +1396,17 @@ def _tier_marks(raw,xs,ys,pitch,cols):
     return tuple(points)
 
 
-def _close_button(frame, bounds, max_y=None):
+def _close_button(frame, bounds, max_y=None, *, require_red_base=False):
     x1,y1,x2,y2 = bounds
     pixels = [(x,y) for x in range(x1,x2) for y in range(y1,y2)
               if panels._is_red_close_at(frame,x,y,min_y=6,max_y=max_y)]
+    if pixels and require_red_base:
+        def red_base(x,y):
+            patch=frame[y-6:y+7,x-6:x+7].astype(np.int16)
+            return int(np.count_nonzero(patch[:,:,2]-patch[:,:,:2].max(axis=2)>40))
+        pixels=[p for p in pixels if red_base(*p)>=20]
+        if not pixels or any(np.ptp(axis)>12 for axis in zip(*pixels)):
+            return None
     if pixels:
         return tuple(map(int,np.median(pixels,axis=0).round()))
     return None
@@ -2927,7 +2934,7 @@ class Reader:
         return targets
 
     def atlas(self, frame, obs, cursor):
-        close = _close_button(frame,(592,8,616,26))
+        close = _close_button(frame,(592,8,616,26),require_red_base=True)
         if frame is self.frame and not getattr(obs, "atlas_nodes", ()) and not obs.atlas_node_selected:
             terrain=cv2.cvtColor(frame[90:440,135:612],cv2.COLOR_BGR2GRAY)
             if np.mean(terrain<9)>.995:
@@ -2982,7 +2989,7 @@ class Reader:
                             or (minimum_or_maximum in ("이상","orhigher") and goal<value)
                             or (minimum_or_maximum in ("이하","orlower") and goal>value)
                             or (not minimum_or_maximum and goal!=value)):
-                        close=_close_button(frame,(592,8,616,26))
+                        close=_close_button(frame,(592,8,616,26),require_red_base=True)
                         return Scene("atlas",(Target("close",close),) if close else (),
                                      signals=("atlas","selected","tier_incompatible"))
             if obs.waystone_inserted:
@@ -2999,7 +3006,7 @@ class Reader:
                             if tier == 1:
                                 signals.append("slot_tier_one")
                         elif tier:
-                            close = _close_button(frame,(592,8,616,26))
+                            close = _close_button(frame,(592,8,616,26),require_red_base=True)
                             return Scene("atlas",(Target("close",close),) if close else (),
                                          signals=tuple(signals)+("tier_incompatible",))
                     button = activation_point(frame,(x,y))
@@ -3053,7 +3060,7 @@ class Reader:
         else:
             targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes
                            if n.reachable and not n.completed and .12 < n.y < .79)
-        close = _close_button(frame,(592,8,616,26))
+        close = _close_button(frame,(592,8,616,26),require_red_base=True)
         if close:
             targets.append(Target("close",close))
         if self.missing_mark and "occupied" not in signals:

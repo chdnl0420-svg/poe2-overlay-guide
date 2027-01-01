@@ -38,7 +38,7 @@ def verify_request(directory,fingerprint):
 
 
 def _identity(fingerprint):
-    return hashlib.sha256(("guide-offline-v4/"+fingerprint).encode()).hexdigest()
+    return hashlib.sha256(("guide-offline-v5/"+fingerprint).encode()).hexdigest()
 
 
 def register_request(root,study,fingerprint):

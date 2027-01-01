@@ -134,6 +134,64 @@ def paired(hover,row):
                 all(hover.get(k)==row.get(k) for k in ("series","point","zone","game")))
 
 
+def continuous_view(previous,current):
+    if previous is None or previous.shape!=current.shape:
+        return False
+    frames=[cv2.resize(image,(240,144),interpolation=cv2.INTER_AREA) for image in (previous,current)]
+    delta=cv2.absdiff(*frames).max(axis=2)
+    return bool(np.mean(delta>25)<.08 and all(np.std(f)>5 for f in frames))
+
+
+def observed_progress(moves,target,score):
+    name,x,y=target
+    def marker(points):
+        found=[(u,v) for label,u,v in points if label==name]
+        return found[0] if len(found)==1 else None
+    def distance(point):
+        return math.dist(point,(480,264))
+    first=last=None
+    offset=np.zeros(2)
+    gains=[]
+    best=math.inf
+    for i,row in enumerate(moves):
+        before=marker(row["before"])
+        after=marker(row["after"])
+        if before is None and i and not any(t[0]==name for t in row["before"]):
+            before=marker(moves[i-1]["after"])
+        if any(sum(t[0]==name for t in row[key])>1 for key in ("before","after")):
+            return []
+        if last is None:
+            first=last=before or after
+            if first is not None:
+                best=distance(first)
+            if not before:
+                continue
+        dx,dy,magnitude=row["shift"]
+        if magnitude<3 or not all(map(math.isfinite,row["shift"])):
+            return []
+        offset+=(dx,dy)
+        if not after:
+            continue
+        expected=np.asarray(last)+offset
+        if math.dist(after,expected)>.5*math.hypot(*offset):
+            return []
+        if before:
+            gain=min(best,distance(before))-max(distance(after),distance((x,y)))
+            if gain>=4:
+                gains.append((row["key"],gain))
+        best=min(best,distance(after))
+        last=after
+        offset.fill(0)
+    if not gains or last!=(x,y) or marker(moves[-1]["after"])!=last:
+        return []
+    total=sum(value for _,value in gains)
+    net=min(total,distance(first)-distance(last))
+    if net<=0:
+        return []
+    available=score*net/(net+distance(last))
+    return [(key,available*gain/total) for key,gain in gains]
+
+
 def credited_rows(rows):
     from tempfile import TemporaryDirectory
     from play_runtime.vision_approach import Approach
@@ -143,7 +201,10 @@ def credited_rows(rows):
         paths={}
         seen=set()
         previous=None
+        moves=[]
         for row in rows:
+            if row.get("split","training")!="training":
+                raise ValueError("only training samples may receive learning credit")
             if row["key"] in seen:
                 raise ValueError("replayed input receipt")
             seen.add(row["key"])
@@ -151,25 +212,33 @@ def credited_rows(rows):
             if episode not in paths:
                 paths[episode]=Approach(Expedition(Path(temp)/str(len(paths))))
             path=paths[episode]
-            if row.get("break_before") or previous is not None and (not 0<row["issued"]-previous["issued"]<=120
+            if row.get("continuous") is False or row.get("break_before") or previous is not None and (not 0<row["issued"]-previous["issued"]<=120
                     or previous.get("episode")!=row.get("episode")
                     or previous.get("game")!=row.get("game") or previous["zone"]!=row["zone"]):
                 path.clear()
+                moves.clear()
             previous=row
             if row["source"]!="hideout":
                 path.clear()
+                moves.clear()
                 if (row.get("node_preview") and row["source"]==row["destination"]=="atlas"
                         and row["raw_score"]>0):
                     result[row["key"]]=row["raw_score"]
             elif row["step"].startswith("move_") and row["destination"]=="hideout":
                 path.move(row["zone"],row["before"],row["after"],row["shift"],row["key"])
+                moves.append(row)
             elif row.get("target"):
                 score,delayed=path.confirm(row["zone"],row["target"],row["destination"],row["raw_score"])
+                if score>0 and not delayed and row.get("continuous") and moves:
+                    delayed=observed_progress(moves,row["target"],score)
+                    score-=sum(value for _,value in delayed)
+                moves.clear()
                 if score>0:
                     result[row["key"]]=score
                 result.update(delayed)
             else:
                 path.clear()
+                moves.clear()
     return result
 
 
@@ -192,7 +261,7 @@ def _confirmed(raw,frame,screen):
     from ui_header_detector import detect_ui_headers
     from play_runtime import vision_score_scene as s, guide_demonstrations as guide
     if screen=="atlas":
-        return guide.confirm_atlas(raw,frame) and s.atlas_content_visible(frame)
+        return guide.confirm_atlas(raw,frame) and guide.recorded_atlas_content(frame)
     if screen!="stash" or not s.paired_storage_panels(frame) or s._confirmation_visible(frame):
         return False
     headers=detect_ui_headers(raw)
@@ -232,7 +301,7 @@ def measure(event,reader,net,progress):
                     or not guide.empty_node(guide.atlas_observation(last))
                     or not guide.confirm_atlas(event.after,last,allow_selected=True)):
                 raise ValueError("unverified node preview")
-            guide.node_view(event.frame,first,point,[])
+            guide.node_view(event.frame,first,point,[],recorded=True)
             result["node_preview"]=True
         elif key=="close_inventory" or row["outcome"]=="inventory_remaining":
             from play_runtime import guide_demonstrations as guide
@@ -291,6 +360,7 @@ def replay(library,net,progress,study,*,appearance,cancel=None,contexts=None):
         last=None
         hover=None
         series=episode["records"][0]["request_id"]
+        last_view=None
         if "progress" in episode and (split!="training" or series not in (contexts or {})):
             raise ValueError("unverified training context")
         episode_progress=contexts[series] if "progress" in episode else progress
@@ -321,6 +391,10 @@ def replay(library,net,progress,study,*,appearance,cancel=None,contexts=None):
                 digests=item.digests+(hover.digests if hover else ())
                 hover=None
                 observation=measure(item,reader,net,episode_progress)
+                observation[0]["split"]=split
+                if split=="training":
+                    observation[0]["continuous"]=continuous_view(last_view,item.frame)
+                    last_view=item.after
                 observation[0]["episode"]=series
                 groups[split].append(observation)
                 identifiers[split].append(SimpleNamespace(row=row,digests=digests))
