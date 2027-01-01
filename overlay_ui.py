@@ -1287,7 +1287,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._startup_trace("b_step=mcp_update")
         self.stack.addWidget(self._build_mcp_update_page())
         self._startup_trace("b_step=learning_page")
-        self.learning_page = LearningPage(lambda: False)
+        self.learning_page = LearningPage(lambda: False, require_review=True)
         self._startup_trace("b_step=learning_page_ok")
         self.watcher.on_live_line = self.learning_page.speed_line
         self.stack.addWidget(self.learning_page)
@@ -2523,7 +2523,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     on_confirmed_start=self._focus_self_for_vision_practice,
                 )
             return page.stop_vision_practice_mcp()
-        if action in ("get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording"):
+        if action in ("get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording", "review_guide_policy"):
             page = getattr(self, "learning_page", None)
             if page is None:
                 return {"error": "학습 화면이 준비되지 않았습니다."}
@@ -2533,7 +2533,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return page.stop_learning_mcp(args)
             if action == "get_recording_status":
                 return page.recording_status()
-            if action == "start_recording":
+            if action in ("start_recording", "review_guide_policy"):
                 btn_check = getattr(self, "btn_check_update", None)
                 def _is_update_busy():
                     return bool(
@@ -2545,6 +2545,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                             and btn_check.isEnabled() is False
                         )
                     )
+                if action == "review_guide_policy":
+                    if _is_update_busy():
+                        return {"error": "업데이트 중에는 검증을 시작할 수 없습니다."}
+                    return page.review_guide_policy_mcp(args)
                 def _is_play_busy():
                     return bool(
                         callable(getattr(page, "is_playing", None))

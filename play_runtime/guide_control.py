@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import uuid
 
@@ -11,14 +12,27 @@ WALK_STEPS = ("move_up", "move_down", "move_left", "move_right")
 DEVICE_STEPS = ("point_device","open_device","inspect_atlas","point_atlas_close","close_atlas")
 INPUT_STEPS = {"configure_wasd": WASD_STEPS, "record_stash_demo": DEMO_STEPS,
                "record_device_demo": DEVICE_STEPS, "record_hub_move": WALK_STEPS}
-ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd",
+ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd", "review_guide_policy",
            "record_stash_demo", "record_device_demo", "record_hub_move", "get_stash_demo_status",
            "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
            "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
            "get_pending_exalted_observations", "confirm_exalted_change")
-ARGS_ACTIONS = (*INPUT_STEPS, "start_vision_practice", "stop_learning",
+ARGS_ACTIONS = (*INPUT_STEPS, "start_vision_practice", "stop_learning", "review_guide_policy",
                 "start_recording", "stop_recording",
                 "get_pending_exalted_observations", "confirm_exalted_change")
+
+
+def valid_review(args, *, internal=False):
+    keys = {"study", "review_sha256", "confirmed"}
+    if internal:
+        keys.update(("issued_at", "request_id"))
+    return (isinstance(args, dict) and set(args) == keys and args["confirmed"] is True
+            and isinstance(args["study"], str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args["study"]))
+            and isinstance(args["review_sha256"], str) and bool(re.fullmatch(r"[0-9a-f]{64}", args["review_sha256"]))
+            and (not internal or (isinstance(args["request_id"], str)
+                                  and bool(re.fullmatch(r"[a-f0-9]{32}", args["request_id"]))
+                                  and type(args["issued_at"]) in (float, int)
+                                  and -0.5 <= time.time() - args["issued_at"] <= 4.0)))
 
 
 def _write(path, data):

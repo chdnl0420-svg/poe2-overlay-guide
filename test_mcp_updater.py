@@ -84,7 +84,7 @@ class TestMCPServer(unittest.TestCase):
                 "configure_wasd", "get_input_settings",
                 "record_stash_demo", "record_device_demo", "record_hub_move", "get_stash_demo_status",
                 "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
-                "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
+                "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording", "review_guide_policy",
                 "get_pending_exalted_observations", "confirm_exalted_change",
                 "check_update", "update_guide",
             },

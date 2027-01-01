@@ -183,6 +183,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 
 PLAY_TOOLS = {
+    "review_guide_policy": "검토한 로컬 녹화와 고정 시험으로 학습 후보를 비교합니다. 게임 조작과 모델 교체 없이 검증 결과와 남은 과제를 저장합니다.",
     "get_play_status": "가이드 버전과 순수 시각 AI 플레이 상태, 휴식·자동 학습 스케줄을 확인합니다.",
     "get_play_log": "최근 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
     "get_play_screenshot": "가이드에서 현재 맨 앞에 있는 POE2 게임 창 한 장을 읽습니다. 입력과 녹화를 시작하지 않습니다.",
@@ -217,6 +218,11 @@ for name, description in PLAY_TOOLS.items():
             "model_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
         }
         required = ["confirmed", "model_sha256"]
+    if name == "review_guide_policy":
+        properties = {"study": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+                      "review_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                      "confirmed": {"type": "boolean"}}
+        required = list(properties)
     if name == "start_recording":
         properties = {"confirmed": {"type": "boolean"}}
         required = ["confirmed"]
@@ -336,6 +342,11 @@ class Poe2GuideMCPServer:
                 "issued_at": time.time(),
             }
             return guide_control.request(self.base_dir, name, args=payload)
+        if name == "review_guide_policy":
+            if not guide_control.valid_review(args):
+                raise ValueError("검토한 자료 이름과 해시, 확인이 필요합니다.")
+            return guide_control.request(self.base_dir, name, args=dict(
+                args, request_id=uuid.uuid4().hex, issued_at=time.time()))
         if name == "start_recording":
             if not isinstance(args, dict) or set(args) != {"confirmed"}:
                 raise ValueError("녹화 시작에는 confirmed=true만 전달해야 합니다.")

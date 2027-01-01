@@ -228,7 +228,7 @@ def measure(event,reader,net,progress):
     reward=net.predict(first,last,opt.point,s.reward_net_action_vec(first,opt,**progress),source)[0]
     if not math.isfinite(reward):
         raise ValueError("nonfinite outcome")
-    result.update(raw_score=float(reward),index=index)
+    result.update(raw_score=float(reward),index=index,labels=[choice.label for choice in options])
     return result,state,vectors,s.pure_features(first,(opt,))[0]
 
 def reviewed_study(path,expected):
@@ -241,7 +241,7 @@ def reviewed_study(path,expected):
     return study
 
 
-def replay(library,net,progress,study,*,appearance):
+def replay(library,net,progress,study,*,appearance,cancel=None):
     from play_runtime.vision_score_scene import Reader
     from types import SimpleNamespace
     if (appearance is None or hashlib.sha256(appearance.groups.tobytes()+appearance.features.tobytes()).hexdigest()
@@ -261,6 +261,8 @@ def replay(library,net,progress,study,*,appearance):
         series=episode["records"][0]["request_id"]
         try:
             for receipt in episode["records"]:
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError
                 uid=receipt["request_id"]
                 if not re.fullmatch("[a-f0-9]{32}",uid) or uid in used:
                     raise ValueError("invalid or repeated control receipt")
@@ -297,7 +299,7 @@ def replay(library,net,progress,study,*,appearance):
     return groups["training"],groups["validation"]
 
 
-def train_copy(training,validation,checkpoint,output,epochs,*,expected):
+def train_copy(training,validation,checkpoint,output,epochs,*,expected,cancel=None):
     from play_runtime.vision_score_scene import STATE_DIM,ACTION_DIM,pure_action_groups
     from play_runtime.vision_score_policy import ScorePolicy
     credit=credited_rows([info for info,*_ in training])
@@ -325,6 +327,8 @@ def train_copy(training,validation,checkpoint,output,epochs,*,expected):
     before=evaluate()
     baseline=policy.updates
     for _ in range(epochs):
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError
         for row,state,options,actual in training:
             reward=credit.get(row["key"])
             if reward is not None:

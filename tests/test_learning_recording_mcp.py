@@ -206,6 +206,104 @@ class LearningRecordingMcpTests(unittest.TestCase):
         text = resp["result"]["content"][0]["text"]
         return resp["result"]["isError"], text
 
+    def test_review_is_local_only_and_an_unfinished_review_blocks_play_on_restart(self):
+        args = dict(study="safe-1", review_sha256="a"*64, confirmed=True)
+        folder = self.root.parent / "guide_studies" / "safe-1"
+        folder.mkdir(parents=True)
+        plan = folder / "offline-review.json"
+        plan.write_bytes(b"{}")
+        import hashlib
+        args["review_sha256"] = hashlib.sha256(plan.read_bytes()).hexdigest()
+        def inspect(directory, output, fingerprint, cancel, *, publish):
+            self.assertEqual(directory, folder)
+            self.assertFalse(output.is_relative_to(folder))
+            report = dict(stage="needs_evidence", identity="b"*64, tested=14, passed=11,
+                          archive_passed=9, archive_total=12, held_passed=2, held_total=2,
+                          activated=False, remaining=3, next="collect_verified_examples")
+            publish(report)
+        with patch("play_runtime.offline_review.review", side_effect=inspect) as inspect_mock:
+            error, text = self._call_mcp_ipc("review_guide_policy", args)
+            self.assertFalse(error, text)
+            self._finish_worker()
+            inspect_mock.assert_called_once()
+        report = self.page.learning_status()["offline_review"]
+        self.assertEqual(report["passed"], 11)
+        self.assertFalse(report["activated"])
+        self.assertFalse(self.page.vision_play.isEnabled())
+        self.assertIn("9/12", self.page._vision_lock_label.text())
+        self.assertTrue(self.page.record_start.isEnabled())
+        self.assertFalse(self.page.vision_practice_status()["practice_ready"])
+        self.session.run.assert_not_called()
+        reopened = LearningPage(self.block_play, self.root)
+        try:
+            self.assertFalse(reopened._vision_allowed("vision_play"))
+            self.assertFalse(reopened.is_training())
+        finally:
+            reopened.shutdown()
+            reopened.close()
+
+    def test_review_rejects_invalid_requests_before_start_and_honors_busy_state(self):
+        args = dict(study="safe-1", review_sha256="a"*64, confirmed=True)
+        with patch.object(guide_control, "request") as ipc:
+            for change in (dict(study="../a"), dict(study="C:/x"), dict(review_sha256="XX"),
+                           dict(confirmed=1), dict(confirmed=False), dict(extra=True)):
+                self.assertTrue(self._call_mcp_ipc("review_guide_policy", dict(args, **change))[0])
+            ipc.assert_not_called()
+        self.page._recording = True
+        try:
+            self.assertTrue(self._call_mcp_ipc("review_guide_policy", args)[0])
+            self.assertIsNone(self.page._job)
+        finally:
+            self.page._recording = False
+
+    def test_review_escape_preserves_manual_stop_and_recording(self):
+        args = dict(study="safe-2", review_sha256="a"*64, confirmed=True)
+        def inspect(directory, output, fingerprint, cancel, *, publish):
+            cancel.wait(2)
+        with patch("play_runtime.offline_review.verify_request"), patch("play_runtime.offline_review.review", side_effect=inspect):
+            with patch.object(self.page, "_record_stopped_snapshot") as record:
+                error, text = self._call_mcp_ipc("review_guide_policy", args)
+                self.assertFalse(error, text)
+                self.assertTrue(self.page.is_training())
+                self.assertTrue(self._call_mcp_ipc("review_guide_policy", args)[0])
+                self.page.eventFilter(self.page, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+                self._finish_worker()
+                self.assertTrue(self.page._cancel.is_set())
+                self.assertFalse(self.page.is_training())
+                self.assertFalse(self.page._vision_allowed("vision_play"))
+                self.assertEqual(self.page.learning_status()["offline_review"]["stage"], "stopped")
+                self.assertTrue(self.page.record_start.isEnabled())
+                self.session.run.assert_not_called()
+                record.assert_not_called()
+
+    def test_app_with_missing_or_unsubstantiated_pass_report_never_allows_practice(self):
+        guarded = LearningPage(self.block_play, self.root, require_review=True)
+        try:
+            self.assertFalse(guarded._vision_allowed("vision_play"))
+            self.assertFalse(guarded.vision_practice_status()["practice_ready"])
+        finally:
+            guarded.shutdown()
+            guarded.close()
+        import hashlib
+        from play_runtime.offline_review import publish_status
+        policy, reward = self.page._score_model_paths()
+        for file in (policy, reward):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(file.name.encode())
+        digest = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
+        marker = self.root / "offline_review.json"
+        publish_status(marker, dict(stage="review_passed", verified_policy=digest(policy),
+                                    verified_reward=digest(reward), tested=14, passed=14, remaining=0))
+        self.assertFalse(self.page._vision_allowed("vision_play"))
+        self.session.run.assert_not_called()
+        reward.write_bytes(b"other")
+        self.assertFalse(self.page._vision_allowed("vision_play"))
+        reward.write_bytes(reward.name.encode())
+        policy.write_bytes(b"other")
+        self.assertFalse(self.page._vision_allowed("vision_play"))
+        marker.write_bytes(b"{")
+        self.assertFalse(self.page._vision_allowed("vision_play"))
+
     def test_tool_discovery_and_strict_input_validation(self):
         listed = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = {t["name"]: t for t in listed["result"]["tools"]}

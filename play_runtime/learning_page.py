@@ -443,8 +443,9 @@ class LearningPage(QtWidgets.QWidget):
     _run_progress = QtCore.Signal(int, str)
     _run_finished = QtCore.Signal(int, str, object)
 
-    def __init__(self, block_play: Callable[[], bool], root=None):
+    def __init__(self, block_play: Callable[[], bool], root=None, *, require_review=False):
         super().__init__()
+        self._require_review = require_review
         self.root = (Path(root) if root is not None else
                      Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Poe2Guide/training")
         self.block_play = block_play
@@ -455,6 +456,7 @@ class LearningPage(QtWidgets.QWidget):
         self._closing = False
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.shutdown)
         self._job = None
+        self._review_active = False
         self._worker = None
         self._run_id = 0
         self._active_run_id = 0
@@ -2181,7 +2183,33 @@ class LearningPage(QtWidgets.QWidget):
         )
 
     def _vision_play_state(self):
-        return True, True, False, True
+        return True, True, False, not self._review_lock()
+
+    def _review_status(self):
+        path = self.root / "offline_review.json"
+        if not path.exists():
+            return {}
+        report = self._read_report(path) or {"stage": "incomplete"}
+        if report.get("stage") == "running" and not self._review_active:
+            report.update(stage="interrupted", next="resume_review")
+        return report
+
+    def _review_lock(self):
+        report = self._review_status()
+        if not report:
+            return "저장 화면 검증 기록이 필요합니다." if self._require_review else ""
+        if report.get("stage") == "review_passed":
+            from .offline_review import valid_pass
+            snapshot = self._vision_model_snapshot()
+            if (snapshot and all(snapshot) and report.get("verified_policy") == snapshot[0][3]
+                    and report.get("verified_reward") == snapshot[1][3] and valid_pass(self.root, report)):
+                return ""
+            return "현재 사용 중인 모델과 시험 통과 모델을 대조해야 합니다."
+        if report.get("stage") == "needs_evidence":
+            return (f"저장 화면 {report.get('archive_passed', 0)}/{report.get('archive_total', 0)}  "
+                    f"별도 시험 {report.get('held_passed', 0)}/{report.get('held_total', 0)}  "
+                    f"미통과 {report.get('remaining', 0)}건. 추가 자료가 필요합니다.")
+        return "저장 화면 검증을 마쳐야 AI 플레이를 시작할 수 있습니다."
 
     def _vision_model_snapshot(self):
         items = []
@@ -2221,6 +2249,10 @@ class LearningPage(QtWidgets.QWidget):
             pill, tone = "작업 중", "cyan"
             msg = "현재 작업이 끝난 뒤 사용할 수 있습니다."
             self.vision_play.setToolTip("현재 작업 완료 후 사용 가능")
+        elif not practice and (notice := self._review_lock()):
+            pill, tone = "검증 미완료", "warn"
+            msg = notice
+            self.vision_play.setToolTip(msg)
         elif has_policy and has_reward:
             pill, tone = "모델 준비됨", "mint"
             msg = "ScorePolicy · VisionRewardNet 준비 완료. 바로 AI 플레이를 시작할 수 있습니다 (Esc 종료)."
@@ -2260,7 +2292,7 @@ class LearningPage(QtWidgets.QWidget):
         playing = self.is_playing()
         self.vision_train.setEnabled(False)
         self.vision_play.setText("AI 플레이 중 (Esc 종료)" if playing else "AI 플레이")
-        self.vision_play.setEnabled(not (playing or self._recording or bool(self._job)))
+        self.vision_play.setEnabled(not (playing or self._recording or bool(self._job) or self._review_lock()))
         self._update_vision_lock_notice(available, candidate, ready, practice)
         self._vision_lock_box.setVisible(not training)
         if playing:
@@ -2944,12 +2976,41 @@ class LearningPage(QtWidgets.QWidget):
                     pass
         return False
 
+    def review_guide_policy_mcp(self, args):
+        from . import guide_control, offline_review
+        if not guide_control.valid_review(args, internal=True) or not self._consume_mcp_request(args["request_id"]):
+            return {"error": "유효한 새 검증 요청이 필요합니다."}
+        if (self._closing or self._job or self._recording or self.block_play() or self.is_auto_paused_for_update()
+                or getattr(self, "_crash_resume_pending", False) or getattr(self, "_vision_play_sync_busy", False)):
+            return {"error": "진행 중인 작업이 있어 검증을 시작할 수 없습니다."}
+        directory = self.root.parent / "guide_studies" / args["study"]
+        fingerprint = args["review_sha256"]
+        path = self.root / "offline_review.json"
+        try:
+            offline_review.register_request(self.root, args["study"], fingerprint)
+            offline_review.publish_status(path, dict(stage="running", activated=False, attempts=0))
+        except (ValueError, OSError):
+            return {"error": "검증 자료가 없거나 해시가 다릅니다."}
+        self._reset_cancel()
+        self._review_active = True
+        self._last_learning_error = ""
+        self._set_vision_status("저장 화면 검증 중")
+        QtWidgets.QApplication.instance().installEventFilter(self)
+        if os.name == "nt":
+            self._escape_timer.start(15)
+        cancel = self._cancel
+        def work():
+            offline_review.review(directory, self.root / "offline_reviews", fingerprint, cancel,
+                                  publish=lambda row: offline_review.publish_status(path, row))
+        self._launch("vision_train", work)
+        return self.learning_status()
+
     def learning_status(self):
         running = bool(self.is_training())
         auto_paused = self.is_auto_paused_for_update()
         if running:
             stage = "stopping" if self._cancel.is_set() else "training"
-            mode = "auto" if self._auto_job else "manual"
+            mode = "offline_review" if self._review_active else "auto" if self._auto_job else "manual"
         elif auto_paused:
             stage = "paused_for_update"
             mode = "idle"
@@ -2975,6 +3036,7 @@ class LearningPage(QtWidgets.QWidget):
             "running": running,
             "stage": stage,
             "mode": mode,
+            "offline_review": self._review_status(),
             "auto_enabled": bool(self.vision_auto.isChecked() and self._marker.is_file()),
             "auto_paused_for_update": auto_paused,
             "progress": {
@@ -3015,7 +3077,8 @@ class LearningPage(QtWidgets.QWidget):
             )
             return status
         self._cancel_vision()
-        self._record_stopped_snapshot()
+        if not self._review_active:
+            self._record_stopped_snapshot()
         finished = self._wait_for_job_finish("vision_train", self._MCP_STOP_WAIT_SEC)
         if not finished or self.is_training():
             stop_info = {
@@ -3691,7 +3754,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def eventFilter(self, obj, event):
         if event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape:
-            if self._job in _PLAYBACK:
+            if self._job in _PLAYBACK or self._review_active:
                 self._cancel_vision(reason="escape")
             elif getattr(self, "_crash_resume_pending", False):
                 self._abort_crash_resume()
@@ -3699,7 +3762,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def _check_escape(self):
         from . import demo_recording as demo
-        if self._job in _PLAYBACK and demo.physical_esc_triggered():
+        if (self._job in _PLAYBACK or self._review_active) and demo.physical_esc_triggered():
             self._cancel_vision(reason="escape")
         elif getattr(self, "_crash_resume_pending", False) and self._crash_resume_esc_hit():
             self._abort_crash_resume()
@@ -4065,6 +4128,21 @@ class LearningPage(QtWidgets.QWidget):
             return
         self._active_run_id = 0
         job, self._job = self._job, None
+        if job == "vision_train" and self._review_active:
+            self._end_escape_watch()
+            self._review_active = False
+            self._last_learning_error = "저장 화면 검증 오류" if error else ""
+            if error or self._cancel.is_set():
+                from .offline_review import publish_status
+                report = self._review_status()
+                report.update(stage="incomplete" if error else "stopped", activated=False, next="resume_review")
+                try:
+                    publish_status(self.root / "offline_review.json", report)
+                except OSError:
+                    self._last_learning_error = "검증 결과 저장 오류"
+            self._set_vision_status(self._last_learning_error or self._review_lock() or "저장 화면 검증 완료")
+            self._sync()
+            return
         if job == "interaction_demo":
             if error:
                 self._demo_result.update(state="blocked", message=self._sanitize_status_text(error))

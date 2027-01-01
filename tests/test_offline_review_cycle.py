@@ -1,0 +1,216 @@
+import json
+from threading import Event
+
+import numpy as np
+import pytest
+
+
+def test_rejection_continues_on_another_candidate_and_keeps_unresolved_cases(tmp_path):
+    from play_runtime.offline_review import run_cycle
+    calls=[]
+    def attempt(name,folder):
+        calls.append(name)
+        return {"failed":["old:device","old:node"] if name=="first" else ["old:node"],
+                "tested":3,"model":"a"*64}
+    args=(tmp_path,"c"*64,("first","second"),attempt,Event())
+    result=run_cycle(*args)
+    assert calls==["first","second"]
+    assert result["stage"]=="needs_evidence" and not result["activated"]
+    assert result["best"]["failed"]==["old:node"]
+    assert result["attempts"][0]["failed"]==["old:device","old:node"]
+    assert run_cycle(*args)==result
+    assert len(calls)==2
+    run_cycle(tmp_path,"d"*64,("first","second"),attempt,Event())
+    assert len(calls)==4
+
+
+def test_interrupted_cycle_resumes_without_repeating_finished_work(tmp_path):
+    from play_runtime.offline_review import run_cycle
+    calls=[]
+    cancel=Event()
+    def attempt(name,folder):
+        calls.append(name)
+        return {"failed":["old:stone"] if name=="first" else [],"tested":3,"model":"a"*64}
+    def stop_after_save(status):
+        if status["attempts"]==1:
+            cancel.set()
+    args=(tmp_path,"d"*64,("first","second"),attempt)
+    assert run_cycle(*args,cancel,publish=stop_after_save)["stage"]=="stopped"
+    assert calls==["first"]
+    assert run_cycle(*args,cancel)["stage"]=="stopped"
+    result=run_cycle(*args,Event())
+    assert calls==["first","second"] and result["stage"]=="review_passed"
+    assert not result["activated"]
+
+
+def test_candidate_exception_does_not_hide_the_failed_case_or_prevent_recovery(tmp_path):
+    from play_runtime.offline_review import run_cycle
+    def attempt(name,folder):
+        if name=="bad":
+            raise ValueError("invalid replay")
+        return {"failed":["old:stash"],"tested":2,"model":"a"*64}
+    result=run_cycle(tmp_path,"e"*64,("bad","good"),attempt,Event())
+    assert result["stage"]=="incomplete"
+    assert len(result["attempts"])==2 and result["attempts"][0]["error"]=="ValueError"
+    assert result["best"]["tested"]==2
+    calls=[]
+    def retry(name,folder):
+        calls.append(name)
+        return {"failed":[],"tested":2,"model":"c"*64}
+    assert run_cycle(tmp_path,"e"*64,("bad","good"),retry,Event())["stage"]=="review_passed"
+    assert calls==["bad"]
+
+
+def test_ties_and_mismatched_recordings_never_pass():
+    from play_runtime.offline_review import evaluate
+    class Model:
+        def probabilities(self,x,options):
+            return np.array([.5,.5])
+    trial={"id":"old:device","target":0,"avoid":False,"state":np.zeros(2),"options":np.eye(2)}
+    assert evaluate(Model(),[trial])["failed"]==["old:device"]
+    assert evaluate(Model(),[dict(trial,avoid=True)])["failed"]==["old:device"]
+    with pytest.raises(ValueError):
+        evaluate(Model(),[trial,trial])
+    with pytest.raises(ValueError):
+        evaluate(Model(),[])
+
+
+def test_observed_identity_separates_matching_pixels_and_responds_to_opposite_feedback():
+    from play_runtime.offline_review import observed_features, fit_preferences
+    from play_runtime.vision_score_scene import Option,pure_features
+    frame=np.full((576,960,3),55,np.uint8)
+    actions=[Option("click",point=(448,210),label=name) for name in ("device","ring")]
+    base=pure_features(frame,actions)
+    np.testing.assert_array_equal(*base)
+    distinct=observed_features(base,["device","ring"])
+    assert not np.array_equal(*distinct)
+    for index in (0,1):
+        x=np.ones(4,dtype=np.float32)
+        sample={"key":"example","index":index,"labels":["device","ring"]}
+        w=fit_preferences([(sample,x,base,base[index])],{"example":1.4},Event())
+        assert (distinct@w).argmax()==index
+        assert (observed_features(base,["ring","device"])@w).argmax()!=index
+    with pytest.raises(ValueError):
+        observed_features(base,["device"])
+
+
+def test_locked_cases_require_the_original_row_action_and_session():
+    from play_runtime.offline_review import locked_trials
+    row=dict(sample="s1",sid="v",actual=1,label="node",actions=[["wait","wait",[]],["node","click",[93,112]]])
+    expected=dict(sample="s1",session="v",name="node",given=1,expected_result="reach")
+    states=np.zeros((1,1440))
+    features=np.zeros((2,256))
+    trials=locked_trials([row],states,features,[expected])
+    assert len(trials)==1 and trials[0]["labels"]==["wait","node"]
+    for change in (dict(sample="missing"),dict(session="x"),dict(given=0),dict(name="stash"),dict(expected_result="pass")):
+        with pytest.raises(ValueError):
+            locked_trials([row],states,features,[dict(expected,**change)])
+    with pytest.raises(ValueError):
+        locked_trials([row],states,features,[expected,expected])
+
+
+def test_recovery_checkpoint_is_bound_to_its_plan_and_does_not_authorize_input(tmp_path):
+    from play_runtime.offline_review import run_cycle, summary
+    def attempt(name,folder):
+        return {"failed":["old:node"],"tested":3,"model":"a"*64}
+    out=run_cycle(tmp_path,"b"*64,("a","b"),attempt,Event())
+    assert summary(out)["remaining"]==1
+    assert summary(out)["stage"]=="needs_evidence"
+    assert summary(out)["activated"] is False
+    with pytest.raises(ValueError):
+        run_cycle(tmp_path,"b"*64,("c",),attempt,Event())
+
+
+def test_cached_model_and_audit_must_still_exist_and_match(tmp_path):
+    import hashlib
+    from play_runtime.offline_review import run_cycle
+    calls=[]
+    def attempt(name,folder):
+        calls.append(name)
+        folder.mkdir()
+        (folder/"preferences.npz").write_bytes(b"candidate")
+        return dict(tested=2,failed=["held/test"],artifact="preferences.npz",
+                    model=hashlib.sha256(b"candidate").hexdigest())
+    args=(tmp_path,"7"*64,["a","b"],attempt,Event())
+    state=run_cycle(*args)
+    first=tmp_path/("7"*64)/state["attempts"][0]["run"]
+    (first/"preferences.npz").write_bytes(b"corrupt")
+    updated=run_cycle(*args)
+    assert calls==["a","b","a"]
+    assert updated["stage"]=="needs_evidence" and not updated["activated"]
+    assert updated["attempts"][-1]["run"]!=first.name
+    assert run_cycle(*args)==updated
+
+
+def test_failed_candidate_is_not_a_license_to_start_or_to_replay_the_same_error_forever(tmp_path):
+    from play_runtime.offline_review import run_cycle,summary
+    def attempt(name,folder):
+        if name=="broken":
+            raise RuntimeError
+        return dict(tested=2,failed=[],model="c"*64)
+    args=tmp_path,"1"*64,["broken","good"],attempt,Event()
+    outcome=summary(run_cycle(*args))
+    assert outcome["next"]=="resume_review" and outcome["stage"]=="incomplete"
+    assert not outcome.get("verified_policy")
+    assert not outcome["activated"]
+
+
+def test_cancel_during_last_trial_cannot_turn_into_a_pass_on_restart(tmp_path):
+    from play_runtime.offline_review import run_cycle
+    cancel=Event()
+    def attempt(name,folder):
+        cancel.set()
+        return dict(tested=1,failed=[],model="c"*64)
+    args=tmp_path,"2"*64,["interrupted"]
+    stopped=run_cycle(*args,attempt,cancel)
+    assert stopped["best"] is None and not stopped["attempts"] and stopped["stage"]=="stopped"
+    resumed=run_cycle(*args,lambda *a: dict(tested=1,failed=["miss"]),Event())
+    assert resumed["stage"]=="needs_evidence"
+
+
+def test_recoverable_error_after_a_permanent_error_gets_retried_even_after_perfect_result(tmp_path):
+    from play_runtime.offline_review import run_cycle
+    calls=[]
+    def trial(name,folder):
+        calls.append(name)
+        if name=="permanent" or name=="once" and calls.count(name)==1:
+            raise ValueError
+        return dict(tested=1,failed=[],model="d"*64)
+    args=tmp_path,"f"*64,["permanent","once","perfect"],trial,Event()
+    assert run_cycle(*args)["stage"]=="incomplete"
+    assert run_cycle(*args)["stage"]=="incomplete"
+    assert calls==["permanent","once","perfect","permanent","once"]
+
+
+def test_only_a_complete_reproducible_score_policy_can_pass_the_gate(tmp_path,monkeypatch):
+    import hashlib
+    from play_runtime import offline_review as review
+    root=tmp_path/"training"
+    folder=tmp_path/"guide_studies"/"local"
+    folder.mkdir(parents=True)
+    study={"policy":"a"*64,"game":[1,2],"reward":"b"*64,
+           "episodes":[dict(split="validation",records=[dict(step="open_device",request_id="x")])]}
+    source=folder/"check.json"
+    source.write_text(json.dumps(study))
+    plan={"reviews":["check.json"],"checksums":{"check.json":hashlib.sha256(source.read_bytes()).hexdigest()}}
+    payload=json.dumps(plan).encode()
+    (folder/"offline-review.json").write_bytes(payload)
+    fp=hashlib.sha256(payload).hexdigest()
+    review.register_request(root,"local",fp)
+    monkeypatch.setattr(review,"read_controls",lambda *a: ("a"*64,[{"id":"archive/device/y"}]))
+    def attempt(name,path):
+        artifact="candidate/score_policy_v1.npz"
+        (path/"candidate").mkdir(parents=True)
+        (path/artifact).write_bytes(b"policy")
+        return dict(tested=2,archive_total=1,archive_passed=1,held_total=1,held_passed=1,
+                    cases={"archive/device/y":{"correct":True},"held/open_device/x":{"correct":True}},
+                    failed=[],artifact=artifact,source="check.json",reward="b"*64,
+                    model=hashlib.sha256(b"policy").hexdigest())
+    result=review.run_cycle(root/"offline_reviews",review._identity(fp),["feedback-1"],attempt,Event())
+    report=review.summary(result)
+    assert review.valid_pass(root,report)
+    for field in ("identity","passed","verified_policy","verified_reward","archive_total"):
+        assert not review.valid_pass(root,dict(report,**{field:None}))
+    directory=root/"offline_reviews"/report["identity"]/result["best"]["run"]
+    (directory/"result.json").write_bytes(b"{}")
+    assert not review.valid_pass(root,report)
