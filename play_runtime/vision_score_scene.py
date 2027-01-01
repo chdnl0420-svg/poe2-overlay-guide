@@ -1572,7 +1572,27 @@ def verified_panel_score(action, before, after, score, *, supply_verified=False)
 def stable_interaction(first, second, point):
     if first is None or second is None or first.cursor != point or second.cursor != point:
         return False
+    if first.frame is None or second.frame is None:
+        return False
+    if Target("stash",point) in first.targets and Target("stash",point) in second.targets:
+        return bool(np.array_equal(first.frame,second.frame) or matching_label(first.frame,second.frame,point))
     return stable_target_patch(first, second, point)
+
+
+def matching_label(prior, current, point):
+    if prior.shape != current.shape:
+        return False
+    h,w = current.shape[:2]
+    x,y = point
+    if not (28 < x < 932 and 9 < y < 567):
+        return False
+    region = np.s_[round((y-5)*h/576):round((y+5)*h/576),round((x-28)*w/960):round((x+12)*w/960)]
+    a,b = prior[region],current[region]
+    if a.size == 0 or np.count_nonzero(a.min(2)>120) < 12:
+        return False
+    ink = (a.min(2)>120) | (b.min(2)>120)
+    changed = cv2.absdiff(a,b).max(2)
+    return bool(changed[ink].max() < 80 and ((changed>30) & ink).mean() < .006)
 
 
 def stable_target_patch(first, second, point):
@@ -1585,6 +1605,59 @@ def stable_target_patch(first, second, point):
         return False
     diff = cv2.absdiff(patch,second.frame[area])
     return bool(np.mean(diff.max(axis=2)>20) < .08)
+
+
+def personal_label(rows, point):
+    x, y = point
+    if not rows or not all({"x","y","w","h","text"}.issubset(r) for r in rows):
+        return False
+    same = [r for r in rows if abs(r["y"] + r["h"]/2 - y) <= 6]
+    centered = [r for r in same if abs(r["x"] + r["w"]/2 - x) <= 5]
+    if len(centered) != 1 or "".join(centered[0]["text"].split()) != "보관함":
+        return False
+    start = centered[0]["x"]
+    return not any(r is not centered[0] and r["x"] < start and
+                   start - r["x"] - r["w"] <= 10 and r["w"] > 3 for r in same)
+
+
+def caption_center(raw,point):
+    h,w = raw.shape[:2]
+    x,y = point
+    left,top = round((x-13)*w/960),round((y-6)*h/576)
+    label = raw[top:round((y+6)*h/576),left:round((x+13)*w/960)]
+    ys,xs = np.where((label.min(2)>=125)&(label.max(2)-label.min(2)<65))
+    if len(xs)<12:
+        return point
+    return round((left+xs.mean())*960/w),round((top+ys.mean())*576/h)
+
+
+def verified_stash_caption(reader,frame,point):
+    x,y=point
+    raw = reader.original if reader.frame is frame else None
+    if raw is not None and raw.shape[0] >= 900:
+        h,w = raw.shape[:2]
+        patch = raw[round((y-5)*h/576):round((y+5)*h/576),round((x-31)*w/960):round((x+13)*w/960)]
+        letters = (patch.min(2)>110).astype(np.uint8)*255
+        image = cv2.copyMakeBorder(cv2.cvtColor(letters,cv2.COLOR_GRAY2BGR),10,10,24,24,cv2.BORDER_CONSTANT)
+        for scale in (1.,2.):
+            text = "".join("".join(q["text"].split()) for q in reader.read_text(image,scale))
+            if any(prefix in text for prefix in ("길드","유물","기드","골드")):
+                return False
+    for left, right in ((43,86),(34,22)):
+        box = max(0,x-left),y-14,min(960,x+right),y+13
+        for scale in (2.,4.,5.,7.):
+            words = reader.region(frame,box,scale)
+            if any("x" not in r or "y" not in r for r in words):
+                return False
+            rows = [dict(r, x=r["x"]+box[0], y=r["y"]+box[1]) for r in words]
+            if any(r["x"] <= x+5 and any(prefix in "".join(r["text"].split())
+                   for prefix in ("길드","기드","유물","골드")) for r in rows):
+                return False
+            if personal_label(rows,point):
+                break
+        else:
+            return False
+    return True
 
 
 def stash_border_only(frame, close):
@@ -2996,6 +3069,8 @@ class Reader:
                     bottom = max(left[1] + left[3], right[1] + right[3])
                     candidates.append((left[0], top, span_w, bottom - top, True))
         seen_devices = []
+        checked_labels = []
+        source = self.original if frame is self.frame and self.original is not None else frame
         ellipses = None
         blue_mask = None
         for l, t, w, h, split_pair in candidates:
@@ -3018,6 +3093,7 @@ class Reader:
                             text = label
                             break
             if re.fullmatch(r"\W*지도장[치차지][1|!Il]?\W*", text):
+                checked_labels.append((x,y))
                 if all(abs(x - dx) > 24 or abs(y - dy) > 12 for dx, dy in seen_devices):
                     seen_devices.append((x, y))
                     if ellipses is None:
@@ -3026,15 +3102,37 @@ class Reader:
                     pt = _safe_device_point(x, y, ellipses, blue_mask, frame=frame, ring_pts=ring_pts)
                     if pt is not None:
                         yield Target("device", pt)
-            elif not split_pair and w <= 26 and not any(bad in text for bad in ("길드", "기드", "골드", "유물")):
+            elif any(bad in text for bad in ("길드", "기드", "골드", "유물")):
+                checked_labels.append((x,y))
+            elif not split_pair and w <= 26:
                 if not re.fullmatch(r"\W*보관함\W*", text):
                     rows = self.region(frame, (max(0, x - 32), y - 10, x + 32, y + 10), 2.)
                     text = "".join("".join(r["text"].split()) for r in rows)
+                    if any(bad in text for bad in ("길드", "기드", "골드", "유물")):
+                        checked_labels.append((x,y))
                 if re.fullmatch(r"\W*보관함\W*", text):
+                    checked_labels.append((x,y))
                     wide_rows = self.region(frame, (max(0, x - 64), y - 10, min(960, x + w // 2 + 4), y + 10), 2.)
                     wide_text = "".join("".join(r["text"].split()) for r in wide_rows)
                     if not any(bad in wide_text for bad in ("길드", "기드", "골드", "유물")):
-                        yield Target("stash", (x, y))
+                        yield Target("stash",caption_center(source,(x,y)) if source.shape[0]>=900 else (x,y))
+
+        right_edge = inventory_boundary(source.shape[1],source.shape[0])
+        lines = cv2.morphologyEx(ink,cv2.MORPH_CLOSE,np.ones((1,5),np.uint8))
+        for l,t,w,h,n in cv2.connectedComponentsWithStats(lines)[2][1:]:
+            if not (20<=w<=26 and 7<=h<=12 and n>.48*w*h):
+                continue
+            x,y = int(l+w//2+25),int(t+h//2+32)
+            if not (65<=x<right_edge and 60<=y<433):
+                continue
+            if any(abs(x-u)<15 and abs(y-v)<8 for u,v in checked_labels):
+                continue
+            if np.any(ink[t:t+h,l-18:l-1],axis=0).sum() >= 4:
+                continue
+            if source.shape[0]>=900:
+                x,y = caption_center(source,(x,y))
+            if verified_stash_caption(self,frame,(x,y)):
+                yield Target("stash",(x,y))
 
     def _portal_captions(self, frame):
         group=_portal_group(self.original)

@@ -7,6 +7,7 @@ import numpy as np
 
 from . import demo_recording as demo, game_frames, guide_control, input_options
 from . import vision_score_scene as scene, vision_session as session
+from .vision_score_scene import matching_label
 
 
 def follows(step, previous, target, tick):
@@ -18,32 +19,6 @@ def follows(step, previous, target, tick):
     return bool(previous and step in required and previous["step"] == required[step]
                 and previous["target"] == target and previous["tick"] == tick
                 and previous["until"] > time.monotonic())
-
-
-def personal_label(rows, point):
-    x, y = point
-    same = [r for r in rows if abs(r["y"] + r["h"]/2 - y) <= 6]
-    centered = [r for r in same if abs(r["x"] + r["w"]/2 - x) <= 5]
-    if len(centered) != 1 or "".join(centered[0]["text"].split()) != "보관함":
-        return False
-    start = centered[0]["x"]
-    return not any(r is not centered[0] and r["x"] < start and
-                   start - r["x"] - r["w"] <= 10 and r["w"] > 3 for r in same)
-
-
-def matching_label(prior, current, point):
-    if prior.shape != current.shape:
-        return False
-    h,w = current.shape[:2]
-    x,y = point
-    if not (28 < x < 932 and 9 < y < 567):
-        return False
-    region = np.s_[round((y-8)*h/576):round((y+8)*h/576),round((x-28)*w/960):round((x+16)*w/960)]
-    a,b = prior[region],current[region]
-    if a.size == 0 or np.count_nonzero(a.min(2)>120) < 12:
-        return False
-    changed = cv2.absdiff(a,b).max(2)
-    return bool(changed.max() < 80 and (changed > 30).mean() < .006)
 
 
 def save_observation(folder, name, frame, stamp, cursor):
@@ -82,17 +57,8 @@ def observed(reader, raw, stamp, close):
     if len(choices) != 1:
         raise RuntimeError("유일한 안전 시연 대상을 확인하지 못했습니다.")
     x, y = choices[0].point
-    if not close:
-        for left, right in ((43,86),(34,22)):
-            box = max(0,x-left),y-14,min(960,x+right),y+13
-            for scale in (2.,4.,7.):
-                rows = [dict(r, x=r["x"]+box[0], y=r["y"]+box[1]) for r in reader.region(small,box,scale)]
-                if personal_label(rows,(x,y)):
-                    break
-                if any("길드" in "".join(r["text"].split()) and r["x"] <= x+5 for r in rows):
-                    raise RuntimeError("길드 보관함 표지와 겹쳐 시연하지 않았습니다.")
-            else:
-                raise RuntimeError("개인 보관함 표지와 주변 글씨를 구분하지 못했습니다.")
+    if not close and not scene.verified_stash_caption(reader,small,(x,y)):
+        raise RuntimeError("개인 보관함 표지와 주변 글씨를 구분하지 못했습니다.")
     return view, choices[0]
 
 
@@ -185,8 +151,9 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         before = save_observation(folder, "before", *first)
         current = capture()
         latest, choice = observed(reader,*current[:2],close)
-        if (action != choice or current[2] != first[2] or not first[1] < current[1]
-                or not scene.stable_target_patch(view,latest,action.point)):
+        stable = (scene.stable_target_patch(view,latest,action.point) if close
+                  else matching_label(first[0],current[0],action.point))
+        if action != choice or current[2] != first[2] or not first[1] < current[1] or not stable:
             raise RuntimeError("시연 표지가 달라졌습니다.")
     finally:
         reader.close()

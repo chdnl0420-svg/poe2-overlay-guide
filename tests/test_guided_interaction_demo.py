@@ -34,7 +34,7 @@ def test_demo_scope_has_no_free_input_and_requires_a_new_request(monkeypatch, tm
 
 
 def test_proof_excludes_a_guild_prefix_and_a_different_label():
-    from play_runtime.guide_demonstrations import personal_label
+    from play_runtime.vision_score_scene import personal_label
     label = dict(x=89,y=45,w=22,h=10,text="보관함")
     guild = dict(x=70,y=45,w=17,h=10,text="길드")
     assert personal_label([label,dict(guild,x=128)],(100,50))
@@ -180,3 +180,50 @@ def test_guide_walk_saves_only_an_independent_unscored_demonstration(monkeypatch
     data=json.loads((tmp_path/"evidence.json").read_text(encoding="utf8"))
     assert data["proof"]["captured"]==stamp and data["after"]["captured"] > data["completed"]
     assert data["autonomous"] is False and "reward" not in data
+
+
+def test_horizontal_caption_recovers_label_against_moving_lights_without_guild_suffix(monkeypatch):
+    from play_runtime import vision_score_scene as s
+    reader=s.Reader()
+    frame=np.full((576,960,3),17,np.uint8)
+    frame[212:220,380:401:2]=210
+    frame[221:240,386:398]=210
+    def read(_frame,box,scale):
+        return [dict(x=380-box[0],y=212-box[1],w=21,h=8,text="보관함")]
+    monkeypatch.setattr(reader,"region",read)
+    assert [q.name for q in reader._landmark_targets(frame)]==["stash"]
+    frame[212:220,361:374:2]=210
+    assert not list(reader._landmark_targets(frame))
+
+
+def test_foreground_motion_outside_unchanged_lettering_is_not_a_changed_caption():
+    from play_runtime.guide_demonstrations import matching_label
+    frame=np.full((1152,1920,3),28,np.uint8)
+    frame[299:313,221:260:3]=220
+    current=frame.copy()
+    current[292:320,189:207]=(0,117,248)
+    assert matching_label(frame,current,(120,153))
+    current[299:313,189:207:3]=230
+    assert not matching_label(frame,current,(120,153))
+
+
+def test_native_center_is_stable_and_one_ocr_vote_is_never_enough():
+    from play_runtime import vision_score_scene as s
+    frame=np.zeros((576,960,3),np.uint8)
+    native=np.zeros((1152,1920,3),np.uint8)
+    native[393:408,580:621:2]=225
+    assert s.caption_center(native,(299,199))==s.caption_center(native,(300,200))==(300,200)
+    reader=Mock(frame=frame,original=native)
+    reader.read_text.return_value=[dict(text="보관함")]
+    reader.region.return_value=[]
+    assert not s.verified_stash_caption(reader,frame,(300,200))
+    outer=[dict(text="보관함",x=33,y=10,w=20,h=8)]
+    inner=[dict(text="보관함",x=24,y=10,w=20,h=8)]
+    reader.region.side_effect=lambda frame,box,scale:outer if box[2]-box[0]>100 else [dict(text="길드 보관함",x=9,y=10,w=36,h=8)]
+    assert not s.verified_stash_caption(reader,frame,(300,200))
+    reader.region.side_effect=lambda frame,box,scale:outer if box[2]-box[0]>100 else []
+    assert not s.verified_stash_caption(reader,frame,(300,200))
+    reader.region.side_effect=lambda frame,box,scale:outer if box[2]-box[0]>100 else inner
+    assert s.verified_stash_caption(reader,frame,(300,200))
+    reader.read_text.return_value=[dict(text="길드 보관함")]
+    assert not s.verified_stash_caption(reader,frame,(300,200))
