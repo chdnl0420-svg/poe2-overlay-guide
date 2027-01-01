@@ -1839,7 +1839,7 @@ class StockIdentity:
         return self.grid_digest is not None and passive_grid_signature(frame)==self.grid_digest
 
     def readback(self,reader,scene,raw,frame,cursor,zone,stamp,*,checks=None):
-        from .vision_waystone_supply import strict_waystone_level,_bag_stock
+        from .vision_waystone_supply import _bag_stock
         checks={} if checks is None else checks
         checks["stage"]="screen"
         if (scene.screen!="stash" or set(scene.signals)!={"covered"} or not self.same_passive_grid(frame)
@@ -1864,9 +1864,7 @@ class StockIdentity:
         if bag!=0 or not free:
             return None
         checks["stage"]="tooltip"
-        scan=reader._tooltip_scan(frame,cursor)
-        checks["title_count"]=len(scan[2]) if scan else 0
-        if not scan or len(scan[2])!=1 or not strict_waystone_level(scan[1],self.tier):
+        if not reader.confirmed_waystone(frame,cursor,self.tier,checks):
             return None
         checks["stage"]="confirmed"
         evidence=VerifiedStock(self.point,hashlib.sha256(frame.tobytes()).digest())
@@ -3130,6 +3128,33 @@ class Reader:
     def _has_non_waystone_tooltip(self, frame, cursor):
         self._tooltip_scan(frame, cursor)
         return bool(self._tooltip_seen)
+
+    def confirmed_waystone(self,frame,cursor,tier,checks):
+        from .vision_waystone_supply import strict_waystone_level
+        scan=self._tooltip_scan(frame,cursor)
+        checks["title_count"]=len(scan[2]) if scan else 0
+        if not scan or len(scan[2])!=1 or self.frame is not frame:
+            return False
+        bounds,first,titles,_=scan
+        if waystone_tier([titles[0]["text"]])!=tier:
+            return False
+        confirmed=set()
+        for scale in (4.,3.,5.):
+            rows=first if scale==4. else self.region(frame,bounds,scale)
+            lines=[r["text"] for r in rows]
+            hints=[v for v in (_tooltip_tier_hint(t) for t in lines) if v is not None]
+            if len(hints)>1 or any(v!=tier for v in hints):
+                checks["grade_conflict"]=True
+                return False
+            for line in lines:
+                number=re.search(r"(?:스터레[벨별]|monsterlevel)[:：](\d+)", "".join(line.lower().split()))
+                if (number or _tooltip_level(line) is not None) and not strict_waystone_level([titles[0],line],tier):
+                    checks["level_conflict"]=True
+                    return False
+            if strict_waystone_level(rows,tier):
+                confirmed.add(scale)
+            checks["reads_ok"]=len(confirmed)
+        return len(confirmed)>=2
 
     def item_tier(self, frame, cursor):
         scan = self._tooltip_scan(frame, cursor)

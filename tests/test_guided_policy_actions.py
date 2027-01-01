@@ -188,6 +188,37 @@ def test_stock_check_rejects_unknown_title_without_logging_item_text(monkeypatch
     assert not any(isinstance(v,(list,np.ndarray)) for v in checks.values())
 
 
+@pytest.mark.parametrize("bad",["몬스터 레벨: 66","경로석 (2등급)","Monster Level: 75","몬스터 레벨: 165"])
+def test_multiscale_grade_needs_verified_level_and_rejects_conflicting_read(bad):
+    from play_runtime.vision_score_scene import Reader
+    from unittest.mock import Mock
+    reader=Reader()
+    raw=np.zeros((1351,2560,3),np.uint8)
+    frame=np.zeros((576,960,3),np.uint8)
+    reader.bind(frame,raw,5.)
+    title={"text":"경로석 (1등급)","x":120,"y":3,"w":86,"h":11}
+    row=lambda t:dict(text=t,x=111,y=24,w=110,h=12)
+    blurred=[title,row("몬스터 레벨%5")]
+    correct=[title,row("몬스터 레벨: 65")]
+    reader._tooltip_scan=Mock(return_value=((0,10,274,83),blurred,[title],None))
+    reader.region=Mock(return_value=correct)
+    assert reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.region.return_value=blurred
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.region.return_value=[title,row(bad)]
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.region.return_value=correct
+    reader._tooltip_scan.return_value=((0,10,274,83),[title,row(bad)],[title],None)
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader._tooltip_scan.return_value=((0,10,274,83),correct,[title],None)
+    reader.region.side_effect=[correct,[title,row(bad)]]
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader._tooltip_scan.return_value=((0,10,274,83),blurred,[title],None)
+    reader.region.side_effect=lambda f,b,scale:correct if scale==3. else blurred
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.close()
+
+
 @pytest.mark.parametrize("bad",["non_personal_stash","inventory_only","chat_open","unknown_panel","personal"])
 def test_first_contradictory_observation_cannot_turn_into_a_stock_offer(tmp_path,monkeypatch,bad):
     from play_runtime.vision_score_run import ScoreRun
