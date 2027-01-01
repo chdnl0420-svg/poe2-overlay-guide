@@ -38,7 +38,7 @@ def verify_request(directory,fingerprint):
 
 
 def _identity(fingerprint):
-    return hashlib.sha256(("guide-offline-v6/"+fingerprint).encode()).hexdigest()
+    return hashlib.sha256(("guide-offline-v7/"+fingerprint).encode()).hexdigest()
 
 
 def register_request(root,study,fingerprint):
@@ -145,6 +145,9 @@ def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifa
         raise ValueError("invalid experiment")
     path=Path(root)/identity/"state.json"
     data=dict(identity=identity,stage="running",attempts=[],best=None,activated=False,methods=list(methods))
+    def eligible(item):
+        return ("error" not in item and
+                (not require_artifact or item.get("artifact")=="candidate/score_policy_v1.npz"))
     def save():
         _write(path,data)
         if publish:
@@ -157,7 +160,7 @@ def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifa
                and ("error" in item or not require_artifact or "artifact" in item)
                and _stored_result(path.parent,item)]
         intact=[item for item in valid if "error" not in item]
-        best=min(intact,key=lambda item:len(item["failed"]),default=None)
+        best=min((item for item in intact if eligible(item)),key=lambda item:len(item["failed"]),default=None)
         if data["attempts"]!=valid or data["best"]!=best:
             data.update(attempts=valid,best=best,stage="running")
         elif (data["stage"] in ("review_passed","needs_evidence") and best and
@@ -201,7 +204,7 @@ def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifa
             pending_errors.discard(name)
         data["attempts"].append(result)
         best=data["best"]
-        if "error" not in result and (best is None or len(result["failed"])<len(best["failed"])):
+        if eligible(result) and (best is None or len(result["failed"])<len(best["failed"])):
             data["best"]=result
         save()
     if cancel.is_set():
@@ -297,14 +300,23 @@ def review_notice(report):
                 label=names.get(str(row.get("label")),"행동")
                 task=tasks.get(str(row.get("next")),"재검사")
                 items.append(f"{label} {task}")
-    title=(f"저장 화면 {report.get('archive_passed',0)}/{report.get('archive_total',0)}  "
+    title=(f"실전 후보   저장 화면 {report.get('archive_passed',0)}/{report.get('archive_total',0)}  "
            f"별도 시험 {report.get('held_passed',0)}/{report.get('held_total',0)}  "
            f"미통과 {report.get('remaining',0)}건")
+    diagnostic=report.get("diagnostic")
+    if isinstance(diagnostic,dict) and diagnostic.get("tested"):
+        title+=f"   진단 전용 {diagnostic.get('passed',0)}/{diagnostic['tested']}"
     return title+("\n"+", ".join(items) if items else "")
 
 
 def summary(data):
     best=data.get("best") or {}
+    diagnostic=min((a for a in data["attempts"] if a.get("artifact")=="preferences.npz" and "error" not in a),
+                   key=lambda a:len(a["failed"]),default=None)
+    separate=None
+    if diagnostic:
+        separate=dict(method=diagnostic["method"],tested=diagnostic["tested"],
+                      passed=diagnostic["tested"]-len(diagnostic["failed"]),activated=False)
     missing=best.get("failed",[])
     tested=best.get("tested",0)
     next_action=dict(stopped="resume_review",incomplete="resume_review",running="compare_candidates",
@@ -319,6 +331,7 @@ def summary(data):
     coverage={k:v for item in data["attempts"] for k,v in item.get("support",{}).items()}
     return dict(stage=data["stage"],identity=data["identity"],attempts=len(data["attempts"]),
                 issues=issues,work=diagnose(best.get("cases",{}),coverage),method=best.get("method",""),
+                diagnostic=separate,
                 verified_policy=best["model"] if verified else None,
                 verified_reward=best.get("reward") if verified else None,
                 tested=tested,passed=tested-len(missing),remaining=len(missing),activated=False,

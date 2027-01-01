@@ -260,3 +260,30 @@ def test_next_work_is_derived_from_verified_training_only_and_preserves_failures
     assert all(t in text for t in ("경로석","지도 지점","보관함","9/12","2/2"))
     with pytest.raises(ValueError):
         _coverage(rows+[dict(rows[0],split="validation")],{"n":1.2})
+
+
+def test_a_perfect_diagnostic_never_hides_a_policy_failure_or_ends_policy_review(tmp_path):
+    import hashlib
+    from play_runtime.offline_review import run_cycle,summary,review_notice
+    calls=[]
+    def candidate(name,folder):
+        calls.append(name)
+        diagnostic=name=="debug"
+        artifact="preferences.npz" if diagnostic else "candidate/score_policy_v1.npz"
+        path=folder/artifact
+        path.parent.mkdir(parents=True)
+        path.write_bytes(name.encode())
+        failed=[] if diagnostic else ["archive/stash/1"]
+        return dict(tested=3,failed=failed,archive_total=2,archive_passed=2-len(failed),held_total=1,held_passed=1,
+                    model=hashlib.sha256(path.read_bytes()).hexdigest(),artifact=artifact,
+                    cases={"archive/stash/1":dict(label="stash",correct=diagnostic,reason="incorrect_target")})
+    args=(tmp_path,"8"*64,["debug","policy"],candidate,Event())
+    result=run_cycle(*args,require_artifact=True)
+    assert calls==["debug","policy"]
+    assert result["best"]["method"]=="policy" and result["stage"]=="needs_evidence"
+    assert run_cycle(*args,require_artifact=True)==result
+    assert calls==["debug","policy"]
+    report=summary(result)
+    assert report["passed"]==2 and report["diagnostic"]["passed"]==3 and not report["verified_policy"]
+    notice=review_notice(report)
+    assert "진단" in notice and "3/3" in notice and "실전 후보" in notice
