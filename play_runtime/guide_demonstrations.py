@@ -3,6 +3,7 @@ import time
 from dataclasses import replace
 
 import cv2
+import numpy as np
 
 from . import demo_recording as demo, game_frames, guide_control, input_options
 from . import vision_score_scene as scene, vision_session as session
@@ -28,6 +29,21 @@ def personal_label(rows, point):
     start = centered[0]["x"]
     return not any(r is not centered[0] and r["x"] < start and
                    start - r["x"] - r["w"] <= 10 and r["w"] > 3 for r in same)
+
+
+def matching_label(prior, current, point):
+    if prior.shape != current.shape:
+        return False
+    h,w = current.shape[:2]
+    x,y = point
+    if not (28 < x < 932 and 9 < y < 567):
+        return False
+    region = np.s_[round((y-8)*h/576):round((y+8)*h/576),round((x-28)*w/960):round((x+16)*w/960)]
+    a,b = prior[region],current[region]
+    if a.size == 0 or np.count_nonzero(a.min(2)>120) < 12:
+        return False
+    changed = cv2.absdiff(a,b).max(2)
+    return bool(changed.max() < 80 and (changed > 30).mean() < .006)
 
 
 def save_observation(folder, name, frame, stamp, cursor):
@@ -67,10 +83,15 @@ def observed(reader, raw, stamp, close):
         raise RuntimeError("유일한 안전 시연 대상을 확인하지 못했습니다.")
     x, y = choices[0].point
     if not close:
-        for left, right, up, down in ((43,86,15,22),(34,22,12,13)):
-            box = max(0,x-left),y-up,min(960,x+right),y+down
-            rows = [dict(r, x=r["x"]+box[0], y=r["y"]+box[1]) for r in reader.region(small, box, 4.)]
-            if not personal_label(rows,(x,y)):
+        for left, right in ((43,86),(34,22)):
+            box = max(0,x-left),y-14,min(960,x+right),y+13
+            for scale in (2.,4.,7.):
+                rows = [dict(r, x=r["x"]+box[0], y=r["y"]+box[1]) for r in reader.region(small,box,scale)]
+                if personal_label(rows,(x,y)):
+                    break
+                if any("길드" in "".join(r["text"].split()) and r["x"] <= x+5 for r in rows):
+                    raise RuntimeError("길드 보관함 표지와 겹쳐 시연하지 않았습니다.")
+            else:
                 raise RuntimeError("개인 보관함 표지와 주변 글씨를 구분하지 못했습니다.")
     return view, choices[0]
 
@@ -116,6 +137,17 @@ def record(step, folder, previous, source, target, rect, signature, watch, send)
             raise RuntimeError("시연 표지가 달라졌습니다.")
     finally:
         reader.close()
+    verified = current
+    current = capture()
+    if current[2] != verified[2] or not 0 < current[1] - verified[1] <= .55:
+        raise RuntimeError("입력 직전 화면 시각 또는 커서가 바뀌었습니다.")
+    if close:
+        small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
+        if (not scene.personal_stash_visible(small) or scene._stash_close(small) != action.point
+                or session._score_frame_safety(small) or demo._pause_menu(small)):
+            raise RuntimeError("닫기 직전 개인 보관함을 확인할 수 없습니다.")
+    elif not input_options.can_open(current[0]) or not matching_label(verified[0],current[0],action.point):
+        raise RuntimeError("입력 직전 개인 보관함 글자나 화면이 바뀌었습니다.")
     absolute = rect[0]+point[0],rect[1]+point[1]
     series = folder.name if step == "point_stash" else previous["series"]
     item = dict(version=1, source="guide_computer_use_demo", autonomous=False, step=step,

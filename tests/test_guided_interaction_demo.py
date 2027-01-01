@@ -63,7 +63,7 @@ def test_demo_worker_record_has_fresh_cursor_and_outcome(monkeypatch, tmp_path):
     assert decoded[40:51,85:95].mean() > 60
 
 
-@pytest.mark.parametrize("problem", ["none","guild","moved","zone","receipt","cursor"])
+@pytest.mark.parametrize("problem", ["none","guild","moved","zone","receipt","cursor","last_changed","last_menu"])
 def test_only_a_verified_transition_is_recorded_as_success(monkeypatch,tmp_path,problem):
     import json
     from play_runtime import guide_demonstrations as d
@@ -71,6 +71,7 @@ def test_only_a_verified_transition_is_recorded_as_success(monkeypatch,tmp_path,
     tracker.poll.return_value = ("hideout",False)
     monkeypatch.setattr(d.session,"_build_zone_tracker",lambda **kw:tracker)
     frame = np.full((576,960,3),60,np.uint8)
+    frame[117:124,291:306] = 220
     rect = (0,10,960,576)
     point = (300,121)
     target = (1,2,3.)
@@ -79,12 +80,13 @@ def test_only_a_verified_transition_is_recorded_as_success(monkeypatch,tmp_path,
     monkeypatch.setattr(d.demo,"_last_input_tick",lambda:99)
     monkeypatch.setattr(d.game_frames,"_cursor",lambda:(300,130 if problem=="cursor" else 131))
     monkeypatch.setattr(d.scene,"Reader",Mock)
+    monkeypatch.setattr(d.input_options,"can_open",lambda a:problem!="last_menu")
     times = []
     def capture(**kw):
         times.append(time.monotonic())
         if len(times)==2 and problem=="zone":
             tracker.instance_key="HideoutA:2"
-        if len(times)==2 and problem=="moved":
+        if (len(times)==2 and problem=="moved") or (len(times)==3 and problem=="last_changed"):
             return 255-frame,rect,times[-1]
         return frame,rect,times[-1]
     monkeypatch.setattr(d.game_frames,"current_client_frame",capture)
@@ -103,7 +105,7 @@ def test_only_a_verified_transition_is_recorded_as_success(monkeypatch,tmp_path,
     if problem=="none":
         flow, result = d.record(*args)
         assert flow["step"]=="open_stash" and result["outcome"]=="personal_stash"
-        assert len(times)==4
+        assert len(times)==5
         data = json.loads((folder/"evidence.json").read_text(encoding="utf-8"))
         assert not data["autonomous"] and data["source"]=="guide_computer_use_demo"
         assert data["before"]["captured"] < data["proof"]["captured"] < data["completed"] < data["after"]["captured"]
@@ -111,8 +113,20 @@ def test_only_a_verified_transition_is_recorded_as_success(monkeypatch,tmp_path,
     else:
         with pytest.raises(RuntimeError):
             d.record(*args)
-        if problem in ("zone","moved","cursor"):
+        if problem in ("zone","moved","cursor","last_changed","last_menu"):
             send.assert_not_called()
         if (folder/"evidence.json").exists():
             data = json.loads((folder/"evidence.json").read_text(encoding="utf-8"))
             assert data["outcome"]=="unverified"
+
+
+def test_native_glyph_change_in_new_frame_is_not_a_new_lease():
+    from play_runtime.guide_demonstrations import matching_label
+    raw = np.zeros((1152,1920,3),np.uint8)
+    raw[300:312,221:248] = 225
+    assert matching_label(raw,raw.copy(),(120,153))
+    shifted = raw.copy()
+    shifted[300:312,226:231] = 0
+    assert not matching_label(raw,shifted,(120,153))
+    assert not matching_label(raw,raw[:500],(120,153))
+    assert not matching_label(raw,raw,(700,240))
