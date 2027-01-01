@@ -98,6 +98,35 @@ def _tier_slot_point(tier):
     return (round((x + 61) * 960 / 2560), round((y + 55) * 576 / 1351))
 
 
+def visible_tier_tabs(raw):
+    counts=stash_tier_counts(raw)
+    if not counts:
+        return ()
+    h,w=raw.shape[:2]
+    sx,sy=w/960.,h/576.
+    result=[]
+    for tier,count in counts.items():
+        if not count:
+            continue
+        x,y=_tier_slot_point(tier)
+        left,top=round((x-9)*sx),round((y-7)*sy)
+        crop=raw[top:round((y+7)*sy),left:round((x+9)*sx)]
+        b,g,r=cv2.split(crop)
+        ink=(r>130)&((g>103)|(r.astype(np.int16)>g.astype(np.int16)+55))
+        components=cv2.connectedComponentsWithStats(ink.astype(np.uint8))[2][1:]
+        glyphs=[(i,j,i+width,j+height) for i,j,width,height,area in components.tolist()
+                if 4.5*sy<=height<=7*sy and 0<width<7*sx and area>=5*sy]
+        if not glyphs:
+            continue
+        if tier<=3 and len(glyphs)!=tier:
+            continue
+        px=round((left+(min(t[0]for t in glyphs)+max(t[2]for t in glyphs))/2)/sx)
+        py=round((top+(min(t[1]for t in glyphs)+max(t[3]for t in glyphs))/2)/sy)
+        if abs(px-x)<=3 and abs(py-y)<=2:
+            result.append(((px,py),tier))
+    return tuple(result)
+
+
 def stash_tier_slot(raw,tier,reader=None,cursor=None):
     if type(tier) is not int or not 1 <= tier <= 16 or not _stash_anchors(raw):
         return None

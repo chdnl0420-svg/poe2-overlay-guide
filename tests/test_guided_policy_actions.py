@@ -853,6 +853,42 @@ def test_bag_hover_is_not_a_transfer_permit_and_no_equipment_can_be_a_stone():
         assert not any(c.kind == "transfer" for c in guided_options(replace(verified, signals=signals), ()))
 
 
+def test_name_ocr_reuse_requires_all_pixels_and_read_scale(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    reader=Reader()
+    calls=[]
+    def probe(image,scale):
+        calls.append(scale)
+        return [{"text":"길드 보관함" if image[0,0,0] else "보관함"}]
+    monkeypatch.setattr(reader,"read_text",probe)
+    image=np.zeros((30,120,3),np.uint8)
+    try:
+        reader.caption_text(image,2.)[0]["text"]="changed"
+        assert reader.caption_text(image.copy(),2.)[0]["text"]=="보관함"
+        reader.caption_text(image,1.)
+        image[0,0,0]=1
+        assert reader.caption_text(image,2.)[0]["text"]=="길드 보관함"
+        assert calls==[2.,1.,2.]
+    finally:
+        reader.close()
+
+
+def test_tier_tabs_need_a_verified_stock_count_and_a_visible_label(monkeypatch):
+    from play_runtime import vision_waystone_supply as supply
+    a=np.full((1351,2560,3),16,np.uint8)
+    monkeypatch.setattr(supply,"stash_tier_counts",lambda raw:{1:0,2:1,3:0,4:2})
+    assert not supply.visible_tier_tabs(a)
+    for tier in (2,3):
+        x,y=supply._tier_slot_point(tier)
+        cx,cy=round(x*2560/960),round(y*1351/576)
+        for k in range(tier):
+            a[cy-7:cy+7,cx+k*5-3:cx+k*5-1]=205
+    found=supply.visible_tier_tabs(a)
+    assert len(found)==1 and found[0][1]==2
+    monkeypatch.setattr(supply,"stash_tier_counts",lambda raw:None)
+    assert not supply.visible_tier_tabs(a)
+
+
 def test_stash_withdrawal_requires_personal_stock_and_current_item(monkeypatch):
     from dataclasses import replace
     from play_runtime import vision_score_scene as scene_module

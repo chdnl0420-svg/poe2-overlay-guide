@@ -52,6 +52,7 @@ class Scene:
     header_point: tuple | None = None
     verified_stock: object=field(default=None,repr=False,compare=False)
     aim_marks: tuple = ()
+    tier_tabs: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -1725,7 +1726,8 @@ def verified_stash_caption(reader,frame,point):
         letters = (patch.min(2)>110).astype(np.uint8)*255
         image = cv2.copyMakeBorder(cv2.cvtColor(letters,cv2.COLOR_GRAY2BGR),10,10,24,24,cv2.BORDER_CONSTANT)
         for scale in (1.,2.):
-            text = "".join("".join(q["text"].split()) for q in reader.read_text(image,scale))
+            read=reader.caption_text if isinstance(reader,Reader) else reader.read_text
+            text = "".join("".join(q["text"].split()) for q in read(image,scale))
             if any(prefix in text for prefix in ("길드","유물","기드","골드")):
                 return False
     for left, right in ((43,86),(34,22)):
@@ -2542,6 +2544,7 @@ class Reader:
         self.frame = self.original = None
         self.captured = None
         self._text_regions = {}
+        self._captions={}
         self.frontier = None
         self.frontier_misses = 0
         self.last_life = None
@@ -2695,8 +2698,20 @@ class Reader:
             self.ocr = PersistentWinRtOcr("ko")
         return self.ocr.recognize_bgr(image, upscale=upscale)
 
+    def caption_text(self,image,scale):
+        key=image.shape,image.dtype.str,scale,image.tobytes()
+        if key not in self._captions:
+            rows=self.read_text(image,scale)
+            if not rows:
+                return rows
+            if len(self._captions)>=24:
+                self._captions.pop(next(iter(self._captions)))
+            self._captions[key]=[dict(r) for r in rows]
+        return [dict(r) for r in self._captions[key]]
+
     def close(self):
         self._text_regions.clear()
+        self._captions.clear()
         if self.ocr:
             self.ocr.close()
             self.ocr = None
@@ -3140,6 +3155,9 @@ class Reader:
         targets = [Target("close",close)]
         if header_only:
             return Scene("stash",tuple(targets),signals=("personal",))
+        from .vision_waystone_supply import visible_tier_tabs
+        tier_tabs=visible_tier_tabs(self.original) if self.frame is frame else ()
+        targets.extend(Target("tab",pt) for pt,_ in tier_tabs)
         bag_known = True
         if self.frame is frame:
             bag_stones = stamped_cells(self.original)
@@ -3163,9 +3181,10 @@ class Reader:
                         tier = self.item_tier(frame,(x,y))
                     targets.append(Target("stone" if self._matches_desired_tier(tier) else "unread",(x,y)))
                 sigs = ("personal","bag_unmarked","stock") if bag_known else ("personal","stock")
-                return Scene("stash",tuple(targets),signals=sigs)
+                return Scene("stash",tuple(targets),signals=sigs,tier_tabs=tier_tabs)
         if self.frame is frame and has_map_stash_anchors(self.original):
-            return Scene("stash", tuple(targets), signals=("personal", "bag_unmarked") if bag_known else ("personal",))
+            return Scene("stash", tuple(targets), signals=("personal", "bag_unmarked") if bag_known else ("personal",),
+                         tier_tabs=tier_tabs)
         drop = frame[50:220, 318:435]
         drop_green = ((drop[:, :, 1].astype(np.int16) - drop[:, :, 0].astype(np.int16) >= 18)
                       & (drop[:, :, 1] >= 55) & (drop[:, :, 1] >= drop[:, :, 2])).mean() if drop.size else 0.
@@ -3567,7 +3586,7 @@ class Reader:
                 if crop.size:
                     padded = cv2.copyMakeBorder(crop, 10, 10, 14, 14, cv2.BORDER_REPLICATE)
                     for scale in (4.5, 5.):
-                        words = self.read_text(padded, scale)
+                        words = self.caption_text(padded, scale)
                         label = "".join("".join(row["text"].split()) for row in words)
                         if label == "지도장치":
                             text = label

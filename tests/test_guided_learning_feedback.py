@@ -110,6 +110,249 @@ def test_incident_rewards_only_confirmed_recovery_and_time_in_actionable_panel(t
         run.close()
 
 
+def test_revival_waits_for_live_screen_across_loading_without_input_or_early_score(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Target
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(-1.,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda s,m:1 if len(m)>1 else 0
+    run.book.private_hub="HideoutA:1"
+    frame=np.zeros((576,960,3),np.uint8)
+    def observe(t,scene,area="MapTrial:1"):
+        return run.offer(frame,captured=t,zone=area,kind="field" if area.startswith("Map") else "hideout",
+                         bound={"mouse_right":"Ice_Shot"},scene=scene)
+    try:
+        start=observe(1.,Scene("death",targets=(Target("revive",(442,433)),)))
+        assert start.action.label=="revive"
+        run.ack(start,True,1.02)
+        assert observe(1.01,Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True)) is None
+        assert run._revive_zone=="MapTrial:1" and run.policy.updates==0
+        assert observe(1.9,Scene("field",life=0.,inventory_closed=True,bars=((450,204,30),))) is None
+        assert run.pending is None
+        assert observe(1.93,Scene("death"),"MapOther:1") is None
+        assert observe(1.99,Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True),"MapOther:1") is None
+        assert run._revive_zone=="MapTrial:1"
+        assert observe(2.1,Scene("hideout",inventory_closed=True,life=1.,signals=("life_confirmed",))) is None
+        assert observe(2.3,Scene("unknown"),"HideoutA:1") is None
+        assert observe(3.1,Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",)),"HideoutA:1") is None
+        assert run.policy.updates==0
+        assert observe(4.1,Scene("hideout",life=1.,signals=("life_confirmed",),inventory_closed=True),"HideoutA:1")
+        assert run.policy.updates==1 and run.totals["reward_net"]==1.
+        assert run.book.cycles==0 and not run.book.returned
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("interrupted",[True,False])
+def test_after_accepted_revive_timeout_zero_life_cannot_offer_a_world_command(tmp_path,interrupted):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Target
+    run=ScoreRun(tmp_path)
+    run.policy.choose=lambda s,m:1 if len(m)>1 else 0
+    image=np.full((576,960,3),51,np.uint8)
+    def view(t,scene):
+        return run.offer(image,captured=t,zone="MapTrial:1",kind="field",
+                         bound={"mouse_right":"Ice_Shot"},scene=scene)
+    try:
+        action=view(1.,Scene("death",targets=(Target("revive",(442,433)),)))
+        run.ack(action,True,1.1)
+        if interrupted:
+            run.interrupt()
+            assert view(1.05,Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",))) is None
+        unready=Scene("field",inventory_closed=True,bars=((510,150,63),))
+        assert view(12.,unready) is None
+        assert view(11.,Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",))) is None
+        stale=view(13.,unready)
+        assert stale is None or stale.action.kind=="wait"
+        assert view(14.,Scene("field",inventory_closed=True,life=.8,bars=unready.bars)) is None
+        assert view(15.,Scene("field",inventory_closed=True,life=.8,signals=("life_confirmed",)))
+        assert run.policy.updates==0
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("zone,new_deaths",[("",0),("MapTrial:1",1)])
+def test_revival_ambiguous_location_or_contradictory_death_never_grants_control(tmp_path,zone,new_deaths):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Target
+    run=ScoreRun(tmp_path)
+    run.policy.choose=lambda s,m:1 if len(m)>1 else 0
+    f=np.zeros((576,960,3),np.uint8)
+    try:
+        pending=run.offer(f,captured=1.,zone=zone,kind="field",
+                          scene=Scene("death",targets=(Target("revive",(442,433)),)))
+        run.ack(pending,True,1.01)
+        alive=Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",))
+        assert run.offer(f,captured=2.,zone=zone,kind="field",deaths=new_deaths,scene=alive) is None
+        assert run.policy.updates==0 and run._revive_zone is not None
+        if not zone:
+            assert run.offer(f,captured=3.,zone="MapTrial:1",kind="field",scene=alive)
+    finally:
+        run.close()
+
+
+def test_a_tier_click_alone_never_records_a_delivery_or_changes_the_goal(tmp_path,monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_score_run import ScoreRun
+    run=ScoreRun(tmp_path)
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    monkeypatch.setattr(sc,"personal_stash_visible",lambda f:True)
+    image=np.full((576,960,3),38,np.uint8)
+    point=(108,97)
+    run.book.private_hub="HideoutA:1"
+    run.book.desired_tier=1
+    run.policy.choose=lambda s,m:1
+    def show(t,signals):
+        view=sc.Scene("stash",targets=(sc.Target("tab",point),sc.Target("unread",(65,205))),
+                      signals=signals,frame=image,tier_tabs=((point,3),))
+        return run.offer(image,captured=t,zone=run.book.private_hub,kind="hideout",scene=view)
+    try:
+        first=show(1.,("personal","bag_unmarked"))
+        assert first.action.label=="tab"
+        run.ack(first,False,1.1)
+        attempt=show(2.,("personal","bag_unmarked","stock"))
+        assert run.book.desired_tier==1
+        run.ack(attempt,True,2.1)
+        assert run.book.desired_tier==1
+        assert show(3.,("personal","bag_unmarked","stock")) is None
+        assert run.book.desired_tier==3 and not run.book.supplied and not run.book.slot_tier
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("ack_time",[1.02,1.2])
+@pytest.mark.parametrize("lazy,kind",[(True,"field"),(False,"field"),(True,"other")])
+def test_visible_death_during_hold_latches_even_before_the_zone_log(tmp_path,lazy,kind,ack_time):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Target
+    run=ScoreRun(tmp_path)
+    run.policy.choose=lambda s,m:1 if len(m)>1 else 0
+    f=np.full((576,960,3),44,np.uint8)
+    def view(t,scene):
+        return run.offer(f,captured=t,zone="MapA:1",kind=kind,bound=("move_left",),
+                         scene=(lambda:scene) if lazy else scene)
+    try:
+        action=view(1.,Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True))
+        run.ack(action,True,ack_time)
+        assert view(1.1,Scene("death",targets=(Target("revive",(453,422)),))) is None
+        assert run.pending is None and run._revive_zone=="MapA:1"
+        assert view(2.,Scene("field",life=.8,inventory_closed=True)) is None
+    finally:
+        run.close()
+
+
+def test_death_logged_in_loading_needs_a_confirmed_live_frame(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    run=ScoreRun(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    try:
+        run.offer(f,captured=1.,zone="MapA:1",kind="field",deaths=1,scene=Scene("unknown"))
+        field=Scene("field",life=.9,inventory_closed=True)
+        assert run.offer(f,captured=2.,zone="MapA:1",kind="field",scene=field) is None
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("stale",[True,False])
+@pytest.mark.parametrize("incoming",["field","other"])
+@pytest.mark.parametrize("prior,kind,screen",[("HideoutShrine:1","hideout","hideout"),("MapA:8","field","field")])
+def test_first_field_death_is_not_bound_to_the_previous_area(tmp_path,stale,incoming,prior,kind,screen):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    run=ScoreRun(tmp_path)
+    try:
+        f=np.zeros((576,960,3),np.uint8)
+        first=run.offer(f,captured=1.,zone=prior,kind=kind,scene=Scene(screen))
+        run.ack(first,True,1.1)
+        run.offer(f,captured=1.05 if stale else 2.,zone="MapTrial:1",kind=incoming,deaths=1,scene=Scene("death"))
+        live=Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True)
+        assert run.offer(f,captured=4.,zone="MapTrial:1",kind="field",scene=live) is not None
+    finally:
+        run.close()
+
+
+def test_interruption_retains_time_floor_and_unresolved_death_area(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Target
+    run=ScoreRun(tmp_path)
+    run.policy.choose=lambda s,m:1 if len(m)>1 else 0
+    f=np.zeros((576,960,3),np.uint8)
+    def observe(t,area,view,deaths=0):
+        return run.offer(f,captured=t,zone=area,kind="field",scene=view,deaths=deaths)
+    try:
+        field=Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True)
+        dead=Scene("death",targets=(Target("revive",(453,422)),))
+        run.ack(observe(1.,"MapA:1",field),True,1.2)
+        run.interrupt()
+        assert observe(1.1,"MapA:1",dead) is None
+        assert run._revive_zone=="MapA:1"
+        run.ack(observe(1.5,"MapA:1",dead),True,1.6)
+        assert observe(3.,"MapB:2",field,1) is None
+        assert run._revive_zone=="MapA:1"
+        assert observe(4.,"MapB:2",field) is None
+        assert observe(5.,"MapA:1",field)
+    finally:
+        run.close()
+
+
+def test_game_death_event_survives_an_out_of_order_observation(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    run=ScoreRun(tmp_path)
+    try:
+        f=np.zeros((576,960,3),np.uint8)
+        unready=Scene("field",life=.8,inventory_closed=True)
+        step=run.offer(f,captured=1.,zone="MapTrial:1",kind="field",scene=unready)
+        run.ack(step,True,1.1)
+        assert run.offer(f,captured=1.05,zone="MapTrial:1",kind="field",scene=unready,deaths=1) is None
+        assert run.offer(f,captured=1.05,zone="MapTrial:1",kind="field",scene=unready,deaths=1) is None
+        assert run.deaths==1
+        assert run.offer(f,captured=1.3,zone="MapTrial:1",kind="field",scene=unready) is None
+        assert run._revive_zone=="MapTrial:1" and run.policy.updates==0
+    finally:
+        run.close()
+
+
+def test_new_hub_cannot_attest_itself_during_revival(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Target
+    run=ScoreRun(tmp_path)
+    run.policy.choose=lambda s,m:1 if len(m)>1 else 0
+    f=np.zeros((576,960,3),np.uint8)
+    try:
+        step=run.offer(f,captured=1.,zone="MapA:1",kind="field",
+                       scene=Scene("death",targets=(Target("revive",(430,421)),)))
+        run.ack(step,True,1.02)
+        active=Scene("hideout",life=1.,signals=("life_confirmed",),inventory_closed=True)
+        for t in (2.,3.,11.,13.):
+            assert run.offer(f,captured=t,zone="HideoutNew:1",kind="hideout",scene=active) is None
+        assert run.policy.updates==0
+    finally:
+        run.close()
+
+
+def test_declined_revival_still_requires_live_evidence(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Target
+    run=ScoreRun(tmp_path)
+    run.policy.choose=lambda s,m:1 if len(m)>1 else 0
+    image=np.zeros((576,960,3),np.uint8)
+    def view(t,scene):
+        return run.offer(image,captured=t,zone="MapTrial:1",kind="field",scene=scene,bound=("move_left",))
+    try:
+        offered=view(1.,Scene("death",targets=(Target("revive",(442,433)),)))
+        run.ack(offered,False,1.1)
+        assert view(2.,Scene("field",inventory_closed=True,life=.8)) is None
+        assert view(3.,Scene("field",life=.8,signals=("life_confirmed",),inventory_closed=True))
+    finally:
+        run.close()
+
+
 def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monkeypatch):
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import Scene

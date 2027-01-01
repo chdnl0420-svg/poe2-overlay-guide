@@ -169,6 +169,7 @@ class Offer:
     transfer_points: tuple = ()
     panel_checks: dict | None = None
     stock_reference: object = None
+    tier_choice: int | None = None
 
 
 def _fallback_encode_96(frame):
@@ -260,6 +261,9 @@ class ScoreRun:
         self.journal = DecisionJournal(self.log_path)
         self.zone = ""
         self._feedback_zone = ""
+        self._death_zone=""
+        self._death_event_at=-math.inf
+        self._revive_zone=None
         self._recent_field=None
         self._vitality=Vitality()
         self._revisiting=False
@@ -511,9 +515,10 @@ class ScoreRun:
                 self._last_boss_seen = captured
             boss_grace = (captured - self._last_boss_seen) <= 15.0
         elif zk == "hideout" and zone:
-            if not self.book.private_hub and kind == "hideout" and not self.book.is_endgame_town(zone):
+            if (not self.book.private_hub and self._revive_zone is None and not deaths
+                    and kind=="hideout" and not self.book.is_endgame_town(zone)):
                 self.book.private_hub = zone
-            if (self.book.zone and self.book.zone != zone
+            if (self.book.zone and self.book.zone != zone and self.book.zone!=self._death_zone
                     and self.book.kind in ("combat", "field") and not deaths):
                 signals.append("voluntary_return")
         self.book.observe(zone, kind, atlas, deaths, tuple(signals))
@@ -1104,20 +1109,47 @@ class ScoreRun:
     def offer(self, frame, *, captured, zone="", kind="other", atlas=False, deaths=0, bound=(),
               atlas_bound=False, cursor=None, encoded=None, scene=None, native_frame=None):
         receipt = self.pending or self._awaiting_result
-        if captured <= self.last_frame or (receipt and captured <= self.ack_time):
-            if receipt is not None and (receipt.zone != zone or deaths):
+        deaths_n=max(0,int(deaths)) if math.isfinite(captured) and captured>self._death_event_at else 0
+        stale=not math.isfinite(captured) or captured<=max(self.last_frame,self.ack_time)
+        if deaths_n:
+            self._death_event_at=captured
+            prior_zone=self.book.zone if normalize_zone_kind(self.book.kind)=="field" else ""
+            if zone!=prior_zone:
+                prior_zone=""
+            origin=zone if not stale and normalize_zone_kind(kind)=="field" else ""
+            self._death_zone=self._revive_zone or origin or prior_zone or ""
+            self._revive_zone=self._death_zone
+            self.dead=True
+            self.deaths+=deaths_n
+        fresh_capture=math.isfinite(captured) and captured>self.last_frame
+        if fresh_capture:
+            if callable(scene):
+                scene=scene()
+            elif scene is None:
+                scene=self.observe_choices(frame,kind,zone,cursor,atlas,captured,native_frame)
+        saw_death=fresh_capture and scene is not None and scene.screen=="death"
+        if saw_death:
+            field=normalize_zone_kind(kind)=="field" or (receipt and receipt.screen=="field" and receipt.zone==zone)
+            self._death_zone=self._revive_zone or (zone if field and zone else "")
+            self._revive_zone=self._death_zone
+        if stale:
+            if saw_death:
+                self.last_frame=captured
+            if receipt is not None and (receipt.zone != zone or deaths_n or (saw_death and receipt.screen!="death")):
                 self.interrupt()
             return None
+        if self._revive_zone is not None:
+            self.last_frame=captured
         self._maybe_hot_reload_reward_net()
-        deaths_n = max(0, int(deaths))
         if deaths_n:
-            self.deaths += deaths_n
-            self.dead = True
             self._repeat_action_key = None
             self._repeat_streak = 0
         elif kind != "death":
             self.dead = False
-        if self._awaiting_result is not None and (
+        recovery=bool(self._revive_zone is not None and receipt and receipt.screen=="death" and receipt.observed_target
+                      and receipt.observed_target[0]=="revive" and receipt.action.kind=="click"
+                      and receipt.action.label=="revive" and not deaths_n)
+        if self._awaiting_result is not None and not recovery and (
                 not zone or self._awaiting_result.zone!=zone or deaths_n or captured-self.ack_time>2.8):
             self.unverified(captured,zone,deaths_n)
             self.interrupt()
@@ -1137,12 +1169,40 @@ class ScoreRun:
         holding = (previous is not None and zone == previous.zone and not deaths_n
                    and captured - self.ack_time < previous.action.duration)
         if holding:
+            if previous.screen!="death" and scene is not None and scene.screen=="death":
+                self.hold_failed(captured,zone,"death_observed")
             return None
         controls = bound() if callable(bound) else bound
-        if callable(scene):
-            scene = scene()
-        elif scene is None:
-            scene = self.observe_choices(frame, kind, zone, cursor, atlas, captured, native_frame)
+        if self._revive_zone is not None and not deaths_n and not (scene and scene.screen=="death" and not recovery):
+            if (scene is not None and scene.screen=="hideout" and zone==self.book.private_hub
+                    and "life_confirmed" not in scene.signals and self.reader.frame is frame):
+                from .vision_io_core import estimate_hp_mp_ratio_bgr
+                from dataclasses import replace
+                last=self.reader.last_life
+                hp=self.reader.life_ratio(frame,estimate_hp_mp_ratio_bgr(frame)[0])
+                if self.reader.last_life is not last:
+                    scene=replace(scene,life=hp,signals=scene.signals+("life_confirmed",))
+            eligible=bool(zone and scene and (
+                ((zone==self._revive_zone or not self._revive_zone) and kind in ("field","combat") and scene.screen=="field")
+                or (zone==self.book.private_hub and kind=="hideout" and scene.screen=="hideout")))
+            alive=bool(eligible and scene.inventory_closed
+                       and "life_confirmed" in scene.signals and 0.<scene.life<=1.
+                       and not _in_forbidden_ui(scene.signals))
+            if recovery and captured-self.ack_time>8.:
+                self.unverified(captured,zone,0)
+                self.interrupt()
+                return None
+            if not alive:
+                self._awaiting_result=previous
+                self.pending=self.proposal=self._pending_ctx=None
+                self.last_frame=captured
+                return None
+            self._revive_zone=None
+        if not deaths_n and self._death_zone and scene and scene.screen=="field" and scene.life<=0.:
+            self.interrupt()
+            return None
+        if not deaths_n and scene and scene.screen in ("field","hideout") and "life_confirmed" in scene.signals and scene.life>0.:
+            self._death_zone=""
         waiting_for_ui = (previous and previous.observed_target and zone and previous.zone==zone and not deaths_n and
                           (previous.action.kind=="transfer" or
                            (previous.screen=="hideout" and previous.action.kind=="click" and previous.action.label in PANELS)))
@@ -1158,6 +1218,17 @@ class ScoreRun:
         if scene is None:
             self.interrupt()
             return None
+        changed_tier=False
+        if (previous and previous.tier_choice and previous.zone==zone==self.book.private_hub
+                and kind=="hideout" and not deaths_n and 0.<captured-self.ack_time<=2.8
+                and scene.screen=="stash" and set(scene.signals)=={"personal","bag_unmarked","stock"}
+                and previous.observed_target==("tab",*previous.action.point)
+                and (previous.action.point,previous.tier_choice) in scene.tier_tabs
+                and not self.book.slot_tier and not self.book.supplied):
+            from .vision_score_scene import personal_stash_visible
+            if personal_stash_visible(scene.frame):
+                changed_tier=self.book.desired_tier!=previous.tier_choice
+                self.book.desired_tier=self.reader.desired_tier=previous.tier_choice
         resolving_late = self._awaiting_result is not None
         self.xp=experience_edge(native_frame) if scene.screen=="field" else None
         self._awaiting_result = None
@@ -1221,7 +1292,7 @@ class ScoreRun:
             if blocked and previous.offered==1 and previous.action.kind=="wait" and not terminal:
                 conflict="no_action_available"
                 self._panel_idle=None
-            if (resolving_late and previous.action.kind=="click" and
+            if (resolving_late and not recovery and previous.action.kind=="click" and
                     (scene.screen!=PANELS.get(previous.action.label) or _in_forbidden_ui(scene.signals))):
                 conflict = "panel_not_confirmed"
             valid_score = has_net and math.isfinite(rn_score) and not conflict
@@ -1258,7 +1329,9 @@ class ScoreRun:
                     rn_score=min(DEATH_PENALTY,rn_score)
                 elif scene.screen=="field":
                     rn_score=self._field_score(previous,scene,rn_score,before_frame,frame,captured)
-            if valid_score and not terminal and previous.zone==zone:
+            if valid_score and recovery:
+                rn_score,panel_evidence=scene.life,"life_restored"
+            elif valid_score and not terminal and previous.zone==zone:
                 rn_score,panel_evidence=self._panel_result(previous,scene,zone,captured,rn_score,supply_received)
             self.rewards.clear()
             credited = sum(value for _,value in delayed)
@@ -1364,6 +1437,10 @@ class ScoreRun:
                     self.book.save()
             self.pending = None
             self.rewards.clear()
+        telemetry_only=scene.screen=="unknown" and choices==[Option("wait")]
+        if changed_tier or (deaths_n and scene.screen!="death" and not telemetry_only):
+            self.last_frame=captured
+            return None
         if getattr(self.policy,"choice_head",None) is not None:
             if self._feedback_zone and zone and self._feedback_zone!=zone:
                 self.policy.begin_area()
@@ -1416,6 +1493,8 @@ class ScoreRun:
             transfer_points=tuple(scene.transfer_points),
             panel_checks=panel_checks,
             stock_reference=StockIdentity.observe(scene,native_frame,action,zone,captured,self.book.desired_tier,self.reader),
+            tier_choice=next((t for p,t in scene.tier_tabs if p==action.point and action.kind=="click"
+                              and action.label=="tab" and scene.screen=="stash" and 1<=t<=16),None),
         )
         return self.proposal
 
@@ -1449,6 +1528,10 @@ class ScoreRun:
             self.rejected += 1
             return
         self.approved += 1
+        if (proposal.screen=="death" and proposal.action.kind=="click" and proposal.action.label=="revive"
+                and proposal.observed_target==("revive",*proposal.action.point)):
+            if self._revive_zone is None:
+                self._revive_zone=proposal.zone
         self._recent_field=None
         self.ack_time = at
         self.pending = proposal
@@ -1488,6 +1571,7 @@ class ScoreRun:
             point=offer.action.point,
             duration=offer.action.duration,
             device_tier=self.book.desired_tier,
+            tier_choice=offer.tier_choice,
             labels=offer.targets,
             signals=offer.signals,
             panel_checks=offer.panel_checks,
