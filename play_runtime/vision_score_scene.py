@@ -2456,9 +2456,11 @@ class Reader:
             self._bag_tiers.clear()
             self._bag_tiers.update(bag_tiers)
 
-    def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None):
+    def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None,
+             verify_movement=False):
         chat_open = detail == "채팅 입력창"
-        scene = self._read_scene(frame, kind, cursor, atlas, poll_banner, private_hub=private_hub, map_pool=map_pool, chat_open=chat_open)
+        scene = self._read_scene(frame, kind, cursor, atlas, poll_banner, private_hub=private_hub,
+                                 map_pool=map_pool, chat_open=chat_open, verify_movement=verify_movement)
         if chat_open and scene is not None:
             signals = scene.signals if "chat_open" in scene.signals else scene.signals + ("chat_open",)
             targets = scene.targets
@@ -2467,7 +2469,8 @@ class Reader:
             return replace(scene, targets=targets, signals=signals)
         return scene
 
-    def _read_scene(self, frame, kind, cursor, atlas, poll_banner, *, private_hub=False, map_pool=None, chat_open=False):
+    def _read_scene(self, frame, kind, cursor, atlas, poll_banner, *, private_hub=False, map_pool=None,
+                    chat_open=False, verify_movement=False):
         if (kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
@@ -2539,6 +2542,10 @@ class Reader:
                     return Scene("stash", (Target("close", inv_close),), signals=("inventory_only",))
                 return None
             workbench_close = workbench_modal_close(frame, self)
+            if verify_movement and kind=="hideout":
+                if workbench_close is not None or chat_open:
+                    return None
+                return Scene(kind,inventory_closed=True)
             if workbench_close is not None:
                 return Scene(
                     "town" if kind == "town" else "hideout",

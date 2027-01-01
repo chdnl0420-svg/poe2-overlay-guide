@@ -888,6 +888,8 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
         (Test-InputOptionCommand 'point_stash' 'mouse_curve' @{approvedAction='point_stash';duration=90})
         (Test-InputOptionCommand 'close_stash' 'click' @{approvedAction='close_stash';button='left';approvedGesture='click';aimed=$true;holdMs=40})
         (Test-InputOptionCommand 'move_up' 'press_key' @{approvedAction='move_up';keys='W';approvedKey='W';holdMs=180})
+        (Test-InputOptionCommand 'point_device' 'mouse_curve' @{approvedAction='point_device';duration=90})
+        (Test-InputOptionCommand 'close_atlas' 'click' @{approvedAction='close_atlas';button='left';approvedGesture='click';aimed=$true;holdMs=40})
     )
     $bad=@(
         (Test-InputOptionCommand 'open' 'click' $click)
@@ -908,12 +910,16 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
         (Test-InputOptionCommand 'move_right' 'press_key' @{approvedAction='move_right';keys='Q';approvedKey='Q';holdMs=180})
         (Test-InputOptionCommand 'move_left' 'press_key' @{approvedAction='move_left';keys='A';approvedKey='A';holdMs=180;ctrl=$true})
         (Test-InputOptionCommand 'move_up' 'click' $click)
+        (Test-InputOptionCommand 'point_device' 'click' @{approvedAction='point_device';button='left';approvedGesture='click';aimed=$true;holdMs=40})
+        (Test-InputOptionCommand 'open_device' 'click' @{approvedAction='open_device';button='left';approvedGesture='transfer';aimed=$true;holdMs=40;ctrl=$true})
+        (Test-InputOptionCommand 'point_atlas_close' 'press_key' $open)
+        (Test-InputOptionCommand 'close_atlas' 'mouse_curve' @{approvedAction='close_atlas';duration=90})
     )
     $open.keys='P'
     $bad+=Test-InputOptionCommand 'open' 'press_key' $open
     @{valid=$valid;bad=$bad} | ConvertTo-Json -Compress
     """)
-    assert result == {"valid":[True]*8,"bad":[False]*19}
+    assert result == {"valid":[True]*10,"bad":[False]*23}
 
 
 def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):

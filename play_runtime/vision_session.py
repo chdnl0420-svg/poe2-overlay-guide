@@ -5729,8 +5729,10 @@ def _play(
                     def observe(frame_to_read, raw, position, when, *, recheck=False):
                         if zone_tracker.log_loading:
                             return None
+                        moving = (recheck and resolved_kind=="hideout" and choice.kind=="play" and
+                                  not choice.point and choice.keys and all(k.startswith("move_") for k in choice.keys))
                         scene = score_run.observe_choices(frame_to_read, resolved_kind, zone_id, position,
-                                                          zone_tracker.is_atlas_map, when, raw)
+                                                          zone_tracker.is_atlas_map, when, raw, verify_movement=bool(moving))
                         if scene is None:
                             return None
                         return _score_map_scene(scene, frame_to_read, raw, tab_map_guard, bot, when, "",

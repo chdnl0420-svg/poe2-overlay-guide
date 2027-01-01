@@ -290,7 +290,7 @@ def test_inspection_never_sends_or_replays_an_input(monkeypatch,tmp_path):
     monkeypatch.setattr(d.scene,"Reader",Mock)
     monkeypatch.setattr(d.scene,"_stash_close",lambda f:(280,38))
     monkeypatch.setattr(d,"confirm_open",lambda raw,small,titles:True)
-    def probe(reader,raw,stamp,close,*,titles=None):
+    def probe(reader,raw,stamp,close,*,titles=None,device=False):
         assert close
         if titles is not None:
             titles.extend([(np.s_[5:20,20:90],raw[5:20,20:90].copy()),
@@ -310,3 +310,76 @@ def test_inspection_never_sends_or_replays_an_input(monkeypatch,tmp_path):
     with pytest.raises(RuntimeError):
         d.record("point_close",tmp_path/"shifted",flow,None,target,rect,"s",lambda:None,send)
     send.assert_not_called()
+
+
+def test_fresh_walk_check_never_needs_text_for_unrelated_targets(monkeypatch):
+    from play_runtime import vision_score_scene as s, demo_recording as demo
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=s.Reader()
+    reader.bind(frame,frame,0.)
+    monkeypatch.setattr(demo,"physical_esc_triggered",lambda:False)
+    monkeypatch.setattr(demo,"_pause_menu_info",lambda *args:(False,None))
+    monkeypatch.setattr(s,"workbench_modal_close",lambda *args:None)
+    monkeypatch.setattr(reader,"hub",Mock(side_effect=AssertionError("unexpected landmark OCR")))
+    fast=reader.read(frame,"hideout","",None,False,False,private_hub=True,verify_movement=True)
+    assert fast.inventory_closed and fast.screen=="hideout"
+    assert any(q.keys==("move_right",) for q in s.guided_options(fast,("move_right",)))
+    monkeypatch.setattr(s,"workbench_modal_close",lambda *args:(640,41))
+    assert reader.read(frame,"hideout","",None,False,False,private_hub=True,verify_movement=True) is None
+    monkeypatch.setattr(demo,"physical_esc_triggered",lambda:True)
+    stopped=reader.read(frame,"hideout","",None,False,False,private_hub=True,verify_movement=True)
+    assert not any(q.kind=="play" for q in s.guided_options(stopped,("move_right",)))
+
+
+def test_atlas_demo_is_bound_to_an_independent_inspection_and_has_no_item_or_activation_command():
+    from play_runtime import guide_control, guide_demonstrations as d
+    assert set(guide_control.INPUT_STEPS["record_device_demo"]) == {
+        "point_device","open_device","inspect_atlas","point_atlas_close","close_atlas"}
+    target=(10,20,30.)
+    prior=dict(step="point_device",target=target,tick=50,until=time.monotonic()+60)
+    assert d.follows("open_device",prior,target,50)
+    assert not d.follows("open_device",dict(prior,step="point_stash"),target,50)
+    assert not d.follows("point_atlas_close",dict(prior,step="open_device"),target,50)
+    assert d.follows("point_atlas_close",dict(prior,step="inspect_atlas"),target,50)
+    assert d.follows("close_atlas",dict(prior,step="point_atlas_close"),target,50)
+    for label in ("open_stash","point_close","close_stash","transfer","activate","click","node"):
+        assert not d.follows(label,prior,target,50)
+
+
+def test_device_must_have_centered_exact_caption_without_a_portal(monkeypatch):
+    from play_runtime import guide_demonstrations as d
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=Mock()
+    reader.region.side_effect=lambda f,box,scale:[dict(text="지도 장치",x=300-box[0]-14,y=200-box[1]-4,w=28,h=8)]
+    monkeypatch.setattr(d.scene,"_portal_ellipses",lambda f:([],None,None))
+    monkeypatch.setattr(d.scene,"_portal_avoid_ellipses",lambda *a:[])
+    monkeypatch.setattr(d.scene,"_safe_device_point",lambda x,y,*a,**kw:(x,y))
+    assert d.device_caption(reader,frame,(300,200))
+    assert not d.device_caption(reader,frame,(320,200))
+    reader.region.side_effect=lambda *a:[dict(text="지도 장치 포탈",x=3,y=6,w=29,h=8)]
+    assert not d.device_caption(reader,frame,(300,200))
+    monkeypatch.setattr(d.scene,"_portal_ellipses",lambda f:([(310,210,50,50,0)],None,None))
+    assert not d.clear_device(frame,(300,200))
+    assert d.clear_device(frame,(120,200))
+
+
+def test_atlas_inspection_requires_world_and_a_safe_close_control(monkeypatch):
+    import ui_header_detector as headers
+    from play_runtime import guide_demonstrations as d, vision_atlas_mapping as atlas
+    frame=np.zeros((576,960,3),np.uint8)
+    title=SimpleNamespace(visible_panels={"world"},boxes={"world":(410,8,130,16)},scores={"world":.97})
+    monkeypatch.setattr(d,"atlas_close",lambda f:(599,16))
+    monkeypatch.setattr(atlas,"_detect_atlas_top_chrome",lambda *args:True)
+    monkeypatch.setattr(d.scene.panels,"_is_red_close_at",lambda *args,**kw:True)
+    monkeypatch.setattr(d.scene,"_is_inventory_panel_open",lambda f:False)
+    monkeypatch.setattr(headers,"detect_ui_headers",lambda f:title)
+    cache=[]
+    assert d.confirm_atlas(frame,frame,titles=cache)
+    different=frame.copy()
+    different[14,440]=255
+    assert not d.confirm_atlas(different,different,titles=cache)
+    title.visible_panels={"world","inventory"}
+    assert not d.confirm_atlas(frame,frame)
+    title.visible_panels={"world"}
+    monkeypatch.setattr(d.scene,"_confirmation_visible",lambda f:True)
+    assert not d.confirm_atlas(frame,frame,titles=cache)

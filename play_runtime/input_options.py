@@ -73,7 +73,7 @@ def _stop_flags():
     return bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG
 
 
-def request(page, args, *, demonstration=False, walking=False):
+def request(page, args, *, demonstration=False, walking=False, device=False):
     baseline = demo._flags(_stop_flags())
     tick = demo._last_input_tick()
     if not isinstance(args, dict) or set(args) != {"confirmed", "request_id", "issued_at", "step"}:
@@ -82,6 +82,8 @@ def request(page, args, *, demonstration=False, walking=False):
     steps = guide_control.DEMO_STEPS if demonstration else guide_control.WASD_STEPS
     if demonstration and walking:
         steps = guide_control.WALK_STEPS
+    elif demonstration and device:
+        steps = guide_control.DEVICE_STEPS
     if (args["confirmed"] is not True or step not in steps
             or type(issued) not in (int, float) or not -.5 <= time.time() - issued <= 4.
             or not isinstance(rid, str) or not re.fullmatch("[a-f0-9]{32}", rid)):
@@ -102,7 +104,7 @@ def request(page, args, *, demonstration=False, walking=False):
             return {"error": "게임 창, 사용자 입력 또는 직전 시연 단계를 확인할 수 없습니다."}
         if not walking and not follows(step, previous, target, tick):
             return {"error": "같은 게임에서 진행한 직전 시연만 이어갈 수 있습니다."}
-        if step in ("inspect_stash", "point_stash") or walking:
+        if step in ("inspect_stash","point_stash","inspect_atlas","point_device") or walking:
             page._demo_flow = None
         page._reset_cancel()
         page._demo_result = dict(step=step, request_id=rid, state="checking", issued_at=issued)
@@ -504,7 +506,8 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
     bot = controller.bot
     try:
         recording = destination is not None
-        steps = guide_control.DEMO_STEPS + guide_control.WALK_STEPS if recording else guide_control.WASD_STEPS
+        steps = (guide_control.DEMO_STEPS + guide_control.WALK_STEPS + guide_control.DEVICE_STEPS
+                 if recording else guide_control.WASD_STEPS)
         if (demo._flags(_stop_flags()) != baseline or PAUSE_FLAG.exists()
                 or game_frames.GameFrames.current or WORKER_FILE.exists() or step not in steps
                 or not -.5 <= time.time() - issued < 4.
@@ -547,7 +550,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
             vs._hands_off()
             vs._require_idle_keyboard()
         guard()
-        if recording and step == "inspect_stash":
+        if recording and step in ("inspect_stash","inspect_atlas"):
             from .guide_demonstrations import record
             source = game_frames.GameFrames(lambda: target[0] if demo._target(target) else 0,
                                            itertools.count(1).__next__, True).start()

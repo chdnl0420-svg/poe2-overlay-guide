@@ -8,9 +8,11 @@ from .state import read
 WASD_STEPS = ("focus", "open", "input", "selector", "point_wasd", "check_wasd", "wasd", "apply", "close", "restore_selector", "restore_mouse")
 DEMO_STEPS = ("point_stash", "open_stash", "inspect_stash", "point_close", "close_stash")
 WALK_STEPS = ("move_up", "move_down", "move_left", "move_right")
-INPUT_STEPS = {"configure_wasd": WASD_STEPS, "record_stash_demo": DEMO_STEPS, "record_hub_move": WALK_STEPS}
+DEVICE_STEPS = ("point_device","open_device","inspect_atlas","point_atlas_close","close_atlas")
+INPUT_STEPS = {"configure_wasd": WASD_STEPS, "record_stash_demo": DEMO_STEPS,
+               "record_device_demo": DEVICE_STEPS, "record_hub_move": WALK_STEPS}
 ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd",
-           "record_stash_demo", "record_hub_move", "get_stash_demo_status",
+           "record_stash_demo", "record_device_demo", "record_hub_move", "get_stash_demo_status",
            "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
            "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
            "get_pending_exalted_observations", "confirm_exalted_change")
