@@ -29,6 +29,64 @@ def test_ending_stall_is_not_punished_and_same_failed_trip_has_a_measured_cost(t
         run.close()
 
 
+@pytest.mark.parametrize("pending,elapsed,expected",[(True,1.,True),(False,1.,True),(False,8.,False)])
+def test_confirmed_death_corrects_only_the_last_recent_executed_input(tmp_path,pending,elapsed,expected):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    from play_runtime.vision_expedition import DEATH_PENALTY
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(2.,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda s,m:0
+    f=np.full((576,960,3),60,np.uint8)
+    def step(t,life,ack):
+        scene=Scene("field" if life else "death",life=life,inventory_closed=True,signals=("life_confirmed",))
+        proposal=run.offer(f,captured=t,zone="MapTrial:1",kind="field",deaths=int(life==0),scene=scene)
+        run.ack(proposal,ack,t+.01)
+    try:
+        step(1.,1.,True)
+        step(2.,.5,pending)
+        assert run.policy.replay[-1][2]<=-1.
+        step(2.+elapsed,0.,False)
+        assert len(run.policy.replay)==1+int(pending)
+        last=run.policy.replay[-1]
+        assert (last[2]<=DEATH_PENALTY) is expected
+        assert (not len(last[4])) is expected
+        if expected:
+            assert run.totals["reward_net"]<=DEATH_PENALTY
+    finally:
+        run.close()
+
+
+def test_field_repeated_scenery_is_not_exploration_and_combat_breaks_repetition(tmp_path,monkeypatch):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    from play_runtime import vision_io_core
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(1.,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda s,m:1
+    a,b=np.random.default_rng(34).integers(35,210,(2,576,960,3),np.uint8)
+    monkeypatch.setattr(vision_io_core,"estimate_background_shift_vec",lambda x,y:(55.,0.,55.))
+    def walk(t,image,bars=()):
+        view=Scene("field",life=1.,signals=("life_confirmed",),inventory_closed=True,bars=bars)
+        step=run.offer(image,captured=t,zone="MapTrial:1",kind="field",bound=("move_up",),scene=view)
+        run.ack(step,True,t+.01)
+        return run.last_rewards.get("reward_net",0.)
+    try:
+        walk(1.,a)
+        walk(2.,b)
+        assert walk(3.,a)<=0.
+        assert walk(4.,b)<0.
+        assert walk(5.,a,((400,200,50),))>=0.
+    finally:
+        run.close()
+
+
 def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monkeypatch):
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import Scene

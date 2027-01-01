@@ -586,7 +586,8 @@ class ScorePolicy:
             scale=1./.24
             q=self.values(state,actions)
             score=np.log(np.maximum(base.astype(np.float64),np.finfo(np.float64).tiny))
-            score+=scale*q.max()-score.max()
+            origin=q.mean() if self.choice_head.version==2 else 0.
+            score+=scale*(q.max()-origin)-score.max()
         if self.observations:
             self.choice_head.condition(score,state,m,labels,self.observations,scale)
         probabilities = np.exp(score - score.max())
@@ -833,6 +834,7 @@ class ScorePolicy:
         corrected = x, a, max(-16., reward + penalty), np.zeros_like(nx), candidates[:0]
         self.replay[-1] = corrected
         self._train_preserving_freeze([corrected])
+        self._saved_updates=-1
         return True
 
     def credit(self, state, action, amount, *, allow_cross_area=False):

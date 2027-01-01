@@ -171,6 +171,23 @@ def test_unseen_panel_can_adapt_without_changing_other_domains(tmp_path,panel):
     assert p.choice_distribution(x,m,["","ring","device"]).argmax()==2
 
 
+def test_online_feedback_is_independent_of_unseen_panel_value_origin(tmp_path,monkeypatch):
+    from play_runtime.vision_choice_model import ChoiceHead
+    p=ScorePolicy(tmp_path,1440,256,seed=42)
+    x,m=fixture_choices()
+    p.set_choice_head(ChoiceHead.learn([(x,m,["","ring","device"],2,1.)],[],[],Event(),version=2))
+    panel=encode_visual_state(np.zeros((576,960,3),np.uint8),zone_kind="stash")
+    labels=["","close"]
+    p.observations.extend([(panel,m[0],"",-1.48,False)]*12)
+    def observe(origin):
+        monkeypatch.setattr(p,"values",lambda *args:np.array([-.2,-1.6])+origin)
+        return p.choice_distribution(panel,m[:2],labels)
+    initial=observe(0.)
+    np.testing.assert_allclose(initial,observe(-12.))
+    np.testing.assert_allclose(initial,observe(12.))
+    assert initial[0]<initial[1]
+
+
 def test_identical_extra_candidates_do_not_reduce_the_learned_class_mass(tmp_path):
     from play_runtime.vision_choice_model import ChoiceHead
     x,m=fixture_choices()

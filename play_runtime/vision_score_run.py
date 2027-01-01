@@ -20,7 +20,7 @@ import numpy as np
 
 from . import vision_judge
 from .vision_decision_journal import DecisionJournal
-from .vision_expedition import Expedition
+from .vision_expedition import Expedition, Vitality, DEATH_PENALTY
 from .vision_approach import Approach, PANELS
 from .vision_score_policy import ScorePolicy
 from .vision_reward_net import VisionRewardNet, build_vec_in
@@ -37,6 +37,7 @@ from .vision_score_scene import (
     atlas_content_visible,
     _overlay_crop,
     encode_visual_state,
+    experience_edge,
     map_complete,
     normalize_zone_kind,
     pure_action_groups,
@@ -259,6 +260,9 @@ class ScoreRun:
         self.journal = DecisionJournal(self.log_path)
         self.zone = ""
         self._feedback_zone = ""
+        self._recent_field=None
+        self._vitality=Vitality()
+        self._revisiting=False
         self.pending = self.proposal = None
         self._awaiting_result = None
         self._pending_ctx = None
@@ -890,6 +894,9 @@ class ScoreRun:
         self._policy_predecessor = None
 
     def interrupt(self):
+        self._recent_field=None
+        self._vitality=Vitality()
+        self._revisiting=False
         self._stock_reference=None
         self._empty_bag_view=None
         self.approach.clear()
@@ -1041,6 +1048,51 @@ class ScoreRun:
                        inventory_left=inventory_boundary(raw.shape[1], raw.shape[0]),
                        transfer_points=self.reader.transfer_permits(observed, cursor))
 
+    def _settle_field_death(self,zone,captured):
+        recent,self._recent_field=self._recent_field,None
+        if not recent:
+            return
+        before,stamp,row=recent
+        if not zone or before.zone!=zone or not 0<captured-stamp<=2.8:
+            return
+        penalty=DEATH_PENALTY-max(0.,row[2])
+        if not self.policy.correct_terminal(row[0],row[1],penalty):
+            return
+        delta=round(self.policy.replay[-1][2]-row[2],4)
+        self.totals["reward_net"]+=delta
+        self.last_rewards={"reward_net":delta}
+        self._log(before,"correction",True,self.last_rewards,reason="confirmed_death",observed_at=captured)
+        self.policy.learn_terminal()
+
+    def _field_score(self,previous,scene,score,before,after,captured):
+        recent,self._revisiting=self._revisiting,False
+        if ("life_confirmed" not in previous.signals or "life_confirmed" not in scene.signals
+                or not 0.<previous.life<=1. or not 0.<scene.life<=1.):
+            self._vitality=Vitality()
+            return min(0.,score)
+        if self._vitality.previous!=previous.life:
+            self._vitality=Vitality()
+            self._vitality.observe(previous.life)
+        health=self._vitality.observe(scene.life)
+        if health<0.:
+            return min(health,score)
+        if health>0.:
+            return health
+        if (previous.bars or scene.bars or previous.boss_point or scene.boss_point
+                or "dodge" in previous.action.keys or not previous.zone):
+            return score
+        if (previous.xp is not None and self.xp is not None and self.xp>previous.xp+.002):
+            return score
+        if self._walk_repeated(previous.zone,before,after):
+            self._revisiting=True
+            cost=min(2.8,max(0.,captured-previous.captured)) if recent else 0.
+            return min(-cost,score)
+        from .vision_io_core import estimate_background_shift_vec
+        _,_,shift=estimate_background_shift_vec(before,after)
+        if not math.isfinite(shift) or shift<3.:
+            return min(0.,score)
+        return score
+
     def offer(self, frame, *, captured, zone="", kind="other", atlas=False, deaths=0, bound=(),
               atlas_bound=False, cursor=None, encoded=None, scene=None, native_frame=None):
         receipt = self.pending or self._awaiting_result
@@ -1062,6 +1114,12 @@ class ScoreRun:
             self.unverified(captured,zone,deaths_n)
             self.interrupt()
         previous = self.pending or self._awaiting_result
+        if deaths_n or (zone and self.zone!=zone):
+            self._vitality=Vitality()
+            self._revisiting=False
+            if deaths_n and previous is None:
+                self._settle_field_death(zone,captured)
+            self._recent_field=None
         supply_received = self._observed_stash_withdrawal(native_frame, frame, cursor, captured, zone, kind, deaths_n)
         self._observe_zone_telemetry(frame, zone, kind or "other", bool(atlas), deaths_n, captured,
                                      supply_received=supply_received)
@@ -1093,6 +1151,7 @@ class ScoreRun:
             self.interrupt()
             return None
         resolving_late = self._awaiting_result is not None
+        self.xp=experience_edge(native_frame) if scene.screen=="field" else None
         self._awaiting_result = None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
         panel_checks=None
@@ -1186,6 +1245,11 @@ class ScoreRun:
                         and previous.action.label=="close" and scene.screen=="hideout"):
                     rn_score = min(0.,rn_score)
             panel_evidence=""
+            if valid_score and previous.screen=="field" and previous.zone==zone:
+                if deaths_n:
+                    rn_score=min(DEATH_PENALTY,rn_score)
+                elif scene.screen=="field":
+                    rn_score=self._field_score(previous,scene,rn_score,before_frame,frame,captured)
             if valid_score and not terminal and previous.zone==zone:
                 rn_score,panel_evidence=self._panel_result(previous,scene,zone,captured,rn_score,supply_received)
             self.rewards.clear()
@@ -1252,6 +1316,11 @@ class ScoreRun:
                         "unique_target":bool(previous.observed_target and previous.targets.count(previous.action.label)==1)}
                        if getattr(self.policy,"choice_head",None) is not None else {}),
                 )
+                if previous.screen=="field" and previous.zone==zone:
+                    if deaths_n:
+                        self.policy.learn_terminal()
+                    elif scene.screen=="field" and self.policy.replay:
+                        self._recent_field=(previous,captured,self.policy.replay[-1])
             self.totals.update(self.rewards)
             self.last_rewards = dict(self.rewards)
             self._log(
@@ -1261,6 +1330,11 @@ class ScoreRun:
                 self.last_rewards,
                 reason=conflict,
                 predicted_reward=raw_prediction,
+                xp_after=self.xp,
+                life_after=round(scene.life,4),
+                bars_after=scene.bars,
+                revisiting=self._revisiting,
+                deaths_delta=deaths_n,
                 panel_evidence=panel_evidence,
                 approach_deferred=deferred,
                 delayed_observation=resolving_late,
@@ -1367,6 +1441,7 @@ class ScoreRun:
             self.rejected += 1
             return
         self.approved += 1
+        self._recent_field=None
         self.ack_time = at
         self.pending = proposal
         name = self._name(proposal.action)
@@ -1411,6 +1486,8 @@ class ScoreRun:
             probability=round(offer.probability, 6),
             life=round(offer.life, 4),
             mana=round(offer.mana, 4),
+            xp_before=offer.xp,
+            bars=offer.bars,
             offered=offer.offered,
             ack=ack,
             scores=rewards,

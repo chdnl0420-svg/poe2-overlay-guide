@@ -1,4 +1,5 @@
 from functools import lru_cache
+import math
 import re
 import hashlib
 import threading
@@ -50,6 +51,7 @@ class Scene:
     transfer_points: tuple = ()
     header_point: tuple | None = None
     verified_stock: object=field(default=None,repr=False,compare=False)
+    aim_marks: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -559,6 +561,9 @@ def options(scene, bound, *, click_durations=(.58, 2.2), right_edge=None):
     if scene.screen == "field":
         choices.extend(Option("play", m, duration=1.6) for m in moves if m)
         targets = [(x,y+24) for x,y,_ in scene.bars]
+        if scene.aim_marks and len(scene.aim_marks)==len(scene.bars):
+            targets=[mark if abs(mark[0]-x)<14 and 8<=mark[1]-y<=42 else (x,y+24)
+                     for mark,(x,y,_) in zip(scene.aim_marks,scene.bars)]
         if scene.boss_point:
             targets.append(scene.boss_point)
         targets = tuple(dict.fromkeys(targets))
@@ -2331,7 +2336,7 @@ def _has_portal_plaque(frame, cx, y):
     return bool(np.any((dark_avg[5:-5, 14:-13] >= .5) & (bright_sum[5:-5, 14:-13] >= 30)))
 
 
-def _dim_portals(frame):
+def _dim_ellipses(frame):
     b,g,r=(channel.astype(np.int16) for channel in cv2.split(frame))
     dark=(b>r+7)&(b>g+5)&(b<88)
     mask=cv2.morphologyEx(dark.astype(np.uint8),cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
@@ -2357,7 +2362,11 @@ def _dim_portals(frame):
         blue,green,red=(channel[yy[13:],xx[13:]] for channel in (b,g,r))
         halo=(blue>84)&(blue>green+19)&(blue>red+24)
         if halo.any(axis=0).mean()>=.78 and (halo&(blue>145)).any(axis=0).mean()>=.3:
-            yield round(x),round(y)
+            yield round(x),round(y),w,h,angle
+
+
+def _dim_portals(frame):
+    return (ellipse[:2] for ellipse in _dim_ellipses(frame))
 
 
 def _hub_rings(frame,matcher,kind):
@@ -2503,6 +2512,9 @@ class Reader:
         self.missing_mark = False
         self._tooltip_seen = None
         self.empty_frame = None
+        self._rings=()
+        self._previous_rings=()
+        self._aim_marks=self._prior_marks=()
 
     def observe_marks(self,frame,points):
         if frame is not self.frame:
@@ -2571,6 +2583,11 @@ class Reader:
         return self.frontier
 
     def bind(self, frame, original, captured=None):
+        continuous=captured is not None and self.captured is not None and 0<captured-self.captured<=.35
+        self._previous_rings=self._rings if continuous else ()
+        self._prior_marks=self._aim_marks if continuous else ()
+        self._aim_marks=()
+        self._rings=()
         self.frame = frame
         self.original = original
         self.captured = captured
@@ -2825,6 +2842,18 @@ class Reader:
             if "covered" not in signals and not any(t.name == "close" for t in targets):
                 targets = targets + (Target("close", (480, 120)),)
             return replace(scene, targets=targets, signals=signals)
+        if (scene and scene.screen=="field" and scene.inventory_closed and scene.bars and frame is self.frame
+                and _BLOCKED_SIGNALS.isdisjoint(scene.signals)):
+            def covers(mark,bar):
+                return abs(mark[0]-bar[0])<14 and 8<=mark[1]-bar[1]<=42
+            def locate(bar):
+                found=[p for p in self._prior_marks if covers(p,bar)]
+                if len(found)==1 and sum(covers(found[0],b) for b in scene.bars)==1:
+                    return found[0]
+                return bar[0],bar[1]+24
+            marks=tuple(map(locate,scene.bars))
+            self._aim_marks=tuple(p for p in marks if sum(covers(p,b) for b in scene.bars)==1)
+            return replace(scene,aim_marks=marks)
         return scene
 
     def _read_scene(self, frame, kind, cursor, atlas, poll_banner, *, private_hub=False, map_pool=None,
@@ -3607,6 +3636,36 @@ class Reader:
             return None
         return caption
 
+    def _ring_points(self,frame,points):
+        if frame is not self.frame or not points:
+            return points
+        previous=self._previous_rings
+        shapes=list(_portal_ellipses(frame)[0])
+        def axes(s):
+            angle=math.radians(s[4])
+            c,d=math.cos(angle),math.sin(angle)
+            return np.array(((c*s[2],-d*s[3]),(d*s[2],c*s[3])))*.5
+        for shape in _dim_ellipses(frame):
+            if not any(s[:2]==shape[:2] and np.linalg.norm(axes(s)-axes(shape),ord=2)<=1. for s in shapes):
+                shapes.append(shape)
+        anchors=[]
+        def covering(point):
+            return [s for s in shapes if _inside_portal_ellipse(*point,(s,),pad=0.)]
+        def center(p):
+            found=covering(p)
+            if len(found)!=1 or found[0][:2]!=p:
+                return p
+            radius=min(found[0][2:4])/8.
+            near=[q for q in previous if math.dist(q,p)<=radius]
+            if (len(near)==1 and sum(math.dist(near[0],q)<=radius for q in points)==1
+                    and covering(near[0])==found):
+                p=near[0]
+            anchors.append(p)
+            return p
+        result=tuple(center(p) for p in points)
+        self._rings=tuple(anchors)
+        return result
+
     def hub(self, frame, kind):
         targets = []
         waypoint = _waypoint(frame, self.region)
@@ -3617,6 +3676,9 @@ class Reader:
             if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65
         )
         if kind == "hideout":
+            ring_pts=tuple(p for p in self._ring_points(frame,ring_pts)
+                           if not waypoint or math.dist(p,waypoint)>65)
+            self._rings=tuple(p for p in self._rings if p in ring_pts)
             targets.extend(self._landmark_targets(frame, ring_pts=ring_pts))
             if self.device_appearance is not None:
                 point = self.device_appearance.locate(frame)

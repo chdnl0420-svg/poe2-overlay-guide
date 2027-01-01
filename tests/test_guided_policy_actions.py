@@ -35,6 +35,95 @@ def test_dim_ring_does_not_replace_independent_caption_or_hide_a_choice(monkeypa
     assert sc._hub_rings(frame,caption,"hideout")==original+[(340,170)]
 
 
+def test_dim_detector_keeps_bright_blue_edges_when_the_center_is_dark():
+    from play_runtime import vision_score_scene as sc
+    import cv2
+    f=np.zeros((576,960,3),np.uint8)
+    cv2.ellipse(f,(405,184),(24,40),12,0,360,(44,12,13),-1)
+    cv2.ellipse(f,(405,184),(24,40),12,0,360,(210,110,80),5)
+    assert list(sc._dim_portals(f))
+
+
+@pytest.mark.parametrize("bright",[True,False])
+def test_new_portal_observations_retain_only_a_verified_interior_point(monkeypatch,bright):
+    import cv2
+    from play_runtime import vision_score_scene as sc
+    monkeypatch.setattr(sc,"_waypoint",lambda *a:None)
+    reader=sc.Reader()
+    monkeypatch.setattr(reader,"_landmark_targets",lambda *a,**k:[])
+    def seen(t,x=None):
+        frame=np.full((576,960,3),(23,36,71),np.uint8)
+        if x:
+            cv2.ellipse(frame,(x,195),(24,39),16,0,360,(41,11,15),-1)
+            cv2.ellipse(frame,(x,195),(24,39),16,0,360,(245,187,101) if bright else (165,72,80),7)
+        reader.bind(frame,frame,t)
+        return [v.point for v in reader.hub(frame,"hideout").targets if v.name=="ring"]
+    try:
+        start=seen(1.,470)
+        assert len(start)==1
+        assert seen(1.1,472)==start
+        assert seen(1.2,469)==start
+        shifted=seen(1.3,490)
+        assert shifted and shifted!=start
+        assert not seen(1.4)
+        assert seen(1.5,488)!=shifted
+        assert seen(4.,490)==shifted
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("other",[(421,178,60,78,30.),(443,175,60,78,30.)])
+def test_anchor_with_two_overlapping_portal_interiors_is_not_reused(monkeypatch,other):
+    from play_runtime import vision_score_scene as sc
+    f=np.zeros((576,960,3),np.uint8)
+    reader=sc.Reader()
+    try:
+        reader.bind(f,f,1.)
+        monkeypatch.setattr(sc,"_portal_ellipses",lambda frame:(((441,175,44,68,12.),),None,None))
+        assert reader._ring_points(f,((441,175),))==((441,175),)
+        reader.bind(f,f,1.1)
+        main=(443,175,44,68,12.)
+        monkeypatch.setattr(sc,"_portal_ellipses",lambda frame:((main,),None,None))
+        monkeypatch.setattr(sc,"_dim_ellipses",lambda frame:iter((other,)))
+        assert reader._ring_points(f,((443,175),))==((443,175),)
+        assert not reader._rings
+    finally:
+        reader.close()
+
+
+def test_caption_alone_cannot_become_a_portal_anchor(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=sc.Reader()
+    try:
+        reader.bind(frame,frame,3.)
+        assert reader._ring_points(frame,((437,170),))==((437,170),)
+        reader.bind(frame,frame,3.1)
+        monkeypatch.setattr(sc,"_portal_ellipses",lambda frame:(((439,170,42,70,15.),),None,None))
+        assert reader._ring_points(frame,((439,170),))==((439,170),)
+    finally:
+        reader.close()
+
+
+def test_waypoint_exclusion_also_breaks_portal_history(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=sc.Reader()
+    monkeypatch.setattr(reader,"_landmark_targets",lambda *a,**k:[])
+    try:
+        for t,x,wp in ((1.,440,None),(1.1,443,(376,190)),(1.2,443,None)):
+            reader.bind(frame,frame,t)
+            monkeypatch.setattr(sc,"_waypoint",lambda *a:wp)
+            monkeypatch.setattr(sc,"_portal_ellipses",lambda f:(((x,190,48,70,10.),),None,None))
+            scene=reader.hub(frame,"hideout")
+            ring=[v.point for v in scene.targets if v.name=="ring"]
+            assert ring==([] if wp else [(x,190)])
+            if wp:
+                assert not reader._rings
+    finally:
+        reader.close()
+
+
 def test_close_search_prefilters_blank_centers_and_matches_pixel_reference(monkeypatch):
     from play_runtime import vision_score_scene as sc
     from unittest.mock import Mock
@@ -1151,6 +1240,35 @@ def test_partial_recording_mask_keeps_visible_hud_evidence(monkeypatch):
     assert not demo_recording._panel_hud(image)
     image[:] = 0
     assert not demo_recording._panel_hud(image)
+
+
+@pytest.mark.parametrize("x",[450,720])
+def test_ranged_hold_requires_continuous_unique_enemy_under_the_aim(monkeypatch,x):
+    from play_runtime import vision_score_scene as sc
+    frame=np.zeros((576,960,3),np.uint8)
+    controls={"move_up":"w","mouse_right":"Ice_Shot"}
+    reader=sc.Reader()
+    def view(t,*bars):
+        reader.bind(frame,frame,t)
+        scene=Scene("field",bars=bars,inventory_closed=True)
+        monkeypatch.setattr(reader,"_read_scene",lambda *a,**kw:scene)
+        seen=reader.read(frame,"field","",None,True,False)
+        assert seen.bars==bars
+        return seen
+    try:
+        start=view(1.,(x,160,61))
+        held=next(o for o in guided_options(start,controls) if o.keys==("move_up","mouse_right"))
+        def present(t,*bars):
+            return sc.guided_action_present(held,"field",view(t,*bars),controls)
+        assert present(1.14,(x+4,164,49))
+        assert present(1.21,(x+7,167,36))
+        assert not present(1.3,(x+4,164,29),(x+2,155,60))
+        assert not present(1.35)
+        assert not present(1.43,(x+5,164,40))
+        assert not present(1.5,(x+10,206,40))
+        assert not present(2.6,(x+4,164,20))
+    finally:
+        reader.close()
 
 
 def test_projected_ranged_aim_stays_on_ray_inside_safe_world_area():
