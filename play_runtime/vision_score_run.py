@@ -292,6 +292,7 @@ class ScoreRun:
         self._combat_entered_since_atlas = False
         self._hideout_entered_at = None
         self._hideout_resupplied = bool(self.book.supplied and not self.book.need_supply)
+        self._carried_proof=None
         self._stash_stock = None
         self._stash_probe = None
         self._stock_reference = None
@@ -479,6 +480,8 @@ class ScoreRun:
         return None
 
     def _observe_zone_telemetry(self, frame, zone, kind, atlas, deaths, captured, *, supply_received=False):
+        if deaths or zone!=self.book.zone or normalize_zone_kind(kind)!="hideout":
+            self._carried_proof=None
         prev_tick = self._prev_zone_tick_at
         dt = min(2.8, max(0.0, captured - prev_tick)) if prev_tick > 0.0 else 0.0
         self._prev_zone_tick_at = captured
@@ -578,6 +581,7 @@ class ScoreRun:
     def _set_need_waystone_supply(self, needed):
         val = bool(needed)
         if val:
+            self._carried_proof=None
             self._hideout_resupplied = False
         changed = (self._need_waystone_supply != val) or (self.book.need_supply != val)
         self._need_waystone_supply = val
@@ -591,6 +595,21 @@ class ScoreRun:
 
     def mark_waystone_supply_needed(self, needed=True):
         self._set_need_waystone_supply(needed)
+
+    def _observe_carried(self,scene,zone,kind,captured):
+        if (not zone or zone!=self.book.private_hub or kind!="hideout" or self.book.zone!=zone
+                or scene.screen!="stash" or set(scene.signals)!={"personal","bag_marked"}
+                or type(scene.carried_tier) is not int or not 1<=scene.carried_tier<=16
+                or scene.carried_tier!=self.book.desired_tier or self.book.slot_tier):
+            return False
+        self._carried_proof=(zone,scene.carried_tier,self.book.cycles)
+        self._hideout_resupplied=True
+        if not self._set_need_waystone_supply(False):
+            return False
+        self.journal.append(dict(event="supply_observation",reason="confirmed_in_bag",session=self.session,
+                                 instance=zone,screen=scene.screen,device_tier=scene.carried_tier,
+                                 captured=captured,t=time.time()))
+        return True
 
     def need_waystone_supply(self):
         if normalize_zone_kind(self.book.kind) == "field":
@@ -608,7 +627,8 @@ class ScoreRun:
     def _reconcile_supply(self,native,frame,captured,zone):
         from .vision_waystone_supply import confirmed_empty_bag
         previous,self._empty_bag_view = self._empty_bag_view,None
-        if (not self.book.supplied or self.book.slot_tier or self.book.active_tier
+        carried=self._carried_proof==(zone,self.book.desired_tier,self.book.cycles)
+        if ((not self.book.supplied and not carried) or self.book.slot_tier or self.book.active_tier
                 or not self.book.stages.isdisjoint(("inserted","activated"))
                 or not confirmed_empty_bag(native,frame,self.book.desired_tier)):
             return
@@ -619,10 +639,9 @@ class ScoreRun:
         if captured-previous[1]<.3:
             self._empty_bag_view=previous
             return
-        if not self.book.correct_empty_bag(zone):
+        if self.book.supplied and not self.book.correct_empty_bag(zone):
             return
-        self._need_waystone_supply=True
-        self._hideout_resupplied=False
+        self._set_need_waystone_supply(True)
         self.journal.append(dict(event="supply_observation",reason="verified_empty_inventory",
                                  session=self.session,instance=zone,captured=captured,
                                  first_seen=previous[1],free_cells=60,t=time.time()))
@@ -755,6 +774,8 @@ class ScoreRun:
         if _is_hub_scene_label(label):
             if self._atlas_scene_opened and not self._combat_entered_since_atlas:
                 self._atlas_scene_opened = False
+                if self._carried_proof==(self.book.zone,self.book.desired_tier,self.book.cycles):
+                    return False
                 self._set_need_waystone_supply(True)
                 return True
             self._atlas_scene_opened = False
@@ -907,6 +928,7 @@ class ScoreRun:
         self._policy_predecessor = None
 
     def interrupt(self):
+        self._carried_proof=None
         self._recent_field=None
         self._vitality=Vitality()
         self._revisiting=False
@@ -1218,6 +1240,8 @@ class ScoreRun:
         if scene is None:
             self.interrupt()
             return None
+        if not deaths_n and self._observe_carried(scene,zone,kind,captured):
+            cur_need_supply=self.need_waystone_supply()
         changed_tier=False
         if (previous and previous.tier_choice and previous.zone==zone==self.book.private_hub
                 and kind=="hideout" and not deaths_n and 0.<captured-self.ack_time<=2.8
@@ -1499,6 +1523,8 @@ class ScoreRun:
         return self.proposal
 
     def _observe_receipt(self,proposal,approved,at):
+        if approved and proposal.action.kind=="transfer":
+            self._carried_proof=None
         self._stock_reference=None
         if (approved and proposal.action.kind=="hover" and proposal.action.label=="unread"
                 and isinstance(proposal.stock_reference,StockIdentity) and proposal.action.point==proposal.stock_reference.point

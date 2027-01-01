@@ -53,6 +53,7 @@ class Scene:
     verified_stock: object=field(default=None,repr=False,compare=False)
     aim_marks: tuple = ()
     tier_tabs: tuple = ()
+    carried_tier: int | None = None
 
 
 @dataclass(frozen=True)
@@ -3166,11 +3167,17 @@ class Reader:
                 bag_known = False
                 bag_stones = ()
             if bag_stones:
+                pointed=next((p for p in bag_stones if cursor and max(abs(a-b) for a,b in zip(p,cursor))<=5),None)
                 if self.desired_tier == 1 and not self._bag_tiers:
-                    return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
+                    confirmed=(pointed and self.item_tier(frame,pointed)==1 and self.confirmed_waystone(frame,pointed,1,{}))
+                    return Scene("stash",tuple(targets),signals=("personal","bag_marked"),
+                                 carried_tier=1 if confirmed else None)
                 bag = self._bag_candidates(frame,bag_stones,cursor,bag_stones)
                 if any(t.name == "stone" for t in bag):
-                    return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
+                    confirmed=(pointed and any(t.name=="stone" and t.point==pointed for t in bag)
+                               and self.confirmed_waystone(frame,pointed,self.desired_tier,{}))
+                    return Scene("stash",tuple(targets),signals=("personal","bag_marked"),
+                                 carried_tier=self.desired_tier if confirmed else None)
                 if bag:
                     return Scene("stash",tuple(targets+bag),signals=("personal",))
             stock = stock_cells(self.original)

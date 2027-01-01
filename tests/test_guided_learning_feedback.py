@@ -569,6 +569,40 @@ def test_online_approach_is_settled_only_by_the_actual_panel_once(tmp_path,monke
         run.close()
 
 
+def test_verified_current_waystone_clears_shortage_without_creating_supply_credit(tmp_path,monkeypatch):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    run=ScoreRun(tmp_path)
+    zone="HideoutA:1"
+    run.book.zone=run.book.private_hub=zone
+    run.book.kind="hideout"
+    run.book.desired_tier=4
+    run.mark_waystone_supply_needed()
+    try:
+        def check(area,tier,signals=("personal","bag_marked")):
+            s=Scene("stash",signals=signals,carried_tier=tier)
+            return run._observe_carried(s,area,"hideout",4.)
+        assert not check(zone,3)
+        assert not check(zone,4,("non_personal_stash","bag_marked"))
+        assert not check("HideoutB:1",4)
+        assert run.need_waystone_supply()
+        assert check(zone,4)
+        assert not run.need_waystone_supply() and not run.book.supplied
+        assert not run.book.paid_stages and not run.totals and run.policy.updates==0
+        assert not check(zone,4)
+        run.observe_log_scene("[SCENE] Set Source [아틀라스]")
+        run.observe_log_scene("[SCENE] Set Source [성소 은신처]")
+        assert not run.need_waystone_supply()
+        monkeypatch.setattr("play_runtime.vision_waystone_supply.confirmed_empty_bag",lambda *a:True)
+        raw=np.zeros((1080,1920,3),np.uint8)
+        run._reconcile_supply(raw,None,6.,zone)
+        assert not run.need_waystone_supply()
+        run._reconcile_supply(raw,None,6.6,zone)
+        assert run.need_waystone_supply() and run._carried_proof is None
+    finally:
+        run.close()
+
+
 def test_supply_fact_cannot_manufacture_a_delivery_or_repeat_rewards(tmp_path):
     from play_runtime.vision_expedition import Expedition
     book=Expedition(tmp_path)
