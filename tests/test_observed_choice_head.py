@@ -171,6 +171,27 @@ def test_unseen_panel_can_adapt_without_changing_other_domains(tmp_path,panel):
     assert p.choice_distribution(x,m,["","ring","device"]).argmax()==2
 
 
+def test_verified_outcomes_also_affect_the_visited_field_and_terminal_corrections(tmp_path):
+    from play_runtime.vision_choice_model import ChoiceHead
+    p=ScorePolicy(tmp_path,1440,256,seed=43)
+    x,m=fixture_choices()
+    p.set_choice_head(ChoiceHead.learn([(x,m,["","ring","device"],2,1.)],[],[],Event(),version=2))
+    frame=np.full((576,960,3),80,np.uint8)
+    field=encode_visual_state(frame,zone_kind="field")
+    options=pure_features(frame,[Option("play",keys=(k,)) for k in ("move_up","move_down")])
+    labels=["",""]
+    p.pretrained=True
+    before=p.choice_distribution(field,options,labels)
+    chosen=int(np.argmax(before))
+    p.update(field,options[chosen],2.,field,options,online=True)
+    assert p.choice_distribution(field,options,labels)[chosen]>before[chosen]
+    assert len(p.observations)==1
+    assert p.correct_terminal(*p.replay[-1][:2],-12.)
+    assert p.choice_distribution(field,options,labels)[chosen]<.05
+    p.begin_area()
+    assert not p.observations
+
+
 def test_online_feedback_is_independent_of_unseen_panel_value_origin(tmp_path,monkeypatch):
     from play_runtime.vision_choice_model import ChoiceHead
     p=ScorePolicy(tmp_path,1440,256,seed=42)

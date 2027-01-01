@@ -1208,6 +1208,39 @@ def test_unreleased_skill_key_prevents_restart_without_any_mouse_button(tmp_path
     assert not flag.exists()
 
 
+@pytest.mark.parametrize("size",[(1920,1013),(2560,1351)])
+@pytest.mark.parametrize("fraction",[.32,.96])
+def test_paired_shield_edges_recover_the_red_fill_without_counting_the_shield_as_life(size,fraction):
+    from play_runtime.vision_score_scene import overhead_bars
+    w,h=size
+    frame=np.full((h,w,3),22,np.uint8)
+    width=round(h*70/1351)
+    gap=round(h*3/1351)
+    x,y=w//2,h//3
+    for i,kind in enumerate(("real","empty","one_side","broken","long","reversed","separate")):
+        cy=y+40*i
+        length=width*2 if kind=="long" else width
+        frame[cy-gap:cy+gap+1,x:x+length]=(70,73,63)
+        frame[cy-gap,x:x+length]=(145,156,143)
+        if kind!="one_side":
+            frame[cy+gap,x:x+length]=(134,142,131)
+        fill=round(fraction*length)
+        if kind=="reversed":
+            frame[cy:cy+2,x+length//2:x+length]=(80,84,151)
+        elif kind=="broken":
+            frame[cy:cy+2,x:x+length:2]=(80,84,151)
+        elif kind=="separate":
+            frame[cy:cy+2,x:x+19]=(80,84,151)
+            frame[cy:cy+2,x+29:x+31]=(80,84,151)
+        elif kind!="empty":
+            frame[cy:cy+2,x:x+fill]=(80,84,151)
+    bars=overhead_bars(frame)
+    assert len(bars)==1
+    px,py,life=bars[0]
+    assert abs(px-round((x+width/2)*960/w))<=1 and abs(py-192)<=1
+    assert abs(life-round(fraction*70))<=3
+
+
 @pytest.mark.parametrize("size", [(960, 576), (1280, 720)])
 def test_recorded_bars_offer_bounded_combat_and_reject_fire_and_panel(size):
     import cv2

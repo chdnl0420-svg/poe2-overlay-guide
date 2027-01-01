@@ -167,6 +167,26 @@ def _scaled_overhead_bars(raw):
     return tuple(bars)
 
 
+def _shield_bars(raw,area,top,width,scale):
+    h,w=raw.shape[:2]
+    gap=round(3*scale)
+    rim=cv2.inRange(area,(90,94,75),(218,224,227))
+    pairs=rim[:-2*gap]&rim[2*gap:]&cv2.bitwise_not(rim[gap:-gap])
+    pairs=cv2.morphologyEx(pairs,cv2.MORPH_CLOSE,np.ones((1,5),np.uint8))
+    pairs=cv2.morphologyEx(pairs,cv2.MORPH_OPEN,np.ones((1,width//2),np.uint8))
+    for x,y,d,k,_ in cv2.connectedComponentsWithStats(pairs)[2][1:].tolist():
+        if abs(d-width)>width*.14 or k>4*scale or not 2<x<w-d-3:
+            continue
+        cy=top+y+gap+k//2
+        row=raw[cy,x+1:x+d-1].astype(np.int16)
+        fill=(row[:,2]>100)&(row[:,2]-row[:,:2].max(1)>30)
+        amount=int(fill.sum())
+        if (amount<2 or not fill[:amount].all()
+                or np.std(row[:,1])>19 or np.mean(row[:,1])>100):
+            continue
+        yield round((x+d/2)*960/w),round(cy*576/h),round(amount*70/len(row))
+
+
 def overhead_bars(raw):
     if raw is None or raw.ndim != 3:
         return ()
@@ -211,6 +231,9 @@ def overhead_bars(raw):
             if min(horizontal[:mid-1].max(),horizontal[mid+2:].max())<.72:
                 continue
         bars.append((round(cx*960/w),round(cy*576/h),round(min(dx,width)*70/width)))
+    for x,y,health in _shield_bars(raw,area,top,width,scale):
+        if not any(abs(x-u)<6 and abs(y-v)<4 for u,v,_ in bars):
+            bars.append((x,y,health))
     return tuple(bars)
 
 

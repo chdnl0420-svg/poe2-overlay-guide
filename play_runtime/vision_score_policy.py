@@ -721,7 +721,7 @@ class ScorePolicy:
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
         if online and self.choice_head is not None and self.choice_head.tracks(x):
-            self.observations.append((x.copy(),a.copy(),label,transition[2],unique_target))
+            self.observations.append((x,a,label,transition[2],unique_target))
         if online and (self.pretrained or self.updates >= 100):
             if not self._anchored_frozen:
                 self._anchor_weights = self.weights.copy()
@@ -833,6 +833,9 @@ class ScorePolicy:
             return False
         corrected = x, a, max(-16., reward + penalty), np.zeros_like(nx), candidates[:0]
         self.replay[-1] = corrected
+        if self.observations and self.observations[-1][0] is x and self.observations[-1][1] is a:
+            _,_,label,_,unique=self.observations[-1]
+            self.observations[-1]=x,a,label,corrected[2],unique
         self._train_preserving_freeze([corrected])
         self._saved_updates=-1
         return True
