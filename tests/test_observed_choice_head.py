@@ -96,6 +96,24 @@ def test_identical_extra_candidates_do_not_reduce_the_learned_class_mass(tmp_pat
     np.testing.assert_allclose(single[[0,2]],duplicate[[0,3]])
 
 
+def test_key_choice_is_conditioned_on_view_not_global_reward_or_masked_chat_pixels():
+    from play_runtime.vision_choice_model import ChoiceHead
+    frame=np.full((576,960,3),70,np.uint8)
+    x=encode_visual_state(frame,zone_kind="hideout")
+    actions=pure_features(frame,[Option("play",keys=(key,))for key in ("move_left","move_right")])
+    for chosen in range(2):
+        head=ChoiceHead.learn([(x,actions,["",""],chosen,.9)],[],[],Event(),version=2)
+        known=head.logits(x,actions,["",""])
+        assert known.argmax()==chosen
+        novel=encode_visual_state(255-frame,zone_kind="hideout")
+        scores=head.logits(novel,actions,["",""])
+        assert scores[0]==pytest.approx(scores[1],abs=1.e-7)
+        privacy=frame.copy()
+        privacy[230:495,:384]=0
+        masked=encode_visual_state(privacy,zone_kind="hideout")
+        np.testing.assert_allclose(known,head.logits(masked,actions,["",""]),atol=1.e-6)
+
+
 def test_counterexample_only_teaches_from_the_measured_outcome():
     from play_runtime.vision_choice_model import ChoiceHead
     state,options=fixture_choices()

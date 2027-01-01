@@ -289,6 +289,7 @@ class ScoreRun:
         self._stagnant_sig = None
         self._panel_context=None
         self._panel_facts=set()
+        self._unproductive_panels=set()
         self._panel_idle=None
         self._walk_context=None
         self._walk_views=deque(maxlen=128)
@@ -803,11 +804,23 @@ class ScoreRun:
         if context!=self._panel_context:
             if self._panel_context is None or self._panel_context[1]!=self.book.cycles:
                 self._panel_facts.clear()
+                self._unproductive_panels.clear()
             self._panel_context=context
             self._panel_idle=None
-        if supplied or (previous.screen not in PANEL_SCREENS and scene.screen not in PANEL_SCREENS):
+        if supplied:
+            self._unproductive_panels.clear()
             self._panel_idle=None
             return score,""
+        if previous.screen not in PANEL_SCREENS and scene.screen not in PANEL_SCREENS:
+            self._panel_idle=None
+            return score,""
+        elapsed=max(0.,captured-previous.captured)
+        contextual=getattr(getattr(self.policy,"choice_head",None),"version",1)==2
+        if (contextual and previous.zone==zone and previous.screen in PANEL_SCREENS and scene.screen in ("hideout","town","field")
+                and scene.inventory_closed and not _in_forbidden_ui(scene.signals)):
+            if self._panel_idle is not None and self._panel_idle>2.8:
+                self._unproductive_panels.add((zone,previous.screen))
+            return min(0.,score),"control_restored"
         observed=set(scene.signals)
         before=set(previous.signals)
         facts=set()
@@ -825,9 +838,14 @@ class ScoreRun:
         facts={(zone,fact) for fact in facts}
         if facts-self._panel_facts:
             self._panel_facts.update(facts)
+            self._unproductive_panels.discard((zone,scene.screen))
             self._panel_idle=None
             return score,"verified_change"
-        elapsed=max(0.,captured-previous.captured)
+        if (contextual and previous.zone==zone and previous.screen not in PANEL_SCREENS and previous.observed_target
+                and PANELS.get(previous.observed_target[0])==scene.screen
+                and (zone,scene.screen) in self._unproductive_panels):
+            self._panel_idle=0.
+            return min(-elapsed,score),"repeated_visit"
         self._panel_idle=0. if self._panel_idle is None else self._panel_idle+elapsed
         stalled=self._panel_idle
         if stalled>2.8:

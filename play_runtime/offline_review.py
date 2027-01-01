@@ -95,7 +95,8 @@ def valid_pass(root,report):
             from .vision_score_scene import ACTION_DIM,STATE_DIM,pure_action_groups
             checkpoint=folder/item["run"]/"candidate"
             loaded=ScorePolicy(checkpoint,STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)
-            if loaded.choice_head is None:
+            version=plan.get("context_version",1)
+            if type(version) is not int or loaded.choice_head is None or loaded.choice_head.version!=version:
                 return False
             verify_sources(directory,plan["checksums"],_reserved_sessions(directory,plan))
         held={"held/"+receipt["step"]+"/"+receipt["request_id"]
@@ -684,7 +685,8 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
                 examples=[(x,m,r["labels"],r["index"],credit[r["key"]]) for r,x,m,_ in training if r["key"] in credit]
                 outcomes,comparisons=_extra_results(directory,plan,cancel)
                 candidate.begin_guided_replay()
-                candidate.set_choice_head(ChoiceHead.learn(examples,outcomes,comparisons,cancel))
+                candidate.set_choice_head(ChoiceHead.learn(examples,outcomes,comparisons,cancel,
+                                                          version=plan.get("context_version",1)))
             candidate.save()
             digest=candidate.last_saved_sha256
             model=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)

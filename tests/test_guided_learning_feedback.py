@@ -2,6 +2,33 @@ import numpy as np
 import pytest
 
 
+@pytest.mark.parametrize("label,panel",[("device","atlas"),("waypoint","waypoint"),("stash","stash")])
+def test_ending_stall_is_not_punished_and_same_failed_trip_has_a_measured_cost(tmp_path,label,panel):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Option
+    run=ScoreRun(tmp_path)
+    run.policy.choice_head=SimpleNamespace(version=2)
+    old=SimpleNamespace(zone="zone",screen=panel,signals=(),action=Option("wait"),observed_target=None,
+                        captured=10.,transfer_points=())
+    try:
+        for i in range(6):
+            old.captured=10.+i
+            run._panel_result(old,Scene(panel),"zone",old.captured+1.,1.,False)
+        old.captured=16.
+        assert run._panel_result(old,Scene("hideout",inventory_closed=True),"zone",17.,-.5,False)[0]==-.5
+        old.screen="hideout"
+        old.observed_target=(label,185,165)
+        old.captured=17.
+        loss=run._panel_result(old,Scene(panel),"zone",17.75,0.,False)[0]
+        assert loss==pytest.approx(-.75)
+        run.book.cycles+=1
+        assert run._panel_result(old,Scene(panel),"zone",17.75,1.2,False)[0]==1.2
+    finally:
+        run.policy.choice_head=None
+        run.close()
+
+
 def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monkeypatch):
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import Scene

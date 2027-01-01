@@ -32,10 +32,25 @@ def _kind_codes(labels, actions):
     return np.column_stack((tags, controls))
 
 
-def _features(labels, actions):
+def _features(labels, actions, version):
     codes = _kind_codes(labels, actions)
     xy = np.asarray(actions[:, 21:23], np.float64)
-    return codes, _spatial(codes, xy)
+    shared=codes.copy()
+    if version==2:
+        from .vision_score_scene import PURE_TYPES
+        shared[:,len(_names())+len(PURE_TYPES):]=0.
+    return codes, _spatial(shared, xy)
+
+
+def _context_view(state,version):
+    pixels=state[...,:_VIEW]
+    if version==1:
+        return pixels
+    pixels=pixels.copy()
+    view=pixels.reshape(pixels.shape[:-1]+(14,24,3))
+    h,w=view.shape[-3:-1]
+    view[...,int(.40*h):int(np.ceil(.86*h)),:int(np.ceil(.40*w)),:]=-.5
+    return pixels
 
 
 def _spatial(codes, xy):
@@ -106,9 +121,10 @@ class ChoiceHead:
     domains: np.ndarray
     width: float
     scale: float
+    version: int=1
 
     def packed(self):
-        return np.concatenate(([1., len(self.anchors), self.width, self.scale], _schema(),
+        return np.concatenate(([self.version, len(self.anchors), self.width, self.scale], _schema(),
                                self.domains, self.value, self.marker, self.anchors.ravel(),
                                self.response.ravel())).astype(np.float64)
 
@@ -116,7 +132,7 @@ class ChoiceHead:
     def unpack(cls, values):
         values = np.asarray(values)
         if (values.ndim != 1 or values.size < 44 or not np.isfinite(values).all()
-                or values[0] != 1 or not np.array_equal(values[4:36], _schema())):
+                or values[0] not in (1,2) or not np.array_equal(values[4:36], _schema())):
             raise ValueError("invalid choice schema")
         n, width, scale = values[1:4]
         if not (1 <= n <= _MAX_EXAMPLES and int(n)==n and 0. < width and 0. < scale):
@@ -132,7 +148,7 @@ class ChoiceHead:
         return cls(values[44:marker].copy(), values[marker:anchors].copy(),
                    values[anchors:response].reshape(n,_VIEW).astype(np.float32),
                    values[response:].reshape(n,codes).copy(), values[36:44].copy(),
-                   float(width), float(scale))
+                   float(width), float(scale),int(values[0]))
 
     def supports(self, state):
         s = np.asarray(state)
@@ -146,7 +162,7 @@ class ChoiceHead:
                                            if zone in PANEL_DOMAINS)
 
     def _base(self, actions, labels):
-        codes, geometry = _features(labels, actions)
+        codes, geometry = _features(labels, actions,self.version)
         _, group = np.unique(codes, axis=0, return_inverse=True)
         utility = geometry @ self.value
         local = _marker_features(actions) @ self.marker
@@ -159,7 +175,7 @@ class ChoiceHead:
 
     def logits(self, state, actions, labels):
         codes, base = self._base(actions, labels)
-        distance = np.square(self.anchors - state[:_VIEW]).sum(axis=1)
+        distance = np.square(self.anchors - _context_view(state,self.version)).sum(axis=1)
         kernel = np.exp(-distance / self.width**2)
         scores = (base + codes @ (kernel @ self.response)) * self.scale
         if not np.isfinite(scores).all():
@@ -178,7 +194,7 @@ class ChoiceHead:
             if not matches[key]:
                 continue
             frames,returns=zip(*matches[key])
-            diff=np.stack(frames)-state[:_VIEW]
+            diff=_context_view(np.stack(frames),self.version)-_context_view(state,self.version)
             squared=np.einsum("ij,ij->i",diff,diff)
             support=np.square(np.maximum(0.,1.-squared/self.width**2))
             scores[i]=(scores[i]+scale*(support @ returns))/(1.+support.sum())
@@ -190,7 +206,7 @@ class ChoiceHead:
         for i, (state, actions, labels, chosen, reward) in enumerate(examples):
             if cancel.is_set():
                 raise InterruptedError
-            distances[i] = np.linalg.norm(self.anchors - state[:_VIEW], axis=1)
+            distances[i] = np.linalg.norm(self.anchors - _context_view(state,self.version), axis=1)
             codes, scores = self._base(actions, labels)
             rivals = np.flatnonzero(np.any(codes != codes[chosen], axis=1))
             if rivals.size:
@@ -215,7 +231,9 @@ class ChoiceHead:
                 break
 
     @classmethod
-    def learn(cls, examples, outcomes, comparisons, cancel):
+    def learn(cls, examples, outcomes, comparisons, cancel, *, version=1):
+        if type(version) is not int or version not in (1,2):
+            raise ValueError("unsupported context model")
         if cancel.is_set():
             raise InterruptedError
         if not 0 < len(examples) <= _MAX_EXAMPLES:
@@ -227,8 +245,8 @@ class ChoiceHead:
                     or not np.isfinite(reward) or not reward > 0):
                 raise ValueError("unverified example")
             domains = np.maximum(domains, state[_ZONE])
-            views.append(state[:_VIEW])
-            features.append(_features(labels, actions)[1][index])
+            views.append(_context_view(state,version))
+            features.append(_features(labels, actions,version)[1][index])
             rewards.append(reward)
             markers.append((actions, labels, index, reward))
         for label, observed, reward in outcomes:
@@ -250,7 +268,7 @@ class ChoiceHead:
         value = matrix.T @ np.linalg.solve(matrix @ matrix.T + .01*np.eye(len(matrix)), rewards)
         anchors = np.stack(views)
         weights = np.zeros((len(anchors), len(_names()) + 21))
-        head = cls(value, _fit_markers(markers, cancel), anchors, weights, domains, 1., 1.)
+        head = cls(value, _fit_markers(markers, cancel), anchors, weights, domains, 1., 1.,version)
         head._fit_context(examples, cancel)
         pairs = [(head.logits(s, a, l), i, r) for s, a, l, i, r in examples]
         head.scale = _fit_scale(pairs, cancel)
