@@ -1651,7 +1651,7 @@ def verified_stash_caption(reader,frame,point):
                 return False
     for left, right in ((43,86),(34,22)):
         box = max(0,x-left),y-14,min(960,x+right),y+13
-        for scale in (2.,4.,5.,7.):
+        for scale in range(2,8):
             words = reader.region(frame,box,scale)
             if any("x" not in r or "y" not in r for r in words):
                 return False

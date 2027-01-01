@@ -77,7 +77,7 @@ def device_caption(reader,frame,point):
     x,y = point
     for radius in (22,34):
         box = x-radius,y-11,x+radius,y+11
-        for scale in (2.,4.,5.):
+        for scale in range(2,6):
             rows = reader.region(frame,box,scale)
             words = [r for r in rows if abs(box[1]+r["y"]+r["h"]/2-y)<=6]
             if "".join("".join(r["text"].split()) for r in words) != "지도장치":

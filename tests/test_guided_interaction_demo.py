@@ -229,6 +229,22 @@ def test_native_center_is_stable_and_one_ocr_vote_is_never_enough():
     assert not s.verified_stash_caption(reader,frame,(300,200))
 
 
+@pytest.mark.parametrize("readable",[3.,6.])
+def test_intermediate_ocr_scale_keeps_both_independent_prefix_checks(readable):
+    from play_runtime import vision_score_scene as s
+    frame=np.zeros((576,960,3),np.uint8)
+    reader=Mock(frame=frame,original=frame)
+    def rows(_,box,scale):
+        if scale!=readable:
+            return []
+        return [dict(text="보관함",x=290-box[0],y=10,w=20,h=8)]
+    reader.region.side_effect=rows
+    assert s.verified_stash_caption(reader,frame,(300,200))
+    reader.region.side_effect=lambda f,b,z:rows(f,b,z) if b[2]-b[0]>100 else [
+        dict(text="길드 보관함",x=10,y=10,w=40,h=8)]
+    assert not s.verified_stash_caption(reader,frame,(300,200))
+
+
 def test_stash_owner_requires_native_headers_at_the_paired_panels(monkeypatch):
     import ui_header_detector as headers
     from play_runtime import guide_demonstrations as guide
