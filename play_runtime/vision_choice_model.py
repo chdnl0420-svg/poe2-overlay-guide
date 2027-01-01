@@ -140,6 +140,11 @@ class ChoiceHead:
             raise ValueError("invalid state")
         return bool(self.domains @ s[_ZONE] > 0.)
 
+    def tracks(self,state):
+        from .vision_score_scene import _PURE_ZONE_KINDS
+        return self.supports(state) or any(state[_ZONE][i] for i,zone in enumerate(_PURE_ZONE_KINDS)
+                                           if zone in ("stash","atlas","atlas_tree","vendor"))
+
     def _base(self, actions, labels):
         codes, geometry = _features(labels, actions)
         _, group = np.unique(codes, axis=0, return_inverse=True)
@@ -148,8 +153,8 @@ class ChoiceHead:
         scores = np.empty(len(actions), np.float64)
         for key in np.unique(group):
             mask = group == key
-            diff = local[mask] - local[mask].max()
-            scores[mask] = utility[mask].mean() + diff - np.log(np.exp(diff).sum())
+            diff = (local[mask] - local[mask].max()) * self.scale
+            scores[mask] = utility[mask].mean() + (diff - np.log(np.exp(diff).sum())) / self.scale
         return codes, scores
 
     def logits(self, state, actions, labels):
@@ -161,7 +166,7 @@ class ChoiceHead:
             raise ValueError("invalid observed scores")
         return scores
 
-    def condition(self, scores, state, actions, labels, observations):
+    def condition(self, scores, state, actions, labels, observations, scale):
         keys=[(name,option[:27].tobytes()) for name,option in zip(labels,actions)]
         matches={key:[] for key in keys}
         zone=state[_ZONE].tobytes()
@@ -176,7 +181,7 @@ class ChoiceHead:
             diff=np.stack(frames)-state[:_VIEW]
             squared=np.einsum("ij,ij->i",diff,diff)
             support=np.square(np.maximum(0.,1.-squared/self.width**2))
-            scores[i]=(scores[i]+self.scale*(support @ returns))/(1.+support.sum())
+            scores[i]=(scores[i]+scale*(support @ returns))/(1.+support.sum())
 
     def _fit_context(self, examples, cancel):
         count = len(self.anchors)

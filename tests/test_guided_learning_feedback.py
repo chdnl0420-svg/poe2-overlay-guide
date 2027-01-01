@@ -2,6 +2,68 @@ import numpy as np
 import pytest
 
 
+def test_panel_reward_requires_real_new_progress_not_an_idle_or_repeated_view(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path)
+    frame=np.full((576,960,3),55,np.uint8)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(1.8,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run.policy.choose=lambda x,m:0
+    run._queue_audit=lambda *args:None
+    def step(t,screen,signals):
+        scene=Scene(screen,signals=signals,frame=frame)
+        pick=run.offer(frame,scene=scene,zone="HideoutA:1",kind="hideout",bound={},captured=t)
+        run.ack(pick,True,t+.01)
+        return run.last_rewards.get("reward_net",0)
+    try:
+        for t in range(1,8):
+            score=step(t,"stash",("inventory_only",))
+            assert score<=0
+        assert score < -1.
+        unchanged=step(8,"atlas",("atlas",))
+        assert unchanged<=0
+        selection=("atlas","selected","slot_empty")
+        assert step(9,"atlas",selection)>0
+        assert step(10,"atlas",selection)<=0
+        assert step(11,"stash",("inventory_only",))<=0
+        assert step(12,"atlas",("atlas",))<=0
+        assert step(13,"atlas",selection)<=0
+        for t in range(14,22,2):
+            assert step(t,"hideout",())<=0
+            assert step(t+1,"stash",("personal",))<=0
+        assert score<0 and run.last_rewards["reward_net"]<0
+    finally:
+        run.close()
+
+
+def test_panel_credit_survives_zone_return_and_requires_a_new_verified_fact(tmp_path):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene,Option
+    run=ScoreRun(tmp_path)
+    point=(750,350)
+    old=SimpleNamespace(screen="atlas",signals=("atlas",),action=Option("hover",point=point,label="unread"),
+                        observed_target=None,captured=1.,transfer_points=(point,))
+    selected=Scene("atlas",signals=("atlas","selected","slot_empty"))
+    identified=Scene("atlas",signals=("atlas",),transfer_points=(point,))
+    def outcome(zone,after):
+        return run._panel_result(old,after,zone,2.,2.,False)[0]
+    try:
+        assert outcome("one",selected)==2.
+        assert outcome("two",selected)==2.
+        assert outcome("one",selected)<=0
+        assert outcome("one",identified)<=0
+        old.transfer_points=()
+        assert outcome("one",identified)==2.
+        assert outcome("one",identified)<=0
+        run.book.cycles+=1
+        assert outcome("one",selected)==2.
+    finally:
+        run.close()
+
+
 def test_reliable_online_feedback_accumulates_and_can_reverse_after_area_change(tmp_path):
     from play_runtime.vision_score_policy import ScorePolicy
     policy=ScorePolicy(tmp_path,5,2,seed=11,hidden_dim=8)

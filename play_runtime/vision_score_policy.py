@@ -567,16 +567,28 @@ class ScorePolicy:
         self._saved_updates = -1
 
     def choice_distribution(self, state, actions, labels):
-        if self.choice_head is None or not self.choice_head.supports(state):
+        if self.choice_head is None or not self.choice_head.tracks(state):
             return self.probabilities(state, actions)
         m = _matrix(actions, self.action_dim)
-        score = self.choice_head.logits(state, m, labels)
-        if self.choice_anchor is None:
-            raise ValueError("missing online anchor")
-        hidden = self._hidden(_matrix([state], self.state_dim), self.encoder)
-        score += m @ (hidden @ (self.weights-self.choice_anchor))[0] / .24
+        if self.choice_head.supports(state):
+            score = self.choice_head.logits(state, m, labels)
+            if self.choice_anchor is None:
+                raise ValueError("missing online anchor")
+            hidden = self._hidden(_matrix([state], self.state_dim), self.encoder)
+            score += m @ (hidden @ (self.weights-self.choice_anchor))[0] / .24
+            scale=self.choice_head.scale
+        else:
+            base=self.probabilities(state,actions)
+            if not self.observations:
+                return base
+            if len(labels)!=len(m):
+                raise ValueError("missing online labels")
+            scale=1./.24
+            q=self.values(state,actions)
+            score=np.log(np.maximum(base.astype(np.float64),np.finfo(np.float64).tiny))
+            score+=scale*q.max()-score.max()
         if self.observations:
-            self.choice_head.condition(score,state,m,labels,self.observations)
+            self.choice_head.condition(score,state,m,labels,self.observations,scale)
         probabilities = np.exp(score - score.max())
         return probabilities / probabilities.sum()
 
@@ -617,7 +629,7 @@ class ScorePolicy:
         return probabilities / probabilities.sum(dtype=np.float64)
 
     def choose(self, state, actions, advantage=None, context_weight=0., *, labels=None):
-        if labels is None and self.choice_head is not None and self.choice_head.supports(state):
+        if labels is None and self.choice_head is not None and self.choice_head.tracks(state):
             raise ValueError("observed choice labels required")
         p = (self.choice_distribution(state, actions, labels) if labels is not None else
              self.probabilities(state, actions, advantage, context_weight))
@@ -707,7 +719,7 @@ class ScorePolicy:
             nx = _matrix([next_state], self.state_dim)[0]
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
-        if online and self.choice_head is not None and self.choice_head.supports(x):
+        if online and self.choice_head is not None and self.choice_head.tracks(x):
             self.observations.append((x.copy(),a.copy(),label,transition[2]))
         if online and (self.pretrained or self.updates >= 100):
             if not self._anchored_frozen:

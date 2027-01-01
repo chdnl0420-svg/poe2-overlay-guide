@@ -68,6 +68,33 @@ def test_same_pixels_learn_different_outcomes_without_priority_or_order_bias(tmp
                                    restored.probabilities(field,options))
 
 
+def test_unseen_panel_can_adapt_without_changing_other_domains(tmp_path):
+    from play_runtime.vision_choice_model import ChoiceHead
+    p=ScorePolicy(tmp_path,1440,256,seed=42)
+    x,m=fixture_choices()
+    p.set_choice_head(ChoiceHead.learn([(x,m,["","ring","device"],2,1.)],[],[],Event()))
+    other=encode_visual_state(np.zeros((576,960,3),np.uint8),zone_kind="stash")
+    labels=["","close"]
+    choices=m[:2]
+    p.pretrained=True
+    initial=p.choice_distribution(other,choices,labels)
+    for _ in range(6):
+        p.update(other,m[0],-1.,other,choices,online=True)
+    assert p.choice_distribution(other,choices,labels)[0]<initial[0]/2
+    assert p.choice_distribution(x,m,["","ring","device"]).argmax()==2
+
+
+def test_identical_extra_candidates_do_not_reduce_the_learned_class_mass(tmp_path):
+    from play_runtime.vision_choice_model import ChoiceHead
+    x,m=fixture_choices()
+    p=ScorePolicy(tmp_path,1440,256,seed=3)
+    p.set_choice_head(ChoiceHead.learn([(x,m,["","ring","device"],2,1.)],[],[],Event()))
+    single=p.choice_distribution(x,m,["","unread","close"])
+    duplicate=p.choice_distribution(x,m[[0,1,1,2]],["","unread","unread","close"])
+    assert single[1]==pytest.approx(duplicate[1]+duplicate[2],rel=1.e-7)
+    np.testing.assert_allclose(single[[0,2]],duplicate[[0,3]])
+
+
 def test_counterexample_only_teaches_from_the_measured_outcome():
     from play_runtime.vision_choice_model import ChoiceHead
     state,options=fixture_choices()

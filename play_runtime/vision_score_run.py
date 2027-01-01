@@ -163,6 +163,7 @@ class Offer:
     blocked_dir: tuple | None = None
     observed_target: tuple | None = None
     landmarks: tuple = ()
+    transfer_points: tuple = ()
 
 
 def _fallback_encode_96(frame):
@@ -285,6 +286,9 @@ class ScoreRun:
         self._repeat_streak = 0
         self._stagnant_since = None
         self._stagnant_sig = None
+        self._panel_context=None
+        self._panel_facts=set()
+        self._panel_idle=None
         self._prev_zone_tick_at = 0.0
         self._last_boss_seen = -100.0
         self._next_banner_check = 0.0
@@ -777,6 +781,44 @@ class ScoreRun:
             return 0.0
         return max(0.0, float(captured - self._stagnant_since))
 
+    def _panel_result(self,previous,scene,zone,captured,score,supplied):
+        context=(zone,self.book.cycles)
+        if context!=self._panel_context:
+            if self._panel_context is None or self._panel_context[1]!=self.book.cycles:
+                self._panel_facts.clear()
+            self._panel_context=context
+            self._panel_idle=None
+        panels=("atlas","stash","vendor","atlas_tree")
+        if supplied or (previous.screen not in panels and scene.screen not in panels):
+            self._panel_idle=None
+            return score,""
+        observed=set(scene.signals)
+        before=set(previous.signals)
+        facts=set()
+        if (previous.screen=="hideout" and previous.observed_target and score>0
+                and PANELS.get(previous.observed_target[0])==scene.screen):
+            facts.add(("entry",scene.screen))
+        if previous.screen==scene.screen=="atlas" and {"atlas","selected","slot_empty"}<=observed and "selected" not in before:
+            facts.add("selection")
+        if (previous.screen==scene.screen=="atlas" and previous.action.kind=="transfer"
+                and {"atlas","selected","occupied"}<=observed and "slot_empty" in before):
+            facts.add("insertion")
+        if (scene.transfer_points and previous.action.point in scene.transfer_points
+                and previous.action.point not in previous.transfer_points):
+            facts.add(("identified",scene.screen))
+        facts={(zone,fact) for fact in facts}
+        if facts-self._panel_facts:
+            self._panel_facts.update(facts)
+            self._panel_idle=None
+            return score,"verified_change"
+        elapsed=max(0.,captured-previous.captured)
+        self._panel_idle=0. if self._panel_idle is None else self._panel_idle+elapsed
+        stalled=self._panel_idle
+        if stalled>2.8:
+            start=max(2.8,stalled-elapsed)
+            return min(score,-(stalled**2-start**2)/(2.*2.8)),"stalled"
+        return min(0.,score),"no_new_evidence"
+
     def mark_dead_portal_from_log(self, zone):
         if zone and zone == self.book.unfinished and zone not in self.book.cleared:
             self.book.portals.add(zone)
@@ -991,6 +1033,8 @@ class ScoreRun:
             need_waystone_supply=cur_need_supply,
         )
         vectors = pure_features(frame, choices, prev_frame=self._prev_frame)
+        if previous and (previous.screen!=scene.screen or previous.zone!=zone):
+            self._stagnant_sig=None
         stalled_sec = self._update_stagnation_clock(frame, captured)
         if previous is not None:
             terminal = bool(deaths_n or (previous.zone and zone and previous.zone != zone))
@@ -1051,6 +1095,9 @@ class ScoreRun:
                 if (previous.screen in PANELS.values() and previous.action.kind=="click"
                         and previous.action.label=="close" and scene.screen=="hideout"):
                     rn_score = min(0.,rn_score)
+            panel_evidence=""
+            if valid_score and not terminal and previous.zone==zone:
+                rn_score,panel_evidence=self._panel_result(previous,scene,zone,captured,rn_score,supply_received)
             self.rewards.clear()
             credited = sum(value for _,value in delayed)
             self.rewards["reward_net"] = round(float(rn_score)+credited, 4) if valid_score else 0.0
@@ -1121,6 +1168,7 @@ class ScoreRun:
                 self.last_rewards,
                 reason=conflict,
                 predicted_reward=raw_prediction,
+                panel_evidence=panel_evidence,
                 approach_deferred=deferred,
                 delayed_observation=resolving_late,
                 approach_credit=[(move.captured,round(value,6)) for move,value in delayed],
@@ -1186,6 +1234,7 @@ class ScoreRun:
             next(((target.name, *target.point) for target in scene.targets
                   if target.point == action.point and target.name == action.label), None),
             landmarks,
+            transfer_points=tuple(scene.transfer_points),
         )
         return self.proposal
 
