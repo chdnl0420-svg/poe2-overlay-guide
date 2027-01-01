@@ -3173,8 +3173,14 @@ def _maybe_refresh_healthy_hud_diag(
         return float(last_refresh_mono)
 
 
-def _score_file_snapshot(root_path):
-    score_path = root_path / "score_rl" / "score_policy_v1.npz"
+def _score_file_snapshot(root_path, *, selected=None):
+    if selected is None and (root_path/"offline_review.json").exists():
+        from .offline_review import reviewed_policy
+        try:
+            selected = reviewed_policy(root_path)
+        except (ValueError, OSError):
+            return None
+    score_path = selected or root_path / "score_rl" / "score_policy_v1.npz"
     reward_ai = root_path / "reward_ai" / "reward_net_v1.npz"
     reward_sc = root_path / "score_rl" / "reward_net_v1.npz"
     reward_path = reward_ai if reward_ai.is_file() else reward_sc
@@ -3182,6 +3188,8 @@ def _score_file_snapshot(root_path):
     for idx, path in enumerate((score_path, reward_path)):
         try:
             if not path.is_file():
+                if idx == 0 and selected is not None:
+                    return None
                 if idx == 0:
                     items.append((0, 0, 0, hashlib.sha256(b"pure_score_run_v1").hexdigest()))
                 else:
@@ -4474,6 +4482,15 @@ def _play(
 
     root_path = Path(root)
     folder = files[0].parent if files else (root_path.parent / "vision-policy")
+    selected_policy = None
+    if not preview and (root_path/"offline_review.json").exists():
+        from .offline_review import reviewed_policy
+        try:
+            selected_policy = reviewed_policy(root_path)
+        except (ValueError, OSError) as exc:
+            raise _Stop("검증 자료가 변경되었습니다.",code="model_changed",category="guard") from exc
+        if not selected_policy or not expected_snapshot or _score_file_snapshot(root_path,selected=selected_policy)!=expected_snapshot:
+            raise _Stop("검증된 정책을 확인할 수 없습니다.",code="model_changed",category="guard")
     diag = getattr(_current_diag, "value", None)
     if diag is None:
         diag = _SessionDiag(root_path, preview=preview, practice=practice)
@@ -4716,8 +4733,11 @@ def _play(
         if expected_bindings is not None and not preview:
             nonlocal expected_snapshot
             if expected_snapshot is not None:
-                cur_snap = _score_file_snapshot(root_path)
+                cur_snap = (_score_file_snapshot(root_path,selected=selected_policy) if selected_policy
+                            else _score_file_snapshot(root_path))
                 if cur_snap != expected_snapshot:
+                    if selected_policy:
+                        raise _Stop("검증된 모델 파일이 변경되었습니다.",code="model_changed",category="guard")
                     cur_pol = cur_snap[0] if isinstance(cur_snap, tuple) and cur_snap else None
                     exp_pol = expected_snapshot[0] if isinstance(expected_snapshot, tuple) and expected_snapshot else None
                     pol_obj = getattr(score_run, "policy", None) if score_run is not None else None
@@ -5225,7 +5245,11 @@ def _play(
         score_run = None
         if pure_vision_ai:
             from .vision_score_run import ScoreRun
-            score_run = ScoreRun(root_path, predictor, diag.session_id)
+            if selected_policy:
+                score_run = ScoreRun(root_path, predictor, diag.session_id,
+                                     reviewed=(selected_policy,expected_snapshot[0][3]))
+            else:
+                score_run = ScoreRun(root_path, predictor, diag.session_id)
             stack.callback(score_run.close)
             diag.pure_vision_ai = False
             diag.score_snapshot = score_run.snapshot()

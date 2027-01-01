@@ -1,0 +1,164 @@
+from threading import Event
+
+import numpy as np
+import pytest
+
+from play_runtime.vision_score_scene import Option,pure_features,encode_visual_state,pure_action_groups
+from play_runtime.vision_score_policy import ScorePolicy
+
+
+def fixture_choices():
+    frame=np.full((576,960,3),60,np.uint8)
+    opts=[Option("wait"),Option("click",point=(440,180),label="first"),Option("click",point=(440,180),label="other")]
+    return encode_visual_state(frame,zone_kind="hideout"),pure_features(frame,opts)
+
+
+def test_same_pixels_learn_different_outcomes_without_priority_or_order_bias(tmp_path):
+    from play_runtime.vision_choice_model import ChoiceHead
+    state,options=fixture_choices()
+    assert np.array_equal(options[1],options[2])
+    stop=Event()
+    labels=["","device","ring"]
+    for target in (1,2):
+        rows=[(state,options,labels,target,1.2)]
+        head=ChoiceHead.learn(rows,[],[],stop)
+        policy=ScorePolicy(tmp_path/str(target),1440,256,group_by=pure_action_groups,seed=65)
+        policy.set_choice_head(head)
+        original=policy.choice_distribution(state,options,labels)
+        assert np.isfinite(original).all() and original.sum()==pytest.approx(1.)
+        assert original.argmax()==target
+        flip=policy.choice_distribution(state,options,["","ring","device"])
+        np.testing.assert_allclose(original,flip[[0,2,1]])
+        policy.save()
+        restored=ScorePolicy(tmp_path/str(target),1440,256,group_by=pure_action_groups,seed=65)
+        np.testing.assert_allclose(original,restored.choice_distribution(state,options,labels))
+        with pytest.raises(ValueError):
+            restored.choose(state,options)
+        field=encode_visual_state(np.zeros((576,960,3),np.uint8),zone_kind="field")
+        np.testing.assert_allclose(restored.choice_distribution(field,options,labels),
+                                   restored.probabilities(field,options))
+
+
+def test_counterexample_only_teaches_from_the_measured_outcome():
+    from play_runtime.vision_choice_model import ChoiceHead
+    state,options=fixture_choices()
+    zero=np.zeros_like(options[1])
+    zero[2]=1.
+    near=zero.copy()
+    far=zero.copy()
+    far[21]=-.7
+    for label in ("device","stash"):
+        for target,wrong in [(near,far),(far,near)]:
+            head=ChoiceHead.learn([(state,np.stack((options[0],target)),["",label],1,1.)],
+                                  [(label,wrong[21:23],-1.)],[],Event())
+            def score_for(point):
+                logits=head.logits(state,np.stack((options[0],point)),["",label])
+                return logits[1]-logits[0]
+            assert score_for(target)>score_for(wrong)
+
+
+def test_invalid_or_canceled_choice_learning_cannot_generate_policy():
+    from play_runtime.vision_choice_model import ChoiceHead
+    state,options=fixture_choices()
+    stop=Event()
+    with pytest.raises(ValueError):
+        ChoiceHead.learn([(state,options,["","stash"],1,2.)],[],[],stop)
+    stop.set()
+    with pytest.raises(InterruptedError):
+        ChoiceHead.learn([(state,options,["","device","ring"],1,1.)],[],[],stop)
+
+
+def test_legacy_transfer_requires_two_outcomes_and_uninterrupted_identity():
+    from tools.reviewed_outcomes import verify_insertion
+    from copy import deepcopy
+    def sample(t,action,tags):
+        return dict(event="decision",source="score_policy",screen="atlas",session="test",
+                    instance="HideoutA:1",action=action,ack=True,visual=str(t),captured=t,t=t+.1,capture_to_ack_ms=100,
+                    signals=["selected","atlas",*tags],reason="")
+    rows=[sample(1,"transfer/stone",[]),sample(2,"wait",["occupied"]),
+          sample(2.6,"hover/unread",["occupied","inserted"])]
+    assert verify_insertion(rows)
+    before_ack=deepcopy(rows)
+    before_ack[0].update(t=1.8,capture_to_ack_ms=800)
+    before_ack[1].update(captured=1.2,t=1.9,capture_to_ack_ms=700)
+    assert not verify_insertion(before_ack)
+    missing=deepcopy(rows)
+    missing[0].pop("capture_to_ack_ms")
+    assert not verify_insertion(missing)
+    for i,change in ((0,dict(ack=False)),(1,dict(action="click/close")),(2,dict(session="other")),
+                     (1,dict(instance="HideoutA:2")),(2,dict(captured=5.)),
+                     (2,dict(signals=["occupied"])),(2,dict(visual=rows[1]["visual"]))):
+        damaged=deepcopy(rows)
+        damaged[i].update(change)
+        assert not verify_insertion(damaged)
+
+
+def test_archived_markers_teach_appearance_only_never_enable_a_click_or_alter_role_values():
+    from play_runtime.vision_choice_model import ChoiceHead
+    from play_runtime.vision_score_scene import Scene,Target,guided_options,inventory_boundary
+    state,options=fixture_choices()
+    example=(state,options,["","device","ring"],1,1.)
+    points=((395,168),(609,191))
+    image=np.full((576,960,3),65,np.uint8)
+    image[186:196,604:614]=185
+    actions=pure_features(image,[Option("click",label="node",point=pt) for pt in points])
+    extra=(actions,["node"]*2,1,1.5)
+    plain=ChoiceHead.learn([example],[],[],Event())
+    trained=ChoiceHead.learn([example],[],[extra],Event())
+    np.testing.assert_array_equal(trained.value,plain.value)
+    assert not np.array_equal(trained.marker,plain.marker)
+    view=Scene("atlas",tuple(Target("node",pt)for pt in points),frame=image,
+               inventory_left=inventory_boundary(960,576))
+    offered=guided_options(view,())
+    assert points[1] not in [x.point for x in offered]
+
+
+def test_verified_run_reads_approved_weights_and_only_updates_a_separate_copy(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_choice_model import ChoiceHead
+    import hashlib
+    source=tmp_path/"trial"
+    model=ScorePolicy(source,1440,256,seed=32)
+    x,m=fixture_choices()
+    labels=["","ring","device"]
+    model.set_choice_head(ChoiceHead.learn([(x,m,labels,2,1.)],[],[],Event()))
+    model.save()
+    old=model.path.read_bytes()
+    sig=hashlib.sha256(old).hexdigest()
+    live=tmp_path/"training"/"score_rl"
+    live.mkdir(parents=True)
+    initial=live/model.path.name
+    initial.write_bytes(b"protected")
+    copy=ScoreRun.reviewed_copy(live,model.path,sig)
+    assert copy.choice_distribution(x,m,labels).argmax()==2
+    copy.update(x,m[2],1.,None,None,online=True)
+    copy.save()
+    assert copy.path.is_file() and copy.path not in (model.path,initial)
+    assert initial.read_bytes()==b"protected" and model.path.read_bytes()==old
+    with pytest.raises(ValueError):
+        ScoreRun.reviewed_copy(live,model.path,"0"*64)
+
+
+def test_supplementary_proof_detects_replacement_or_untrusted_path(tmp_path):
+    import json
+    import hashlib
+    from tools.reviewed_outcomes import verify_sources
+    path=tmp_path/"evidence"
+    path.mkdir()
+    entry=dict(basis="observed_change",archive="historical.npz",session="source",split="training",row=1,index=1)
+    checks={}
+    for f in ("historical.npz","decisions.jsonl"):
+        (path/f).write_bytes(b"profile")
+        checks[f]=hashlib.sha256(b"profile").hexdigest()
+    idx=path/"sources.json"
+    def metadata():
+        idx.write_text(json.dumps(dict(schema=1,sources=[entry],checksums=checks)))
+        return {"sources.json":hashlib.sha256(idx.read_bytes()).hexdigest()}
+    approved=metadata()
+    verify_sources(tmp_path,approved)
+    (path/"historical.npz").write_bytes(b"other")
+    with pytest.raises(ValueError):
+        verify_sources(tmp_path,approved)
+    entry["archive"]="../historical.npz"
+    with pytest.raises(ValueError):
+        verify_sources(tmp_path,metadata())

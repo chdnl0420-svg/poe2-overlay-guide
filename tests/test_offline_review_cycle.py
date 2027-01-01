@@ -210,11 +210,17 @@ def test_only_a_complete_reproducible_score_policy_can_pass_the_gate(tmp_path,mo
     result=review.run_cycle(root/"offline_reviews",review._identity(fp),["feedback-1"],attempt,Event())
     report=review.summary(result)
     assert review.valid_pass(root,report)
+    review.publish_status(root/"offline_review.json",report)
+    approved=review.reviewed_policy(root)
+    assert approved==(root/"offline_reviews"/report["identity"]/result["best"]["run"]/"candidate"/"score_policy_v1.npz")
+    assert approved.read_bytes()==b"policy"
     for field in ("identity","passed","verified_policy","verified_reward","archive_total"):
         assert not review.valid_pass(root,dict(report,**{field:None}))
     directory=root/"offline_reviews"/report["identity"]/result["best"]["run"]
     (directory/"result.json").write_bytes(b"{}")
     assert not review.valid_pass(root,report)
+    with pytest.raises(ValueError):
+        review.reviewed_policy(root)
 
 
 def test_different_supply_context_is_only_used_for_the_authenticated_training_episode(tmp_path):
@@ -316,6 +322,39 @@ def test_perfect_top_choice_but_repeated_wrong_input_never_unlocks_or_skips_next
     failed=run_cycle(tmp_path,"b"*64,["variable"],attempt,Event())
     assert failed["stage"]=="needs_evidence" and not failed["activated"]
     assert summary(failed)["passed"]==1 and summary(failed)["remaining"]==1
+
+
+def test_supplemented_study_cannot_pass_from_an_earlier_unaugmented_policy(tmp_path):
+    from play_runtime.offline_review import run_cycle
+    methods=["baseline","feedback-1","observed-1"]
+    def trial(method,path):
+        return dict(tested=1,failed=["wrong"] if method=="observed-1" else [])
+    result=run_cycle(tmp_path,"3"*64,methods,trial,Event(),require_observed=True)
+    assert [v["method"] for v in result["attempts"]]==methods
+    assert result["stage"]=="needs_evidence" and result["best"]["method"]=="observed-1"
+    assert run_cycle(tmp_path,"3"*64,methods,trial,Event(),require_observed=True)==result
+
+
+def test_supplement_rejects_a_different_sample_from_a_held_session(tmp_path):
+    from play_runtime.offline_review import _reserved_sessions
+    from tools.reviewed_outcomes import reviewed_outcomes
+    import hashlib
+    plan=dict(controls="control.json",reviews=["study.json"],checksums={})
+    def add(name,record):
+        p=tmp_path/name
+        p.parent.mkdir(exist_ok=True,parents=True)
+        p.write_text(json.dumps(record))
+        plan["checksums"][p.name]=hashlib.sha256(p.read_bytes()).hexdigest()
+    add("control.json",{"baseline":{"records":[dict(session="frozen",sample="c")]}})
+    add("recordings/held/evidence.json",dict(request_id="held",series="series",session_id="original"))
+    add("study.json",dict(game=[1,2,3],episodes=[dict(split="validation",session_id="outer",
+        records=[dict(request_id="held",session="inner",sha256=plan["checksums"]["evidence.json"])])]))
+    record=dict(schema=1,sources=[dict(split="training",session="original",sample="new")])
+    add("evidence/sources.json",record)
+    blocked=_reserved_sessions(tmp_path,plan)
+    assert {"frozen","c","held","outer","inner","series","original"}<=blocked
+    with pytest.raises(ValueError,match="held out"):
+        reviewed_outcomes(tmp_path,plan["checksums"],blocked,Event())
 
 
 def test_verified_choice_training_tracks_outcomes_and_preserves_encoder(tmp_path):

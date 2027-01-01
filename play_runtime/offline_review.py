@@ -5,6 +5,7 @@ import re
 import shutil
 import time
 import uuid
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -38,12 +39,24 @@ def verify_request(directory,fingerprint):
 
 
 def _identity(fingerprint):
-    return hashlib.sha256(("guide-offline-v8/"+fingerprint).encode()).hexdigest()
+    return hashlib.sha256(("guide-offline-v10/"+fingerprint).encode()).hexdigest()
 
 
 def register_request(root,study,fingerprint):
     verify_request(root.parent/"guide_studies"/study,fingerprint)
     _write(root/"offline_reviews"/"request.json",dict(study=study,fingerprint=fingerprint))
+
+
+def reviewed_policy(root):
+    root=Path(root).absolute()
+    path=root/"offline_review.json"
+    if not path.exists():
+        return None
+    from tools.verified_guide_feedback import snapshot
+    report=json.loads(snapshot(path,2<<20))
+    if not isinstance(report,dict) or not valid_pass(root,report):
+        raise ValueError("no complete verified review")
+    return root/"offline_reviews"/report["identity"]/report["verified_run"]/"candidate"/"score_policy_v1.npz"
 
 
 def valid_pass(root,report):
@@ -74,6 +87,17 @@ def valid_pass(root,report):
             return False
         approved=reviewed_study(directory/source,plan["checksums"][source])
         baseline,controls=read_controls(directory,plan)
+        if "sources.json" in plan["checksums"]:
+            from tools.reviewed_outcomes import verify_sources
+            if item["method"]!="observed-"+str(plan["reviews"].index(source)+1):
+                return False
+            from .vision_score_policy import ScorePolicy
+            from .vision_score_scene import ACTION_DIM,STATE_DIM,pure_action_groups
+            checkpoint=folder/item["run"]/"candidate"
+            loaded=ScorePolicy(checkpoint,STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)
+            if loaded.choice_head is None:
+                return False
+            verify_sources(directory,plan["checksums"],_reserved_sessions(directory,plan))
         held={"held/"+receipt["step"]+"/"+receipt["request_id"]
               for episode in approved["episodes"] if episode["split"]=="validation"
               for receipt in episode["records"] if not receipt["step"].startswith("point_")}
@@ -88,7 +112,7 @@ def valid_pass(root,report):
                     and item["archive_passed"]==item["archive_total"]==len(controls)
                     and not item["failed"] and set(item["cases"])==required and item["tested"]==len(required)
                     and all(row["correct"] is True for row in item["cases"].values()))
-    except (KeyError,IndexError,AttributeError,TypeError,OSError,ValueError,RuntimeError):
+    except (KeyError,IndexError,AttributeError,TypeError,OSError,ValueError,RuntimeError,EOFError,zipfile.BadZipFile):
         return False
 
 
@@ -102,7 +126,9 @@ def evaluate(model,trials,cancel=None):
         options=case["options"]
         if tag in cases or not 0<=idx<len(options) or len(options)<2:
             raise ValueError("invalid evaluation case")
-        if hasattr(model,"observed_probabilities"):
+        if getattr(model,"choice_head",None) is not None:
+            p=np.asarray(model.choice_distribution(case["state"],options,case["labels"]))
+        elif hasattr(model,"observed_probabilities"):
             p=np.asarray(model.observed_probabilities(case["state"],options,case["labels"]))
         else:
             p=np.asarray(model.probabilities(case["state"],options))
@@ -137,7 +163,10 @@ def simulate_choices(model,trials,cancel):
         for _ in range(_REPEAT_COUNT):
             if cancel.is_set():
                 raise InterruptedError
-            chosen=model.choose(case["state"],case["options"])
+            if getattr(model,"choice_head",None) is not None:
+                chosen=model.choose(case["state"],case["options"],labels=case["labels"])
+            else:
+                chosen=model.choose(case["state"],case["options"])
             if not 0<=chosen<len(case["options"]):
                 raise ValueError("invalid choice")
             correct+=int((chosen==case["target"])!=case["avoid"])
@@ -177,13 +206,14 @@ def _stored_result(root,item):
         return False
 
 
-def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifact=False):
+def run_cycle(root,identity,methods,attempt,cancel,*,publish=None,require_artifact=False,require_observed=False):
     if not re.fullmatch("[a-f0-9]{64}",identity) or not methods or len(set(methods))!=len(methods):
         raise ValueError("invalid experiment")
     path=Path(root)/identity/"state.json"
     data=dict(identity=identity,stage="running",attempts=[],best=None,activated=False,methods=list(methods))
     def eligible(item):
         return ("error" not in item and
+                (not require_observed or item["method"].startswith("observed-")) and
                 (not require_artifact or item.get("artifact")=="candidate/score_policy_v1.npz"))
     def save():
         _write(path,data)
@@ -406,6 +436,7 @@ def summary(data):
     return dict(stage=data["stage"],identity=data["identity"],attempts=len(data["attempts"]),
                 issues=issues,work=diagnose(details,coverage),method=best.get("method",""),
                 diagnostic=separate,simulation=sim,unstable=unstable,
+                verified_run=best["run"] if verified else None,
                 verified_policy=best["model"] if verified else None,
                 verified_reward=best.get("reward") if verified else None,
                 tested=tested,passed=tested-len(missing),remaining=len(set(missing)|set(unstable)),activated=False,
@@ -539,6 +570,44 @@ def _observation_trials(samples):
                  state=state,options=options,labels=info["labels"]) for info,state,options,_ in samples]
 
 
+def _reserved_sessions(directory,plan):
+    from tools.verified_guide_feedback import snapshot,reviewed_study
+    reserved=set()
+    def identifiers(row):
+        for key in ("session","session_id","source_session","series","episode","sample","sample_id","request_id"):
+            if isinstance(row.get(key),str) and row[key]:
+                reserved.add(row[key])
+    controls=json.loads(snapshot(directory/plan["controls"],16<<20))["baseline"]["records"]
+    for record in controls:
+        identifiers(record)
+    for file in plan["reviews"]:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.json",file):
+            raise ValueError("invalid review name")
+        doc=reviewed_study(directory/file,plan["checksums"][file])
+        for group in doc["episodes"]:
+            if group["split"]=="validation":
+                identifiers(doc)
+                identifiers(group)
+                for row in group["records"]:
+                    identifiers(row)
+                    uid=row["request_id"]
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",uid):
+                        raise ValueError("invalid held out input")
+                    raw=snapshot(directory/"recordings"/uid/"evidence.json",16384)
+                    if hashlib.sha256(raw).hexdigest()!=row["sha256"]:
+                        raise ValueError("untrusted held out recording")
+                    item=json.loads(raw)
+                    if item["request_id"]!=uid:
+                        raise ValueError("mixed recording identity")
+                    identifiers(item)
+    return reserved
+
+
+def _extra_results(directory,plan,cancel):
+    from tools.reviewed_outcomes import reviewed_outcomes
+    return reviewed_outcomes(directory,plan["checksums"],_reserved_sessions(directory,plan),cancel)
+
+
 def review(directory,output,fingerprint,cancel,*,publish=None):
     from tools import verified_guide_feedback as verified
     from .vision_score_policy import ScorePolicy
@@ -552,6 +621,9 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
     if plan["schema"]!=1 or not 1<=len(plan["reviews"])<=8:
         raise ValueError("unsupported study")
     expected,controls=read_controls(directory,plan)
+    if "sources.json" in plan["checksums"]:
+        from tools.reviewed_outcomes import verify_sources
+        verify_sources(directory,plan["checksums"],_reserved_sessions(directory,plan))
     files=plan["reviews"]
     if any(not re.fullmatch(r"[A-Za-z0-9_-]+\.json",f) for f in files):
         raise ValueError("unsafe study")
@@ -570,6 +642,8 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
     methods={"baseline":("baseline",files[0])}
     methods.update({f"{method}-{k}":(method,file) for k,file in enumerate(files,1)
                     for method in ("feedback","choices","preference")})
+    if "sources.json" in plan["checksums"]:
+        methods.update({f"observed-{k}":("observed",file) for k,file in enumerate(files,1)})
     identity=_identity(fingerprint)
     datasets={}
     def attempt(name,folder):
@@ -595,14 +669,22 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
             result=verified.train_copy(training,tests,checkpoint,folder,16,expected=expected,cancel=cancel)
             model=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)
             digest=result["sha256"]
-        elif method=="choices":
+        elif method in ("choices","observed"):
             with verified.open_shared(checkpoint) as stream:
                 if hashlib.file_digest(stream,"sha256").hexdigest()!=expected:
                     raise ValueError("checkpoint changed")
                 stream.seek(0)
                 candidate=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,
                                       group_by=pure_action_groups,checkpoint_stream=stream)
-            train_choices(candidate,training,verified.credited_rows([s[0] for s in training]),cancel)
+            credit=verified.credited_rows([s[0] for s in training])
+            if method=="choices":
+                train_choices(candidate,training,credit,cancel)
+            else:
+                from .vision_choice_model import ChoiceHead
+                examples=[(x,m,r["labels"],r["index"],credit[r["key"]]) for r,x,m,_ in training if r["key"] in credit]
+                outcomes,comparisons=_extra_results(directory,plan,cancel)
+                candidate.begin_guided_replay()
+                candidate.set_choice_head(ChoiceHead.learn(examples,outcomes,comparisons,cancel))
             candidate.save()
             digest=candidate.last_saved_sha256
             model=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)
@@ -623,10 +705,14 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
             verdict["simulation"]=simulate_choices(model,trials,cancel)
         rows=[item[0] for item in training]
         verdict["support"]=_coverage(rows,verified.credited_rows(rows)) if method!="baseline" else {}
+        if method=="observed":
+            verdict["projected_outcomes"]=len(outcomes)
+            verdict["appearance_comparisons"]=len(comparisons)
         verdict.update(model=digest,source=file,archive_total=len(controls),held_total=len(tests))
         verdict["archive_passed"]=sum(verdict["cases"][x["id"]]["correct"] for x in controls)
         verdict["held_passed"]=sum(case["correct"] for k,case in verdict["cases"].items() if k.startswith("held/"))
         verdict["artifact"]="preferences.npz" if method=="preference" else "candidate/score_policy_v1.npz"
         verdict["reward"]=study["reward"]
         return verdict
-    return run_cycle(output,identity,list(methods),attempt,cancel,publish=publish,require_artifact=True)
+    return run_cycle(output,identity,list(methods),attempt,cancel,publish=publish,require_artifact=True,
+                     require_observed="sources.json" in plan["checksums"])

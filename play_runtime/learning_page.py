@@ -2177,8 +2177,15 @@ class LearningPage(QtWidgets.QWidget):
     def _score_model_paths(self):
         reward_ai = self.root / "reward_ai" / "reward_net_v1.npz"
         reward_sc = self.root / "score_rl" / "reward_net_v1.npz"
+        selected = self.root / "score_rl" / "score_policy_v1.npz"
+        if self._review_status().get("stage") == "review_passed":
+            from .offline_review import reviewed_policy
+            try:
+                selected = reviewed_policy(self.root) or selected
+            except (OSError, ValueError):
+                pass
         return (
-            self.root / "score_rl" / "score_policy_v1.npz",
+            selected,
             reward_ai if reward_ai.is_file() else reward_sc,
         )
 
@@ -2252,6 +2259,10 @@ class LearningPage(QtWidgets.QWidget):
             pill, tone = "검증 미완료", "warn"
             msg = notice
             self.vision_play.setToolTip(msg)
+        elif practice and self._review_status().get("stage")=="review_passed":
+            pill, tone = "검증 통과", "mint"
+            msg = "저장 화면과 반복 선택 검증 완료. AI 플레이를 누르면 검증된 사본으로 시작합니다."
+            self.vision_play.setToolTip("검증된 사본 사용. Esc로 종료")
         elif has_policy and has_reward:
             pill, tone = "모델 준비됨", "mint"
             msg = "ScorePolicy · VisionRewardNet 준비 완료. 바로 AI 플레이를 시작할 수 있습니다 (Esc 종료)."
@@ -3679,6 +3690,8 @@ class LearningPage(QtWidgets.QWidget):
         emit = self._make_progress_emitter(run_id, cancel_ev)
 
         def run():
+            if self._require_review and (expected_snapshot is None or self._review_lock()):
+                return "저장 화면 검증 결과나 모델이 바뀌어 시작을 취소했습니다."
             if expected_snapshot is not None and self._vision_model_snapshot() != expected_snapshot:
                 return "모델 파일이 변경되어 AI 플레이를 취소했습니다."
             from .vision_session import run as play
@@ -3733,7 +3746,7 @@ class LearningPage(QtWidgets.QWidget):
         ):
             self._abort_crash_resume()
             return
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
+        if not os.environ.get("PYTEST_CURRENT_TEST") and self._review_status().get("stage")!="review_passed":
             if getattr(self, "_vision_play_sync_busy", False):
                 return
             self._vision_play_sync_busy = True

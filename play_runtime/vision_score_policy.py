@@ -388,7 +388,7 @@ class ReplayCandidates:
 DEFAULT_HIDDEN_DIM = 384
 _POLICY_FIELDS = frozenset(("arr_0", "arr_1", "arr_2", "arr_3", "updates", "pretrained", "states", "actions",
                             "following", "rewards", "sizes", "choices", "geometry", "geometry_sizes", "geometry_ids",
-                            "pixel_choices", "guided_replay"))
+                            "pixel_choices", "guided_replay", "choice_head", "choice_anchor"))
 _POLICY_MEMBERS = frozenset(name.encode("ascii") + b".npy" for name in _POLICY_FIELDS | {"gram", "cross", "samples", "timed"})
 _MAX_POLICY_MEMBERS = len(_POLICY_MEMBERS)
 _MAX_POLICY_DIRECTORY_BYTES = 16 * 1024
@@ -509,6 +509,8 @@ class ScorePolicy:
         self.group_by = group_by
         self.targets = targets
         self.chosen_probability = 0.
+        self.choice_head = None
+        self.choice_anchor = None
         self.pretrained = False
         self._compact_replay = (state_dim, action_dim) == (1440, 256)
         self.replay_byte_limit = 256 * 1024 * 1024
@@ -552,6 +554,26 @@ class ScorePolicy:
         self.skips.clear()
         self._persist_replay = False
 
+    def set_choice_head(self, head):
+        from .vision_choice_model import ChoiceHead
+        if not self._compact_replay or not isinstance(head, ChoiceHead):
+            raise ValueError("unsupported choice model")
+        self.choice_head = ChoiceHead.unpack(head.packed())
+        self.choice_anchor = self.weights.copy()
+        self._saved_updates = -1
+
+    def choice_distribution(self, state, actions, labels):
+        if self.choice_head is None or not self.choice_head.supports(state):
+            return self.probabilities(state, actions)
+        m = _matrix(actions, self.action_dim)
+        score = self.choice_head.logits(state, m, labels)
+        if self.choice_anchor is None:
+            raise ValueError("missing online anchor")
+        hidden = self._hidden(_matrix([state], self.state_dim), self.encoder)
+        score += m @ (hidden @ (self.weights-self.choice_anchor))[0] / .24
+        probabilities = np.exp(score - score.max())
+        return probabilities / probabilities.sum()
+
     def values(self, state, actions):
         x = _matrix([state], self.state_dim)
         a = _matrix(actions, self.action_dim)
@@ -588,8 +610,11 @@ class ScorePolicy:
             probabilities = .96 * learned + .04 * explore_w / explore_w.sum()
         return probabilities / probabilities.sum(dtype=np.float64)
 
-    def choose(self, state, actions, advantage=None, context_weight=0.):
-        p = self.probabilities(state, actions, advantage, context_weight)
+    def choose(self, state, actions, advantage=None, context_weight=0., *, labels=None):
+        if labels is None and self.choice_head is not None and self.choice_head.supports(state):
+            raise ValueError("observed choice labels required")
+        p = (self.choice_distribution(state, actions, labels) if labels is not None else
+             self.probabilities(state, actions, advantage, context_weight))
         index=int(self.rng.choice(len(p),p=p))
         self.chosen_probability=float(p[index])
         return index
@@ -816,12 +841,14 @@ class ScorePolicy:
         params = tuple(p.copy() for p in self._parameters())
         updates = int(self.updates)
         rows = list(self.replay) if self._persist_replay else []
-        return self.path, params, updates, rows
+        head = {} if self.choice_head is None else dict(choice_head=self.choice_head.packed(),
+                                                       choice_anchor=self.choice_anchor.copy())
+        return self.path, params, updates, rows, head
 
     def _write_snapshot(self, payload):
         if payload is None:
             return
-        path, params, updates, rows = payload
+        path, params, updates, rows, head = payload
         path.parent.mkdir(parents=True, exist_ok=True)
         x, a, rewards, nx, options = zip(*rows) if rows else (
             np.empty((0, self.state_dim), np.float32), np.empty((0, self.action_dim), np.float32),
@@ -830,7 +857,7 @@ class ScorePolicy:
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
                 tmp = Path(f.name)
                 try:
-                    np.savez_compressed(f, *params, updates=updates, pretrained=self.pretrained,
+                    np.savez_compressed(f, *params, updates=updates, pretrained=self.pretrained, **head,
                                         states=x, actions=a, rewards=rewards, following=nx,
                                         sizes=[len(o) for o in options], **self._candidate_payload(options))
                     f.flush()
@@ -1034,4 +1061,13 @@ class ScorePolicy:
                 del value
             self.updates = int(data.get("updates", 0))
             self.pretrained = bool(data.get("pretrained", False))
+            if {"choice_head", "choice_anchor"}.intersection(headers):
+                from .vision_choice_model import ChoiceHead
+                if (not self._compact_replay or not {"choice_head", "choice_anchor"}.issubset(headers)
+                        or headers["choice_head"].nbytes > 10<<20
+                        or headers["choice_head"].dtype != np.float64 or headers["choice_anchor"].dtype != np.float32
+                        or headers["choice_anchor"].shape != self.weights.shape):
+                    raise ValueError("incompatible observed choice checkpoint")
+                self.choice_head = ChoiceHead.unpack(data["choice_head"])
+                self.choice_anchor = _matrix(data["choice_anchor"],self.action_dim)
             self._restore_replay(data, headers, width, action_width, add_context)

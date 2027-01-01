@@ -219,7 +219,7 @@ def _is_hub_scene_label(label):
 
 
 class ScoreRun:
-    def __init__(self, root, encoder=None, session="pure"):
+    def __init__(self, root, encoder=None, session="pure", *, reviewed=None):
         self.root = Path(root)
         folder = self.root / "score_rl"
         folder.mkdir(parents=True, exist_ok=True)
@@ -245,7 +245,8 @@ class ScoreRun:
         self.auto_upload_audits = False
         self.session = session
         self.encoder = encoder
-        self.policy = self._load_or_migrate_policy(folder)
+        self.policy = (self.reviewed_copy(folder,*reviewed) if reviewed is not None
+                       else self._load_or_migrate_policy(folder))
         self.policy.begin_guided_replay()
         self.book = Expedition(folder)
         self.approach = Approach(self.book)
@@ -330,6 +331,18 @@ class ScoreRun:
                     pass
             finally:
                 tmp.unlink(missing_ok=True)
+
+    @staticmethod
+    def reviewed_copy(folder,source,expected):
+        from uuid import uuid4
+        output=folder/"reviewed_sessions"/uuid4().hex
+        if output.resolve()!=output.absolute() or source.resolve()!=source.absolute():
+            raise ValueError("unexpected policy location")
+        with open_shared(source) as file:
+            if hashlib.file_digest(file,"sha256").hexdigest()!=expected:
+                raise ValueError("verified policy changed before load")
+            file.seek(0)
+            return ScorePolicy(output,STATE_DIM,ACTION_DIM,group_by=pure_action_groups,checkpoint_stream=file)
 
     def _load_or_migrate_policy(self, folder):
         policy_path = folder / "score_policy_v1.npz"
@@ -1127,7 +1140,10 @@ class ScoreRun:
                     self.book.save()
             self.pending = None
             self.rewards.clear()
-        index = self.policy.choose(state, vectors)
+        if getattr(self.policy,"choice_head",None) is not None:
+            index = self.policy.choose(state, vectors, labels=[item.label for item in choices])
+        else:
+            index = self.policy.choose(state, vectors)
         action = choices[index]
         skill = controls.get(action.keys[-1], "") if isinstance(controls, dict) and action.keys else ""
         frame_copy = frame.copy() if (isinstance(frame, np.ndarray) and frame.ndim == 3) else None
