@@ -1819,7 +1819,7 @@ class StockIdentity:
             return None
         edges=np.diff(cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
         rows=np.flatnonzero((np.abs(edges)>18).mean(axis=1)>.72)
-        if not _periodic_grid_edges(edges,rows,self.close[0]-4):
+        if not _periodic_grid_edges(edges,rows,self.close[0]-4,frame):
             return None
         bag,free,_=_bag_stock(reader,frame,None,self.tier)
         if bag!=0 or not free:
@@ -1858,10 +1858,13 @@ def storage_diagnosis(frame):
     outside=np.abs(edges[rows,limit:])>12
     coverage=(outside.sum(axis=1)*100//max(1,outside.shape[1])).tolist()
     headers=detect_ui_headers(frame)
-    periodic=bool(left and limit<edges.shape[1] and _periodic_grid_edges(edges,rows,limit))
+    periodic=bool(left and limit<edges.shape[1] and _periodic_grid_edges(edges,rows,limit,frame))
     contrast=np.abs(edges)>5
     weak=(contrast[:,limit:].sum(axis=1)*100)//max(edges.shape[1]-limit,1)
     joins=np.flatnonzero((contrast[:,:limit].mean(axis=1)>.65)&(weak>=40))
+    overlay=np.diff(cv2.cvtColor(frame[285:472,348:435],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
+    near=(contrast[joins[:12],limit:limit+8].sum(axis=1)).tolist()
+    far=((np.abs(overlay[joins[:12]])>5).sum(axis=1)*100//overlay.shape[1]).tolist()
     return dict(left_x=int(left[0]) if left else 0,left_y=int(left[1]) if left else 0,
                 right_x=int(right[0]) if right else 0,edge_inside=bool(stash_border_only(frame,left)),
                 periodic=periodic,owner_header=bool("stash" in headers.visible_panels and headers.scores.get("stash",0.)>=.8),
@@ -1869,7 +1872,7 @@ def storage_diagnosis(frame):
                 chat_edge=bool(demo._chat(frame)),grid=bool(demo._stash_grid_explains_chat(frame)),
                 personal=bool(personal_stash_visible(frame)),rows=(rows[:12]+285).tolist(),
                 outside=coverage[:12],total=int(len(rows)),joins=(joins[:12]+285).tolist(),
-                continuity=weak[joins[:12]].tolist())
+                continuity=weak[joins[:12]].tolist(),seam_edges=near,sidebar=far)
 
 
 def _stash_glyphs(raw, x, y, width, height):
@@ -1892,7 +1895,37 @@ def has_map_stash_anchors(raw):
     return True
 
 
-def _periodic_grid_edges(edges,strong,outer):
+def _separate_sidebar(frame,edges,strong,outer,crossing):
+    if frame is None or len(crossing)<2 or outer>=edges.shape[1]-12:
+        return False
+    strip=frame[285:472,16+outer:435].astype(np.int16)
+    green=(strip[:,:,1]-strip[:,:,0]>=18)&(strip[:,:,1]>=55)&(strip[:,:,1]>=strip[:,:,2])
+    columns=np.flatnonzero(green.mean(axis=0)>.45)
+    if not len(columns):
+        return False
+    width=edges.shape[1]-outer
+    seam=int(columns[0])
+    if not 4<=seam<=width-8:
+        return False
+    gradient=np.diff(cv2.cvtColor(strip.astype(np.uint8),cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
+    corridor=strip[crossing[0]:crossing[-1]+2,:seam]
+    gap=(corridor==corridor[:1]).all(axis=(0,2))
+    if not np.any(np.convolve(gap.astype(int),np.ones(4,dtype=int),"valid")==4):
+        return False
+    for y in crossing:
+        if y>strong[-1]+np.median(np.diff(strong[::2])) or not green[y,seam:width].mean()>.6:
+            return False
+        line=gradient[y]
+        sign=np.sign(np.median(line[seam:width]))
+        if (np.abs(line[seam:width])>12).mean()>.3 or not sign:
+            return False
+        same_band=(line*sign>5)&green[y]&green[y+1]
+        if not same_band[width-4:width+4].all() or same_band[width:].mean()<=.5:
+            return False
+    return True
+
+
+def _periodic_grid_edges(edges,strong,outer,frame=None):
     bands=np.split(strong,np.flatnonzero(np.diff(strong)>3)+1)
     if len(bands)<4 or any(len(band)<2 or band[-1]-band[0]>3 for band in bands):
         return False
@@ -1909,7 +1942,7 @@ def _periodic_grid_edges(edges,strong,outer):
             return False
     continuous=np.abs(edges)>5
     crossing=(continuous[:,:outer].mean(axis=1)>.65)&(continuous[:,outer:].mean(axis=1)>=.4)
-    return not crossing.any()
+    return not crossing.any() or _separate_sidebar(frame,edges,strong,outer,np.flatnonzero(crossing))
 
 
 def _stash_border(frame,panel_width,top):
@@ -1928,9 +1961,14 @@ def _stash_border(frame,panel_width,top):
     drop_green = ((drop[:, :, 1].astype(np.int16) - drop[:, :, 0].astype(np.int16) >= 18)
                   & (drop[:, :, 1] >= 55) & (drop[:, :, 1] >= drop[:, :, 2])).mean() if drop.size else 0.
     right_end = max(outer + 8, 316 - 16) if drop_green >= .20 else edges.shape[1]
-    if right_end<edges.shape[1] and _periodic_grid_edges(edges,strong,outer):
+    periodic=right_end<edges.shape[1] and _periodic_grid_edges(edges,strong,outer,frame)
+    if periodic:
         right_end=edges.shape[1]
     connected = (np.abs(edges[:,outer:min(right_end, outer+12)])>5).mean(axis=1) >= .25
+    if periodic:
+        crossing=(np.abs(edges[:,:outer])>5).mean(axis=1)>.65
+        crossing&=(np.abs(edges[:,outer:])>5).mean(axis=1)>=.4
+        connected[crossing]=False
     if np.any(connected[strong] & ((np.abs(edges[strong,outer:right_end])>12).mean(axis=1) > .40)):
         return False
     for direction in (1,-1):

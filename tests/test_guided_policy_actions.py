@@ -264,6 +264,40 @@ def test_ambiguous_sidebar_texture_and_dim_chat_remain_blocked():
     assert not stash_border_only(frame,(295,35))
 
 
+def test_independent_panel_bands_have_a_real_seam_and_never_hide_an_input_line():
+    from play_runtime.vision_score_scene import stash_border_only
+    f=np.zeros((576,960,3),np.uint8)
+    f[50:465,318:435]=(24,91,36)
+    for y in (286,312,338,364,393):
+        f[y,16:309]=95
+    f[286,309:316]=50
+    f[393:406,318:435]+=9
+    f[394:406,16:309]=10
+    assert stash_border_only(f,(295,35))
+    for y in (285,392,393,405,418,432):
+        crossing=f.copy()
+        crossing[y:y+2,16:348]=99
+        assert not stash_border_only(crossing,(295,35))
+    dim=f.copy()
+    dim[402:430,16:348]=dim[402:430,16:348]+8
+    assert not stash_border_only(dim,(295,35))
+    for strength in (1,5,9,80):
+        bridge=f.copy()
+        bridge[393:406,309:318]=strength
+        assert not stash_border_only(bridge,(295,35))
+    for y,end in ((394,405),(393,405),(395,404)):
+        offset=f.copy()
+        offset[y:end,309:318]=1
+        assert not stash_border_only(offset,(295,35))
+    separated=f.copy()
+    separated[393:406,345:360]=(24,91,36)
+    assert not stash_border_only(separated,(295,35))
+    no_panel=f.copy()
+    no_panel[50:465,348:435]=45
+    no_panel[393:406,348:435]=54
+    assert not stash_border_only(no_panel,(295,35))
+
+
 def test_ui_interaction_consumes_fresh_post_preflight_evidence_for_every_send():
     from play_runtime.vision_session import _command_observation,_guided_recheck
     from unittest.mock import Mock
