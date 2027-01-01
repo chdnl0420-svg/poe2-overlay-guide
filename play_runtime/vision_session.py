@@ -4375,6 +4375,19 @@ def _command_executed(result):
                                                  "dropped", "stale", "interrupted")))
 
 
+def _command_observation(command,choice,prior,view):
+    from .vision_score_scene import stable_interaction
+    current=view()
+    if choice.kind in ("play","panel"):
+        return current
+    if prior is None or current is None or prior.screen!=current.screen:
+        return None
+    if (command=="click" and choice.label=="stash"
+            and not stable_interaction(prior,current,choice.point)):
+        return None
+    return current
+
+
 def _guided_recheck(choice, screen, scene, bound, captured, now):
     from .vision_score_scene import guided_action_present
     return 0 <= now - captured <= .35 and guided_action_present(choice, screen, scene, bound)
@@ -5919,7 +5932,7 @@ def _play(
                             rejection = "command_outside_choice"
                             return {"ok": False, "vetoed": rejection}
                         if command != "vision_release":
-                            current_scene = view() if choice.kind in ("play", "panel") else checked_scene
+                            current_scene = _command_observation(command,choice,checked_scene,view)
                             current_controls = available_controls() if choice.kind in ("play", "panel") else ()
                             if (choice.kind == "play" and choice.keys and selected.skill_name
                                     and current_controls.get(choice.keys[-1]) != selected.skill_name):

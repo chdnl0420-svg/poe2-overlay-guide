@@ -28,6 +28,7 @@ from .vision_policy_evidence import open_shared, private_observation, store_poli
 from .github_sync import _validate_policy_npz, enqueue_audit_sample, upload_pending_audits
 from .vision_score_scene import (
     ACTION_DIM,
+    PANEL_SCREENS,
     STATE_DIM,
     Option,
     Reader,
@@ -804,8 +805,7 @@ class ScoreRun:
                 self._panel_facts.clear()
             self._panel_context=context
             self._panel_idle=None
-        panels=("atlas","stash","vendor","atlas_tree")
-        if supplied or (previous.screen not in panels and scene.screen not in panels):
+        if supplied or (previous.screen not in PANEL_SCREENS and scene.screen not in PANEL_SCREENS):
             self._panel_idle=None
             return score,""
         observed=set(scene.signals)
@@ -1084,7 +1084,7 @@ class ScoreRun:
                 rn_vec = build_vec_in(rn_act_vec, prev_zk)
             conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
                                             supply_verified=supply_received and not terminal)
-            blocked=(previous.screen in ("stash","atlas","vendor","atlas_tree") or
+            blocked=(previous.screen in PANEL_SCREENS or
                      not {"chat_open","unknown_panel","esc_pause","pause_dismiss"}.isdisjoint(previous.signals))
             if blocked and previous.offered==1 and previous.action.kind=="wait" and not terminal:
                 conflict="no_action_available"

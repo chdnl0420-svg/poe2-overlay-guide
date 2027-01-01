@@ -608,6 +608,7 @@ def options(scene, bound, *, click_durations=(.58, 2.2), right_edge=None):
 
 
 _WORLD_SCREENS = frozenset(("field", "town", "hideout"))
+PANEL_SCREENS = frozenset(_ALLOWED).difference(_WORLD_SCREENS,("death",))
 _BLOCKED_SIGNALS = frozenset(("chat_open", "pause_dismiss", "esc_pause", "unknown_panel"))
 _INTERACTIONS = {
     "hideout": {"device", "waypoint", "ring", "stash"},
@@ -838,6 +839,9 @@ def normalize_zone_kind(zone_kind):
     text = str(zone_kind or "").strip().lower()
     mapped = _PURE_ZONE_ALIASES.get(text, text)
     return mapped if mapped in _PURE_ZONE_KINDS else "other"
+
+
+PANEL_DOMAINS = frozenset(normalize_zone_kind(screen) for screen in PANEL_SCREENS)
 
 
 def is_safe_grid_point(x, y):

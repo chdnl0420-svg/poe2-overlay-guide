@@ -83,6 +83,25 @@ def test_worker_rejection_records_known_reason_without_private_text():
     assert _rejection_code("worker_dispatch",{})=="worker_dispatch"
 
 
+def test_ui_interaction_consumes_fresh_post_preflight_evidence_for_every_send():
+    from play_runtime.vision_session import _command_observation,_guided_recheck
+    from unittest.mock import Mock
+    a=Option("click",point=(294,35),label="close",duration=.58)
+    img=np.zeros((576,960,3),np.uint8)
+    img[29:42,288:301]=(10,10,181)
+    prior=Scene("stash",(Target("close",a.point),),signals=("non_personal_stash",),frame=img)
+    latest=Scene("stash",prior.targets,signals=prior.signals,frame=img.copy())
+    view=Mock(return_value=latest)
+    assert _command_observation("click",a,prior,view) is latest
+    assert view.call_count==1
+    view.return_value=Scene("stash",(),signals=prior.signals,frame=img.copy())
+    changed=_command_observation("mouse_curve",a,prior,view)
+    assert not _guided_recheck(a,"stash",changed,(),1.,1.1)
+    view.return_value=None
+    assert _command_observation("click",a,prior,view) is None
+    assert not _guided_recheck(a,"stash",latest,(),1.,1.36)
+
+
 def test_panel_header_recheck_does_not_rescan_bag_and_still_checks_title(monkeypatch):
     from play_runtime import vision_score_scene as sc
     reader=sc.Reader()

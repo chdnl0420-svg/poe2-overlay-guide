@@ -141,9 +141,9 @@ class ChoiceHead:
         return bool(self.domains @ s[_ZONE] > 0.)
 
     def tracks(self,state):
-        from .vision_score_scene import _PURE_ZONE_KINDS
+        from .vision_score_scene import _PURE_ZONE_KINDS,PANEL_DOMAINS
         return self.supports(state) or any(state[_ZONE][i] for i,zone in enumerate(_PURE_ZONE_KINDS)
-                                           if zone in ("stash","atlas","atlas_tree","vendor"))
+                                           if zone in PANEL_DOMAINS)
 
     def _base(self, actions, labels):
         codes, geometry = _features(labels, actions)
