@@ -101,8 +101,10 @@ def test_online_approach_is_settled_only_by_the_actual_panel_once(tmp_path,monke
         opening=np.zeros_like(frame)
         assert run.offer(opening,captured=2.8,zone="HideoutA:1",kind="hideout",
                          scene=Scene("unknown"),bound=("move_up",)) is None
-        assert run.policy.updates==0 and run.pending.action.label=="device"
+        assert run.policy.updates==0 and run.pending is None and run.proposal is None
+        assert run._awaiting_result.action.label=="device"
         step(3,world,1.6)
+        assert run._awaiting_result is None
         assert run.policy.updates==2
         assert abs(sum(row[2] for row in run.policy.replay)-1.6)<.0001
         assert all(row[2]>0 for row in run.policy.replay)

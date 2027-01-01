@@ -253,6 +253,7 @@ class ScoreRun:
         self.journal = DecisionJournal(self.log_path)
         self.zone = ""
         self.pending = self.proposal = None
+        self._awaiting_result = None
         self._pending_ctx = None
         self.ack_time = self.last_frame = 0.0
         self.rewards = Counter()
@@ -771,8 +772,10 @@ class ScoreRun:
         self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
-        if self.pending is not None:
-            self._log(self.pending, "dropped", False, {}, reason=reason)
+        pending = self.pending or self._awaiting_result
+        if pending is not None:
+            self._log(pending, "dropped", False, {}, reason=reason)
+        self._awaiting_result = None
         self.pending = None
         self._reward_net_before = None
 
@@ -780,8 +783,10 @@ class ScoreRun:
         self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
-        if self.pending is not None:
-            self._log(self.pending, "unverified", False, {}, reason="unverified")
+        pending = self.pending or self._awaiting_result
+        if pending is not None:
+            self._log(pending, "unverified", False, {}, reason="unverified")
+        self._awaiting_result = None
         self.pending = None
         self._reward_net_before = None
         self._policy_predecessor = None
@@ -791,6 +796,7 @@ class ScoreRun:
         self.approach.clear()
         self._clear_stash_observation()
         self.pending = self.proposal = self._pending_ctx = None
+        self._awaiting_result = None
         self._reward_net_before = None
         self._policy_predecessor = None
         self._prev_frame = None
@@ -804,7 +810,7 @@ class ScoreRun:
         self.rewards.clear()
 
     def recover(self, zone, now, code):
-        last = self.pending
+        last = self.pending or self._awaiting_result
         if last is not None and last.zone == zone:
             self._log(last, "frame_gap", False, {}, reason=code,
                       elapsed_ms=round((now - last.captured) * 1000))
@@ -905,8 +911,9 @@ class ScoreRun:
 
     def offer(self, frame, *, captured, zone="", kind="other", atlas=False, deaths=0, bound=(),
               atlas_bound=False, cursor=None, encoded=None, scene=None, native_frame=None):
-        if captured <= self.last_frame or (self.pending and captured <= self.ack_time):
-            if self.pending is not None and (self.pending.zone != zone or deaths):
+        receipt = self.pending or self._awaiting_result
+        if captured <= self.last_frame or (receipt and captured <= self.ack_time):
+            if receipt is not None and (receipt.zone != zone or deaths):
                 self.interrupt()
             return None
         self._maybe_hot_reload_reward_net()
@@ -918,7 +925,11 @@ class ScoreRun:
             self._repeat_streak = 0
         elif kind != "death":
             self.dead = False
-        previous = self.pending
+        if self._awaiting_result is not None and (
+                not zone or self._awaiting_result.zone!=zone or deaths_n or captured-self.ack_time>2.8):
+            self.unverified(captured,zone,deaths_n)
+            self.interrupt()
+        previous = self.pending or self._awaiting_result
         supply_received = self._observed_stash_withdrawal(native_frame, frame, cursor, captured, zone, kind, deaths_n)
         self._observe_zone_telemetry(frame, zone, kind or "other", bool(atlas), deaths_n, captured,
                                      supply_received=supply_received)
@@ -934,15 +945,23 @@ class ScoreRun:
             scene = scene()
         elif scene is None:
             scene = self.observe_choices(frame, kind, zone, cursor, atlas, captured, native_frame)
+        waiting_for_ui = (previous and previous.observed_target and zone and previous.zone==zone and not deaths_n and
+                          (previous.action.kind=="transfer" or
+                           (previous.screen=="hideout" and previous.action.kind=="click" and previous.action.label in PANELS)))
+        if waiting_for_ui and (scene is None or scene.screen=="unknown"
+                or (scene.screen=="atlas" and previous.screen=="hideout" and not atlas_content_visible(frame))):
+            if captured-self.ack_time>2.8:
+                self.unverified(captured,zone,0)
+            else:
+                self._awaiting_result = previous
+                self.pending = self.proposal = self._pending_ctx = None
+                self.last_frame = captured
+            return None
         if scene is None:
             self.interrupt()
             return None
-        if (previous and previous.zone==zone and not deaths_n and previous.screen=="hideout"
-                and previous.action.kind=="click" and previous.action.label in PANELS
-                and (scene.screen=="unknown" or (scene.screen=="atlas" and not atlas_content_visible(frame)))):
-            if captured-self.ack_time>2.8:
-                self.unverified(captured,zone,0)
-            return None
+        resolving_late = self._awaiting_result is not None
+        self._awaiting_result = None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
         landmarks = tuple((o.label,*o.point) for o in choices if o.kind=="click" and o.label in PANELS)
         zk = normalize_zone_kind(scene.screen)
@@ -989,6 +1008,9 @@ class ScoreRun:
                 rn_vec = build_vec_in(rn_act_vec, prev_zk)
             conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
                                             supply_verified=supply_received and not terminal)
+            if (resolving_late and previous.action.kind=="click" and
+                    (scene.screen!=PANELS.get(previous.action.label) or _in_forbidden_ui(scene.signals))):
+                conflict = "panel_not_confirmed"
             valid_score = has_net and math.isfinite(rn_score) and not conflict
             raw_prediction = float(rn_score) if has_net and math.isfinite(rn_score) else None
             delayed = []
@@ -1086,6 +1108,7 @@ class ScoreRun:
                 reason=conflict,
                 predicted_reward=raw_prediction,
                 approach_deferred=deferred,
+                delayed_observation=resolving_late,
                 approach_credit=[(move.captured,round(value,6)) for move,value in delayed],
                 decision_interval_ms=round((captured - previous.captured) * 1000),
             )

@@ -116,7 +116,7 @@ def request(page, args, *, demonstration=False, walking=False, device=False):
             previous = dict(previous,anchor=point)
         if step in ("point_node","select_node"):
             page._demo_flow = None
-        if step in ("inspect_stash","point_stash","inspect_atlas","point_device","observe_supply") or walking:
+        if step in ("inspect_stash","point_stash","inspect_atlas","point_device","observe_supply","inspect_inventory") or walking:
             page._demo_flow = None
         page._reset_cancel()
         page._demo_result = dict(step=step, request_id=rid, state="checking", issued_at=issued)
@@ -562,7 +562,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, des
             vs._hands_off()
             vs._require_idle_keyboard()
         guard()
-        if recording and step in ("inspect_stash","inspect_atlas","observe_supply"):
+        if recording and step in ("inspect_stash","inspect_atlas","observe_supply","inspect_inventory"):
             from .guide_demonstrations import record
             source = game_frames.GameFrames(lambda: target[0] if demo._target(target) else 0,
                                            itertools.count(1).__next__, True).start()

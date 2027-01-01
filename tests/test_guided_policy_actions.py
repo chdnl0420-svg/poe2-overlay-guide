@@ -328,6 +328,84 @@ def test_visual_reward_cannot_train_on_wrong_stash_or_wrong_sign(tmp_path,monkey
         run.close()
 
 
+@pytest.mark.parametrize("cancel",["","interrupt","recover","unverified","timeout","zone","death","changed"])
+def test_late_panel_evidence_is_for_scoring_only_and_never_reissues_input(tmp_path,monkeypatch,cancel):
+    from play_runtime import vision_score_scene as module
+    from play_runtime.vision_score_run import ScoreRun
+    from unittest.mock import Mock
+    run=ScoreRun(tmp_path)
+    try:
+        frame=np.zeros((576,960,3),np.uint8)
+        zone="HideoutTest:1"
+        run.reward_net=SimpleNamespace(predict=lambda *a:(1.2,.1,np.zeros(64,np.float32)))
+        monkeypatch.setattr(run,"_maybe_hot_reload_reward_net",lambda:None)
+        monkeypatch.setattr(run,"_queue_audit",Mock())
+        monkeypatch.setattr(run.policy,"update",Mock())
+        choose=Mock(side_effect=lambda state,acts:len(acts)-1)
+        monkeypatch.setattr(run.policy,"choose",choose)
+        v=Scene("hideout",(Target("stash",(415,201)),),inventory_closed=True)
+        pick=run.offer(frame,zone=zone,kind="hideout",scene=v,captured=9.)
+        assert pick.action.label=="stash"
+        run.ack(pick,True,9.01)
+        assert run.offer(frame,zone=zone,kind="hideout",scene=lambda:None,captured=9.92) is None
+        assert run.pending is None and run.proposal is None
+        assert choose.call_count==1 and not run.policy.update.called
+        if cancel=="interrupt":
+            run.interrupt()
+        if cancel=="recover":
+            run.recover(zone,10.,"focus")
+        if cancel=="unverified":
+            run.unverified(10.,zone,0)
+        if cancel=="zone":
+            zone="HideoutTest:2"
+        after=frame.copy()
+        after[0,0]=1
+        monkeypatch.setattr(module,"personal_stash_visible",lambda f:cancel!="changed" and bool(f[0,0,0]))
+        arrived=Scene("stash",signals=("personal",),frame=after)
+        run.offer(after,zone=zone,kind="hideout",scene=arrived,
+                  captured=15. if cancel=="timeout" else 10.25,deaths=int(cancel=="death"))
+        assert run.policy.update.call_count==int(not cancel)
+        if not cancel:
+            assert run.last_rewards["reward_net"]==1.2
+            run.offer(after,zone=zone,kind="hideout",scene=arrived,captured=11.)
+            assert run.policy.update.call_count==1
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("confirmed",[False,True])
+def test_delayed_transfer_requires_verified_before_after_and_one_ack(tmp_path,monkeypatch,confirmed):
+    from play_runtime import vision_score_scene as scene
+    from play_runtime.vision_score_run import ScoreRun
+    from unittest.mock import Mock
+    run=ScoreRun(tmp_path)
+    try:
+        frame=np.zeros((576,960,3),np.uint8)
+        zone="HideoutTest:1"
+        run.reward_net=SimpleNamespace(predict=lambda *a:(1.5,.1,np.zeros(64,np.float32)))
+        monkeypatch.setattr(run,"_maybe_hot_reload_reward_net",lambda:None)
+        monkeypatch.setattr(run,"_queue_audit",Mock())
+        monkeypatch.setattr(run.policy,"update",Mock())
+        monkeypatch.setattr(run.policy,"choose",lambda state,acts:len(acts)-1)
+        point=(671,339)
+        offered=Scene("atlas",(Target("stone",point),),signals=("atlas","selected","slot_empty"),
+                      transfer_points=(point,),frame=frame)
+        pick=run.offer(frame,zone=zone,kind="hideout",scene=offered,captured=12.)
+        assert pick.action.kind=="transfer"
+        run.ack(pick,True,12.04)
+        for stamp in (12.75,13.):
+            assert run.offer(frame,zone=zone,kind="hideout",scene=lambda:None,captured=stamp) is None
+            assert run.pending is None and run.proposal is None
+        after=frame.copy()
+        after[0,0]=1
+        monkeypatch.setattr(scene,"verified_socket_change",lambda x,y:confirmed and not x[0,0,0] and bool(y[0,0,0]))
+        ready=Scene("atlas",signals=("atlas","selected","occupied"),frame=after)
+        run.offer(after,zone=zone,kind="hideout",scene=ready,captured=13.25)
+        assert run.policy.update.call_count==int(confirmed)
+    finally:
+        run.close()
+
+
 def test_blacked_out_capture_never_offers_movement(tmp_path):
     from play_runtime.vision_score_run import ScoreRun
     run = ScoreRun(tmp_path)

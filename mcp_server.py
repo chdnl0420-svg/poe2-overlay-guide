@@ -188,7 +188,7 @@ PLAY_TOOLS = {
     "get_play_log": "최근 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
     "get_play_screenshot": "가이드에서 현재 맨 앞에 있는 POE2 게임 창 한 장을 읽습니다. 입력과 녹화를 시작하지 않습니다.",
     "get_input_settings": "가이드의 이동 방식과 최근 WASD 설정 변경 상태를 확인합니다.",
-    "record_stash_demo": "개인 보관함 열기나 닫기 한 단계를 녹화합니다. observe_supply는 입력 없이 빈 가방을 확인해 가이드의 보급 상태만 갱신합니다. 좌표와 물품 조작은 받지 않습니다.",
+    "record_stash_demo": "개인 보관함을 열거나 닫고 소지품 창만 남으면 제목의 X로 닫는 한 단계를 녹화합니다. observe_supply는 입력 없이 빈 가방을 확인합니다. 좌표와 물품 조작은 받지 않습니다.",
     "record_hub_move": "가이드에서 은신처 이동 시연 한 걸음을 녹화합니다. 승인한 이동 방향만 한 번 실행하며 임의 키와 좌표는 받지 않습니다.",
     "record_device_demo": "은신처에서 지도 장치와 지도 지점 미리보기 한 단계를 녹화합니다. point_node는 inspect_atlas가 제시한 choice가 필요합니다. 경로석 이동과 활성화는 불가합니다.",
     "get_stash_demo_status": "가이드의 은신처 시연 결과를 확인합니다.",

@@ -8,7 +8,8 @@ import pytest
 
 def test_demo_scope_has_no_free_input_and_requires_a_new_request(monkeypatch, tmp_path):
     from play_runtime import input_options as ctl, guide_control
-    assert set(guide_control.DEMO_STEPS) == {"point_stash", "open_stash", "inspect_stash", "point_close", "close_stash","observe_supply"}
+    assert set(guide_control.DEMO_STEPS) == {"point_stash", "open_stash", "inspect_stash", "point_close", "close_stash",
+                                             "observe_supply","inspect_inventory","point_inventory_close","close_inventory"}
     target = (20, 30, 40.)
     monkeypatch.setattr(ctl, "game_identity", lambda: target)
     monkeypatch.setattr(ctl.demo, "_foreground_game", lambda: target)
@@ -306,8 +307,8 @@ def test_inspection_never_sends_or_replays_an_input(monkeypatch,tmp_path):
     monkeypatch.setattr(d.scene,"Reader",Mock)
     monkeypatch.setattr(d.scene,"_stash_close",lambda f:(280,38))
     monkeypatch.setattr(d,"confirm_open",lambda raw,small,titles:True)
-    def probe(reader,raw,stamp,close,*,titles=None,device=False,reference=None,node=False):
-        assert not node
+    def probe(reader,raw,stamp,close,*,titles=None,device=False,reference=None,node=False,inventory=False):
+        assert not node and not inventory
         assert close
         if titles is not None:
             titles.extend([(np.s_[5:20,20:90],raw[5:20,20:90].copy()),
@@ -482,6 +483,33 @@ def test_device_must_have_centered_exact_caption_without_a_portal(monkeypatch):
     monkeypatch.setattr(d.scene,"_portal_ellipses",lambda f:([(310,210,50,50,0)],None,None))
     assert not d.clear_device(frame,(300,200))
     assert d.clear_device(frame,(120,200))
+
+
+def test_inventory_remainder_only_offers_verified_title_close_and_rejects_other_panels(monkeypatch):
+    from play_runtime import guide_demonstrations as d
+    import ui_header_detector as headers
+    raw=np.zeros((1152,1920,3),np.uint8)
+    frame=raw[::2,::2].copy()
+    h=SimpleNamespace(visible_panels={"inventory"},boxes={"inventory":(1340,15,380,84)},scores={"inventory":.98})
+    monkeypatch.setattr(headers,"detect_ui_headers",lambda f:h)
+    monkeypatch.setattr(d.scene,"_has_inventory_grid_frame",lambda f:True)
+    monkeypatch.setattr(d.scene,"_is_inventory_panel_open",lambda f:True)
+    monkeypatch.setattr(d.scene,"_close_button",lambda f,area:(942,34))
+    monkeypatch.setattr(d,"atlas_close",lambda f:None)
+    monkeypatch.setattr(d.scene,"_stash_close",lambda f:None)
+    monkeypatch.setattr(d.scene.panels,"_is_red_close_at",lambda *a,**kw:True)
+    assert d.inventory_close(raw,frame)==(942,34)
+    for panel in ("stash","world","vendor","skills"):
+        h.visible_panels={"inventory",panel}
+        assert d.inventory_close(raw,frame) is None
+    h.visible_panels={"inventory"}
+    for p in ((940,90),(815,35),(400,36),(600,16)):
+        monkeypatch.setattr(d.scene,"_close_button",lambda f,area:p)
+        assert d.inventory_close(raw,frame) is None
+    previous=dict(target=(1,2,3.),tick=2,step="inspect_inventory",until=time.monotonic()+10)
+    assert not d.follows("close_inventory",previous,previous["target"],2)
+    assert d.follows("point_inventory_close",previous,previous["target"],2)
+    assert d.follows("close_inventory",dict(previous,step="point_inventory_close"),previous["target"],2)
 
 
 def test_visible_title_survives_subtle_lighting_but_rejects_changed_text_or_shape():

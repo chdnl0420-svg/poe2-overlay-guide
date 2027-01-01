@@ -76,6 +76,7 @@ def proof(folder,expected):
     return _input(row,tuple(digests),frames[1],frames[2])
 
 _MARKERS={"open_stash":("point_stash","personal_stash"), "close_stash":("point_close","closed"),
+          "close_inventory":("point_inventory_close","closed"),
           "select_node":("point_node","node_selected"),
           "open_device":("point_device","atlas"), "close_atlas":("point_atlas_close","closed")}
 
@@ -95,7 +96,8 @@ def _input(row,digests,frame,after):
             or row["proof"]["cursor"]!=row["after"]["cursor"]):
         raise ValueError("no matching release")
     if row.get("input")=="click":
-        if (step not in _MARKERS or _MARKERS[step][1]!=row.get("outcome")
+        leftover=step in ("close_atlas","close_stash") and row.get("outcome")=="inventory_remaining"
+        if (step not in _MARKERS or not leftover and _MARKERS[step][1]!=row.get("outcome")
                 or row.get("button")!="left" or type(row.get("clicks")) is not int or row["clicks"]!=1
                 or row.get("ctrl") is not False or row.get("point")!=row["proof"]["cursor"]):
             raise ValueError("invalid or unverified click")
@@ -224,6 +226,15 @@ def measure(event,reader,net,progress):
                 raise ValueError("unverified node preview")
             guide.node_view(event.frame,first,point,[])
             result["node_preview"]=True
+        elif key=="close_inventory" or row["outcome"]=="inventory_remaining":
+            from play_runtime import guide_demonstrations as guide
+            if key=="close_inventory":
+                if (source,dest)!=("stash","hideout") or guide.inventory_close(event.frame,first)!=point:
+                    raise ValueError("unverified inventory close")
+            elif (source!=title or dest!="stash" or not guide.inventory_close(event.after,last)
+                  or not (guide.confirm_atlas(event.frame,first,allow_selected=True) if title=="atlas"
+                          else guide.confirm_open(event.frame,first))):
+                raise ValueError("unverified panel remainder")
         elif opening:
             if (source,dest)!=("hideout",title) or not _confirmed(event.after,last,dest):
                 raise ValueError("unverified panel arrival")

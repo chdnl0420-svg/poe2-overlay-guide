@@ -7,7 +7,8 @@ from .state import read
 
 
 WASD_STEPS = ("focus", "open", "input", "selector", "point_wasd", "check_wasd", "wasd", "apply", "close", "restore_selector", "restore_mouse")
-DEMO_STEPS = ("point_stash", "open_stash", "inspect_stash", "point_close", "close_stash","observe_supply")
+INVENTORY_STEPS = ("inspect_inventory","point_inventory_close","close_inventory")
+DEMO_STEPS = ("point_stash", "open_stash", "inspect_stash", "point_close", "close_stash","observe_supply",*INVENTORY_STEPS)
 WALK_STEPS = ("move_up", "move_down", "move_left", "move_right")
 DEVICE_STEPS = ("point_device","open_device","inspect_atlas","point_atlas_close","close_atlas","point_node","select_node")
 INPUT_STEPS = {"configure_wasd": WASD_STEPS, "record_stash_demo": DEMO_STEPS,

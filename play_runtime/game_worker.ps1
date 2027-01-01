@@ -1,5 +1,5 @@
 ﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid, [switch]$GuidedOnly, [string]$ApprovedBindingHash, [string]$InputOptionStep)
-if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse','point_stash','open_stash','point_close','close_stash','point_device','open_device','point_atlas_close','close_atlas','move_up','move_down','move_left','move_right','point_node','select_node')) { throw 'INVALID_OPTION_MODE' }
+if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse','point_stash','open_stash','point_close','close_stash','point_device','open_device','point_atlas_close','close_atlas','move_up','move_down','move_left','move_right','point_node','select_node','point_inventory_close','close_inventory')) { throw 'INVALID_OPTION_MODE' }
 $PreferredPort = 47842
 $ErrorActionPreference = 'Stop'
 $owner = Get-Process -Id $OwnerPid
@@ -3312,9 +3312,9 @@ function Get-HoldStateSnapshot {
 
 function Test-InputOptionCommand([string]$step, [string]$action, $p) {
   if ($action -cin 'emergency_stop','status','shutdown') { return $true }
-  if ($step -cin 'point_node','select_node') {
+  if ($step -cin 'point_node','select_node','point_inventory_close','close_inventory') {
     if ($p.approvedAction -cne $step -or $p.ctrl -or $null -ne $p.keys) { return $false }
-    if ($step -ceq 'point_node') { return ($action -ceq 'mouse_curve' -and $p.duration -eq 90) }
+    if ($step -cin 'point_node','point_inventory_close') { return ($action -ceq 'mouse_curve' -and $p.duration -eq 90) }
     return ($action -ceq 'click' -and $p.approvedGesture -ceq 'click' -and $p.aimed -eq $true -and
             $p.button -ceq 'left' -and $p.holdMs -eq 40)
   }
