@@ -3130,16 +3130,19 @@ class Reader:
         return bool(self._tooltip_seen)
 
     def confirmed_waystone(self,frame,cursor,tier,checks):
-        from .vision_waystone_supply import strict_waystone_level
+        from .vision_waystone_supply import _WAYSTONE_LEVELS,strict_waystone_level
         scan=self._tooltip_scan(frame,cursor)
         checks["title_count"]=len(scan[2]) if scan else 0
         if not scan or len(scan[2])!=1 or self.frame is not frame:
             return False
-        bounds,first,titles,_=scan
-        if waystone_tier([titles[0]["text"]])!=tier:
+        bounds,first,_,_=scan
+        if type(tier) is not int or not 1<=tier<=len(_WAYSTONE_LEVELS):
             return False
+        expected=_WAYSTONE_LEVELS[tier-1]
         confirmed=set()
-        for scale in (4.,3.,5.):
+        for scale in (4.,3.,5.,3.5,4.5,2.5):
+            if not scale.is_integer() and len(confirmed)>=2:
+                break
             rows=first if scale==4. else self.region(frame,bounds,scale)
             lines=[r["text"] for r in rows]
             hints=[v for v in (_tooltip_tier_hint(t) for t in lines) if v is not None]
@@ -3148,7 +3151,8 @@ class Reader:
                 return False
             for line in lines:
                 number=re.search(r"(?:스터레[벨별]|monsterlevel)[:：](\d+)", "".join(line.lower().split()))
-                if (number or _tooltip_level(line) is not None) and not strict_waystone_level([titles[0],line],tier):
+                if ((number is not None and number[1]!=str(expected))
+                        or _tooltip_level(line) not in (None,expected)):
                     checks["level_conflict"]=True
                     return False
             if strict_waystone_level(rows,tier):

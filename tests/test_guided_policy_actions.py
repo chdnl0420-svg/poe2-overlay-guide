@@ -429,6 +429,45 @@ def test_panel_header_recheck_does_not_rescan_bag_and_still_checks_title(monkeyp
     reader.close()
 
 
+@pytest.mark.parametrize("name",["희귀 경로석 (1등급)","경로석 (1등급","경로석 (1등글)"])
+def test_other_scales_remain_independent_when_first_title_is_incomplete_or_modified(name):
+    from play_runtime.vision_score_scene import Reader
+    from unittest.mock import Mock
+    reader=Reader()
+    frame=np.zeros((576,960,3),np.uint8)
+    reader.bind(frame,np.zeros((1351,2560,3),np.uint8),1.)
+    title=dict(text=name,x=105,y=3,w=60,h=11)
+    level=dict(text="몬스터 레벨: 65",x=102,y=23,w=76,h=10)
+    correct=[dict(title,text="경로석 (1등급)"),level]
+    reader._tooltip_scan=Mock(return_value=((0,10,274,83),[title,level],[title],None))
+    reader.region=Mock(return_value=correct)
+    assert reader.confirmed_waystone(frame,(31,195),1,{})
+    reader._tooltip_scan.return_value=((0,10,274,83),[title,dict(level,text="몬스터 레벨: 69")],[title],None)
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader._tooltip_scan.return_value=((0,10,274,83),[dict(title,text="경로석 (2등급)")],[title],None)
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.close()
+
+
+def test_ambiguous_wide_tooltip_does_not_count_partial_crops():
+    from play_runtime.vision_score_scene import Reader
+    from unittest.mock import Mock
+    reader=Reader()
+    frame=np.zeros((576,960,3),np.uint8)
+    reader.bind(frame,np.zeros((1351,2560,3),np.uint8),1.)
+    title=dict(text="경로석 (1등급)",x=148,y=2,w=52,h=9)
+    unclear=[title,dict(text="몬스터 레벨%5")]
+    good=[title,dict(text="몬스터 레벨: 65")]
+    reader._tooltip_scan=Mock(return_value=((0,10,274,83),unclear,[title],None))
+    reader.region=lambda f,b,s:good if b==(122,10,226,83) and s in (3.5,4.5) else unclear
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.region=lambda f,b,s:good if b==(0,10,274,83) and s in (3.5,4.5) else unclear
+    assert reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.region=lambda f,b,s:good if s==3.5 else unclear
+    assert not reader.confirmed_waystone(frame,(31,195),1,{})
+    reader.close()
+
+
 def test_dispatch_requires_matching_action_and_scene():
     from play_runtime.vision_score_scene import guided_action_present
     goal = Option("click", point=(490,290), label="device")
