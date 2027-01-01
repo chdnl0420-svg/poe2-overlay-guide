@@ -1,4 +1,4 @@
-from collections import Counter
+from collections import Counter,deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -289,6 +289,8 @@ class ScoreRun:
         self._panel_context=None
         self._panel_facts=set()
         self._panel_idle=None
+        self._walk_context=None
+        self._walk_views=deque(maxlen=128)
         self._prev_zone_tick_at = 0.0
         self._last_boss_seen = -100.0
         self._next_banner_check = 0.0
@@ -781,6 +783,20 @@ class ScoreRun:
             return 0.0
         return max(0.0, float(captured - self._stagnant_since))
 
+    def _walk_repeated(self,zone,before,after):
+        context=(zone,self.book.cycles,self.book.supplied,frozenset(self._panel_facts))
+        if self._walk_context!=context:
+            self._walk_views.clear()
+            self._walk_context=context
+        def signature(frame):
+            return cv2.resize(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY),(64,36),interpolation=cv2.INTER_AREA)
+        self._walk_views.append(signature(before))
+        last=signature(after)
+        history=np.stack(self._walk_views)
+        visible=np.maximum(history,last)>12
+        changed=(np.abs(history.astype(np.int16)-last)>25)&visible
+        return bool(np.any(changed.sum(axis=(1,2))<=.08*visible.sum(axis=(1,2))))
+
     def _panel_result(self,previous,scene,zone,captured,score,supplied):
         context=(zone,self.book.cycles)
         if context!=self._panel_context:
@@ -1076,7 +1092,7 @@ class ScoreRun:
                 self.approach.clear()
                 if previous.screen=="hideout" and previous.action.label in PANELS and valid_score:
                     rn_score = min(0.,rn_score)
-            elif (scene.screen==previous.screen=="hideout" and previous.landmarks
+            elif (scene.screen==previous.screen=="hideout"
                     and previous.action.kind=="play" and previous.action.keys
                     and all(k.startswith("move_") for k in previous.action.keys)):
                 from .vision_io_core import estimate_background_shift_vec
@@ -1084,8 +1100,9 @@ class ScoreRun:
                 deferred = self.approach.move(zone,previous.landmarks,landmarks,shift,previous)
                 if deferred:
                     rn_score = 0.
-                elif self.approach.paths:
-                    rn_score = min(0.,rn_score)
+                else:
+                    cost=captured-previous.captured if self._walk_repeated(zone,before_frame,frame) else 0.
+                    rn_score=min(-cost,rn_score)
             elif (previous.screen=="hideout" and previous.action.kind=="click" and previous.action.label in PANELS):
                 covered = _in_forbidden_ui(scene.signals) or (scene.screen=="atlas" and "atlas" not in scene.signals)
                 rn_score,delayed = self.approach.confirm(zone,previous.observed_target,

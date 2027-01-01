@@ -6,6 +6,15 @@ import pytest
 from play_runtime.vision_score_scene import Option, Scene, Target, guided_options
 
 
+def test_world_labels_are_not_workbench_title_evidence():
+    from play_runtime.vision_score_scene import _has_workbench_title_box
+    row=dict(x=60,y=7,w=74,h=14)
+    assert not _has_workbench_title_box([dict(row,text="길드 보관함")])
+    assert not _has_workbench_title_box([dict(row,text="임의의 이름")])
+    assert _has_workbench_title_box([dict(row,text="분해 작업대")])
+    assert _has_workbench_title_box([dict(row,text="제련 장인의"),dict(row,x=140,text="작업대")])
+
+
 def test_hideout_choices_contain_observed_device_and_movement_only():
     scene = Scene("hideout", (Target("device", (490, 290)), Target("stone", (700, 190))),
                   inventory_closed=True)

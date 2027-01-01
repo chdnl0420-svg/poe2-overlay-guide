@@ -2,6 +2,34 @@ import numpy as np
 import pytest
 
 
+def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monkeypatch):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    from play_runtime import vision_io_core
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(2.5,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda s,m:1
+    rng=np.random.default_rng(56)
+    frames=rng.integers(30,180,size=(2,576,960,3),dtype=np.uint8)
+    monkeypatch.setattr(vision_io_core,"estimate_background_shift_vec",lambda a,b:(77.,0.,77.))
+    def walk(t,image):
+        view=Scene("hideout",inventory_closed=True)
+        step=run.offer(image,captured=t,zone="HideoutA:1",kind="hideout",bound=("move_left",),scene=view)
+        assert step.action.kind=="play"
+        run.ack(step,True,t+.01)
+        return run.last_rewards.get("reward_net",0.)
+    try:
+        walk(1.,frames[0])
+        assert walk(2.,frames[1])<=0.
+        assert walk(3.,frames[0])<0.
+        assert walk(4.,frames[0])<0.
+    finally:
+        run.close()
+
+
 def test_panel_reward_requires_real_new_progress_not_an_idle_or_repeated_view(tmp_path):
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import Scene

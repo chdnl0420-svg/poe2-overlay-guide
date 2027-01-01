@@ -1461,18 +1461,7 @@ def _has_workbench_chrome(frame, cx, cy):
 
 
 def _has_workbench_title_box(rows):
-    kept = []
-    for r in rows:
-        part = "".join(re.findall(r"[가-힣a-z0-9]", r.get("text", "").lower()))
-        if r.get("w", 0) >= 14 and len(part) > 1 and 8 <= r.get("h", 0) <= 22:
-            kept.append(r)
-    if not kept:
-        return False
-    if len(kept) == 1:
-        return kept[0].get("w", 0) >= 28
-    top_y = min(r.get("y", 0) + r.get("h", 0) / 2. for r in kept)
-    same_line = [r for r in kept if abs((r.get("y", 0) + r.get("h", 0) / 2.) - top_y) <= 6.]
-    return sum(r.get("w", 0) for r in same_line) >= 28
+    return _is_workbench_title(rows)
 
 
 def workbench_modal_close(frame, reader=None):
