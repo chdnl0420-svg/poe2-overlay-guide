@@ -145,6 +145,28 @@ def atlas_observation(small):
     return scene.build_atlas_observation_from_frame(small,zone_kind="hideout")
 
 
+def same_node_scene(first,second,point,prior,current):
+    def near(a,b):
+        return max(abs(a[0]-b[0]),abs(a[1]-b[1]))<=1
+    if any(sum(near(p,point) for p in points)!=1 for points in (prior,current)):
+        return False
+    if sum(any(near(p,q) for q in current) for p in prior)<3:
+        return False
+    def details(frame):
+        gray=np.float32(cv2.cvtColor(frame[62:420,151:596],cv2.COLOR_BGR2GRAY))
+        return gray-cv2.GaussianBlur(gray,(9,9),1.5)
+    a,b=details(first),details(second)
+    window=cv2.createHanningWindow((a.shape[1],a.shape[0]),cv2.CV_32F)
+    (dx,dy),quality=cv2.phaseCorrelate(a,b,window)
+    return quality>=.5 and max(abs(dx),abs(dy))<=1.
+
+
+def stable_node(first,second,point):
+    def points(view):
+        return tuple(t.point for t in view.targets if t.name=="node")
+    return same_node_scene(first.frame,second.frame,point,points(first),points(second))
+
+
 def confirm_atlas(raw,small,*,titles=None,allow_selected=False):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_atlas_top_chrome
@@ -181,7 +203,7 @@ def node_view(raw,small,reference,titles):
     matching=[p for p in points if max(abs(x-y) for x,y in zip(reference,p))<=1]
     if len(matching)!=1:
         raise RuntimeError("확인한 지도 지점이 이동했거나 가려졌습니다.")
-    view=scene.Scene("atlas",(scene.Target("node",reference),),frame=small,signals=("atlas",))
+    view=scene.Scene("atlas",tuple(scene.Target("node",p) for p in points),frame=small,signals=("atlas",))
     return view,scene.Option("click",point=reference,label="node")
 
 
@@ -343,7 +365,8 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
         before = save_observation(folder, "before", *first)
         current = capture()
         latest, choice = observed(reader,*current[:2],close,titles=titles,device=device,reference=action.point,node=node)
-        stable = (scene.stable_target_patch(view,latest,action.point) if close or node
+        stable = (stable_node(view,latest,action.point) if node else
+                  scene.stable_target_patch(view,latest,action.point) if close
                   else matching_label(first[0],current[0],action.point))
         if action != choice or current[2] != first[2] or not first[1] < current[1] or not stable:
             raise RuntimeError("시연 표지가 달라졌습니다.")
@@ -356,8 +379,8 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
     if node:
         small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
         live,_ = node_view(current[0],small,action.point,previous["titles"])
-        if (current[2]!=previous["cursor"] or not scene.stable_target_patch(latest,live,action.point)
-                or not scene.stable_target_patch(previous["node_view"],live,action.point)):
+        if (current[2]!=previous["cursor"] or not stable_node(latest,live,action.point)
+                or not stable_node(previous["node_view"],live,action.point)):
             raise RuntimeError("시연 전 지도 지점이나 커서가 바뀌었습니다.")
     elif close:
         small = cv2.resize(current[0],(960,576),interpolation=cv2.INTER_AREA)
@@ -374,7 +397,7 @@ def record(step, folder, previous, source, target, rect, signature, watch, send,
             if device:
                 points=available_nodes(small,atlas_observation(small),inventory_left=scene.inventory_boundary(rect[2],rect[3]))
                 flow["nodes"]={uuid.uuid4().hex:p for p in points}
-                flow["node_view"]=replace(latest,frame=small)
+                flow["node_view"]=replace(latest,frame=small,targets=tuple(scene.Target("node",p) for p in points))
                 result["nodes"]=flow["nodes"]
             check()
             return flow,result

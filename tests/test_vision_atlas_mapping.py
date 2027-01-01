@@ -373,6 +373,13 @@ def test_dynamic_node_panel_detects_upper_daegwangjang_lower_rocky_and_rejects_e
     assert obs_up.waystone_slot_point is not None and abs(obs_up.waystone_slot_point[1] - (_to_client_y(0.549) + dy)) < 0.015
     assert obs_up.node_panel_close_point is not None and abs(obs_up.node_panel_close_point[1] - (_to_client_y(0.373) + dy)) < 0.015
 
+    occluded = f_upper.copy()
+    occluded[int(.40*h):int(.86*h), :int(.40*w), :3] = 0
+    unknown = build_atlas_observation_from_frame(occluded, zone_kind="hideout", anchors=anc)
+    assert not unknown.inventory_open
+    assert not unknown.atlas_node_selected
+    assert not unknown.waystone_inserted
+
     f_low = _base_client_atlas_frame()
     lwy0, lwy1 = _to_client_y(0.520), _to_client_y(0.638)
     lay0, lay1 = _to_client_y(0.678), _to_client_y(0.712)

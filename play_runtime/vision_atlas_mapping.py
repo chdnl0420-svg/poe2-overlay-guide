@@ -583,6 +583,7 @@ def _evaluate_node_panel_at_offset(
         "activate_enabled": act_enabled,
         "activate_pt": (round(acx, 4), round(a_cy, 4)) if act_enabled else None,
         "waystone_inserted": slot_has_item,
+        "backdrop_visible": bool(left_wing.any() and right_wing.any()),
     }
 
 
@@ -689,7 +690,8 @@ def build_atlas_observation_from_frame(
                 dy=dy,
                 require_card_backdrop=(dy != 0.0),
             )
-            if cand is not None and (best_panel is None or cand["score"] > best_panel["score"]):
+            if (cand is not None and (inventory_open or cand["backdrop_visible"])
+                    and (best_panel is None or cand["score"] > best_panel["score"])):
                 best_panel = cand
         if best_panel is not None:
             atlas_node_selected = True

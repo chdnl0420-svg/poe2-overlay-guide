@@ -415,6 +415,21 @@ def test_only_a_current_one_use_node_reference_can_move_the_cursor(monkeypatch,t
     page._launch.assert_called_once()
 
 
+def test_hover_change_cannot_replace_a_map_landmark_or_hide_panning():
+    from play_runtime import guide_demonstrations as d
+    rng=np.random.default_rng(4100)
+    old=rng.integers(5,100,(576,960,3),dtype=np.uint8)
+    new=old.copy()
+    new[220:315,370:584]=14
+    point=(467,215)
+    nodes=(point,(220,150),(335,320),(506,300))
+    assert d.same_node_scene(old,new,point,nodes,nodes)
+    assert not d.same_node_scene(old,new,point,nodes,nodes[1:])
+    assert not d.same_node_scene(old,new,point,nodes,(point,))
+    assert not d.same_node_scene(old,np.roll(old,12,axis=1),point,nodes,nodes)
+    assert not d.same_node_scene(old,np.zeros_like(old),point,nodes,nodes)
+
+
 def test_node_preview_requires_repeated_observations_and_no_activation(monkeypatch,tmp_path):
     from play_runtime import guide_demonstrations as d
     from play_runtime.vision_atlas_mapping import AtlasObservation
@@ -432,6 +447,7 @@ def test_node_preview_requires_repeated_observations_and_no_activation(monkeypat
     monkeypatch.setattr(d.scene,"Reader",lambda:reader)
     monkeypatch.setattr(d,"confirm_atlas",lambda *a,**kw:True)
     monkeypatch.setattr(d,"available_nodes",lambda *a,**kw:(point,))
+    monkeypatch.setattr(d,"same_node_scene",lambda *a:True)
     response=AtlasObservation("hideout",atlas_ui_open=True,atlas_node_selected=True,
                               activate_button_enabled=False,waystone_slot_point=(.4,.5))
     after=Mock(return_value=response)
