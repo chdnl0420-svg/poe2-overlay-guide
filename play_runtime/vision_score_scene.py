@@ -1746,6 +1746,20 @@ def matching_veiled_label(clear,current):
     return True
 
 
+def passive_grid_signature(frame):
+    area=frame[285:472,16:348]
+    gray=cv2.cvtColor(area,cv2.COLOR_BGR2GRAY).astype(np.int16)
+    edges=np.diff(gray,axis=0)
+    strong=(np.abs(edges)>18).mean(axis=1)>.72
+    if not _grid_bands(edges,np.flatnonzero(strong),area.shape[1]-55):
+        return None
+    bands=np.stack((strong,(edges>5).mean(axis=1)>.65,(edges<-5).mean(axis=1)>.65))
+    text=gray[435-285:,30-16:290-16]>105
+    if text.sum()<32 or text.mean()>.35:
+        return None
+    return hashlib.sha256(bands.tobytes()+text.tobytes()).digest()
+
+
 @dataclass(frozen=True,eq=False)
 class StockIdentity:
     shape: tuple
@@ -1760,6 +1774,7 @@ class StockIdentity:
     close: tuple | None=None
     completed: float | None=None
     panel_digest: bytes=b""
+    grid_digest: bytes | None=None
 
     @classmethod
     def observe(cls,scene,raw,action,zone,stamp,tier,reader):
@@ -1792,6 +1807,7 @@ class StockIdentity:
             return None
         identity=cls.capture(raw,box,action.point,zone,stamp,tier)
         return replace(identity,close=_stash_close(scene.frame),
+                       grid_digest=passive_grid_signature(scene.frame),
                        panel_digest=hashlib.sha256(scene.frame[285:472,16:348].tobytes()).digest())
 
     @classmethod
@@ -1819,9 +1835,12 @@ class StockIdentity:
         return (bool(self.panel_digest) and frame.shape==(576,960,3)
                 and hashlib.sha256(frame[285:472,16:348].tobytes()).digest()==self.panel_digest)
 
+    def same_passive_grid(self,frame):
+        return self.grid_digest is not None and passive_grid_signature(frame)==self.grid_digest
+
     def readback(self,reader,scene,raw,frame,cursor,zone,stamp):
         from .vision_waystone_supply import strict_waystone_level,_bag_stock
-        if (scene.screen!="stash" or set(scene.signals)!={"covered"} or not self.unchanged_panel(frame)
+        if (scene.screen!="stash" or set(scene.signals)!={"covered"} or not self.same_passive_grid(frame)
                 or not self.close or not scene.header_point or reader.frame is not frame
                 or reader.original is not raw or reader.captured!=stamp
                 or not self.matches(raw,cursor,zone,stamp,reader.desired_tier)
@@ -1830,10 +1849,8 @@ class StockIdentity:
         from .vision_atlas_mapping import _detect_inventory_panel_header
         if not _detect_inventory_panel_header(frame,576,960,client_y=True):
             return None
-        edges=np.diff(cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
-        rows=np.flatnonzero((np.abs(edges)>18).mean(axis=1)>.72)
         width=stash_panel_width(frame,self.close)
-        if width is None or not _periodic_grid_edges(edges,rows,width-14,frame):
+        if width is None:
             return None
         bag,free,_=_bag_stock(reader,frame,None,self.tier)
         if bag!=0 or not free:
@@ -1941,7 +1958,7 @@ def _separate_sidebar(frame,edges,strong,outer,crossing):
     return True
 
 
-def _periodic_grid_edges(edges,strong,outer,frame=None):
+def _grid_bands(edges,strong,outer):
     bands=np.split(strong,np.flatnonzero(np.diff(strong)>3)+1)
     if len(bands)<4 or any(len(band)<2 or band[-1]-band[0]>3 for band in bands):
         return False
@@ -1956,6 +1973,12 @@ def _periodic_grid_edges(edges,strong,outer,frame=None):
         signs=np.sign(np.median(edges[band,:outer],axis=1))
         if not (signs[0]*signs[-1]<0):
             return False
+    return True
+
+
+def _periodic_grid_edges(edges,strong,outer,frame=None):
+    if not _grid_bands(edges,strong,outer):
+        return False
     continuous=np.abs(edges)>5
     crossing=(continuous[:,:outer].mean(axis=1)>.65)&(continuous[:,outer:].mean(axis=1)>=.4)
     return not crossing.any() or _separate_sidebar(frame,edges,strong,outer,np.flatnonzero(crossing))

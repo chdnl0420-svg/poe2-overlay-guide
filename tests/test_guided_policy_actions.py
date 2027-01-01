@@ -97,6 +97,28 @@ def test_translucent_label_needs_current_matching_text_and_distinct_foreground()
     assert not matching_veiled_label(np.full_like(title,200),np.full_like(title,50))
 
 
+def test_passive_storage_signature_fails_on_chat_even_with_same_grid():
+    from play_runtime.vision_score_scene import passive_grid_signature
+    frame=np.zeros((576,960,3),np.uint8)
+    for y in (286,312,338,364,393):
+        frame[y,16:302]=96
+    frame[450:461:2,50:239:3]=210
+    reference=passive_grid_signature(frame)
+    assert reference is not None
+    ambient=frame.copy()
+    ambient[325:349,332:346]=2
+    assert passive_grid_signature(ambient)==reference
+    for y in (303,381,393,409,445):
+        changed=ambient.copy()
+        changed[y:y+19,16:348]=31
+        assert passive_grid_signature(changed)!=reference
+    dim=frame.copy()
+    dim[400:431,16:348]+=7
+    assert passive_grid_signature(dim)!=reference
+    frame[450:461:2,50:239:3]=0
+    assert passive_grid_signature(frame)!=reference
+
+
 def test_storage_identity_is_bound_to_visible_glyphs_slot_context_and_time():
     from dataclasses import replace
     import hashlib

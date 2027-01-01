@@ -4290,7 +4290,7 @@ def _score_frame_safety(frame, *, inspected_panel=None):
                 and ((close and stash_border_only(frame, close)) or occluded_title)
             )
             if (not stash_ok and inspected_panel is not None and not close and inv_close
-                    and inspected_panel.close and inspected_panel.unchanged_panel(frame)
+                    and inspected_panel.close and inspected_panel.same_passive_grid(frame)
                     and _detect_inventory_panel_header(frame,576,960,client_y=True)
                     and stash_border_only(frame,inspected_panel.close)):
                 stash_ok=True

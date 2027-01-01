@@ -1005,7 +1005,8 @@ class ScoreRun:
         if ref is not None:
             self._stock_checks=dict(prior_hover=True,same_point=bool(cursor==ref.point),
                                     same_zone=bool(zone==self.book.private_hub),need_supply=bool(self.book.need_supply),
-                                    same_chat_area=bool(ref.unchanged_panel(frame)),confirmed=False)
+                                    same_chat_area=bool(ref.unchanged_panel(frame)),
+                                    same_grid=bool(ref.same_passive_grid(frame)),confirmed=False)
         if ref is not None and not (kind=="hideout" and zone==self.book.private_hub and self.book.need_supply
                                     and ref.matches(raw,cursor,zone,captured,self.book.desired_tier)):
             ref=self._stock_reference=None
