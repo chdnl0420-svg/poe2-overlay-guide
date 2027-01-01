@@ -468,6 +468,28 @@ def test_ambiguous_wide_tooltip_does_not_count_partial_crops():
     reader.close()
 
 
+def test_tooltip_ocr_compares_distinct_rendered_widths_on_large_clients():
+    from play_runtime.vision_score_scene import Reader
+    from unittest.mock import Mock
+    reader=Reader()
+    frame=np.zeros((576,960,3),np.uint8)
+    raw=np.zeros((1351,2560,3),np.uint8)
+    reader.bind(frame,raw,1.)
+    title=dict(text="경로석 (1등급)",x=148,y=2,w=52,h=9)
+    blurry=[title,dict(text="흐림",x=140,y=21,w=65,h=14)]
+    good=[title,dict(text="몬스터 레벨: 65",x=140,y=21,w=65,h=14)]
+    reader._tooltip_scan=Mock(return_value=((0,10,274,83),blurry,[title],None))
+    widths=[]
+    def read(patch,scale):
+        width=round(patch.shape[1]*scale)
+        widths.append(width)
+        return good if any(abs(width-274*s)<3 for s in (4.,5.)) else blurry
+    reader.read_text=read
+    assert reader.confirmed_waystone(frame,(31,195),1,{})
+    assert len(widths)==len(set(widths))
+    reader.close()
+
+
 def test_dispatch_requires_matching_action_and_scene():
     from play_runtime.vision_score_scene import guided_action_present
     goal = Option("click", point=(490,290), label="device")

@@ -3140,10 +3140,19 @@ class Reader:
             return False
         expected=_WAYSTONE_LEVELS[tier-1]
         confirmed=set()
-        for scale in (4.,3.,5.,3.5,4.5,2.5):
-            if not scale.is_integer() and len(confirmed)>=2:
+        sx=self.original.shape[1]/960.
+        divisor=2. if sx>=2. else sx
+        sampled=set()
+        scales=[value*divisor/sx for value in (4.,3.,5.,3.5,4.5,2.5)]
+        for step,scale in enumerate((4.,*scales,3.5,4.5)):
+            if step>=4 and len(confirmed)>=2:
                 break
-            rows=first if scale==4. else self.region(frame,bounds,scale)
+            source_width=round(bounds[2]*sx)-round(bounds[0]*sx)
+            pixels=round(source_width*max(1.,scale/divisor))
+            if pixels in sampled:
+                continue
+            sampled.add(pixels)
+            rows=first if step==0 else self.region(frame,bounds,scale)
             lines=[r["text"] for r in rows]
             hints=[v for v in (_tooltip_tier_hint(t) for t in lines) if v is not None]
             if len(hints)>1 or any(v!=tier for v in hints):
@@ -3156,8 +3165,9 @@ class Reader:
                     checks["level_conflict"]=True
                     return False
             if strict_waystone_level(rows,tier):
-                confirmed.add(scale)
+                confirmed.add(pixels)
             checks["reads_ok"]=len(confirmed)
+            checks["read_widths"]=sorted(sampled)
         return len(confirmed)>=2
 
     def item_tier(self, frame, cursor):
