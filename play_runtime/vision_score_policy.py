@@ -707,7 +707,7 @@ class ScorePolicy:
                     geometry_ids=np.asarray(indices), pixel_choices=np.concatenate(pixels))
 
     def update(self, state, action, reward, next_state, next_actions, *,
-               bootstrap_blocked=False, online=False, label=""):
+               bootstrap_blocked=False, online=False, label="", unique_target=False):
         x = _matrix([state], self.state_dim)[0]
         a = _matrix([action], self.action_dim)[0]
         if not np.isfinite(reward) or (next_state is None) != (next_actions is None):
@@ -720,7 +720,7 @@ class ScorePolicy:
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
         if online and self.choice_head is not None and self.choice_head.tracks(x):
-            self.observations.append((x.copy(),a.copy(),label,transition[2]))
+            self.observations.append((x.copy(),a.copy(),label,transition[2],unique_target))
         if online and (self.pretrained or self.updates >= 100):
             if not self._anchored_frozen:
                 self._anchor_weights = self.weights.copy()

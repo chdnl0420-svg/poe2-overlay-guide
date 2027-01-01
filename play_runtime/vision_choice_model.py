@@ -186,17 +186,35 @@ class ChoiceHead:
         keys=[(name,option[:27].tobytes()) for name,option in zip(labels,actions)]
         matches={key:[] for key in keys}
         zone=state[_ZONE].tobytes()
-        for x,a,name,outcome in observations:
+        labels=tuple(labels)
+        single={name:i for i,name in enumerate(labels) if self.version==2 and name
+                and labels.count(name)==1 and actions[i,2]>.5}
+        for x,a,name,outcome,unique in observations:
+            if x[_ZONE].tobytes()!=zone:
+                continue
+            if self.version==2 and name and (x[-14]!=state[-14] or not np.array_equal(x[-3:],state[-3:])):
+                continue
             group=matches.get((name,a[:27].tobytes()))
-            if group is not None and x[_ZONE].tobytes()==zone:
-                group.append((x[:_VIEW],outcome))
+            distance=0.
+            if group is None and unique and name in single:
+                i=single[name]
+                candidate=actions[i]
+                if not np.array_equal(a[:21],candidate[:21]) or not np.array_equal(a[23:27],candidate[23:27]):
+                    continue
+                delta=a[27:123]-candidate[27:123]
+                distance=float(delta@delta)
+                if distance>=1.:
+                    continue
+                group=matches[keys[i]]
+            if group is not None:
+                group.append((x[:_VIEW],outcome,distance))
         for i,key in enumerate(keys):
             if not matches[key]:
                 continue
-            frames,returns=zip(*matches[key])
+            frames,returns,displacements=zip(*matches[key])
             diff=_context_view(np.stack(frames),self.version)-_context_view(state,self.version)
             squared=np.einsum("ij,ij->i",diff,diff)
-            support=np.square(np.maximum(0.,1.-squared/self.width**2))
+            support=np.square(np.maximum(0.,1.-squared/self.width**2-displacements))
             scores[i]=(scores[i]+scale*(support @ returns))/(1.+support.sum())
 
     def _fit_context(self, examples, cancel):

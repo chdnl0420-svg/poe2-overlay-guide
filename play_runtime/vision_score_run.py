@@ -258,6 +258,7 @@ class ScoreRun:
         self.log_path = folder / "decisions.jsonl"
         self.journal = DecisionJournal(self.log_path)
         self.zone = ""
+        self._feedback_zone = ""
         self.pending = self.proposal = None
         self._awaiting_result = None
         self._pending_ctx = None
@@ -1247,7 +1248,9 @@ class ScoreRun:
                     None if terminal else state,
                     None if terminal else vectors,
                     online=True,
-                    **({"label":previous.action.label} if getattr(self.policy,"choice_head",None) is not None else {}),
+                    **({"label":previous.action.label,
+                        "unique_target":bool(previous.observed_target and previous.targets.count(previous.action.label)==1)}
+                       if getattr(self.policy,"choice_head",None) is not None else {}),
                 )
             self.totals.update(self.rewards)
             self.last_rewards = dict(self.rewards)
@@ -1280,6 +1283,10 @@ class ScoreRun:
             self.pending = None
             self.rewards.clear()
         if getattr(self.policy,"choice_head",None) is not None:
+            if self._feedback_zone and zone and self._feedback_zone!=zone:
+                self.policy.begin_area()
+            if zone:
+                self._feedback_zone=zone
             index = self.policy.choose(state, vectors, labels=[item.label for item in choices])
         else:
             index = self.policy.choose(state, vectors)

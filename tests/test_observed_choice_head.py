@@ -42,6 +42,37 @@ def test_online_outcomes_reverse_overconfident_choices_only_in_observed_context(
         assert np.isfinite(p.choice_distribution(x,actions,labels)).all()
 
 
+@pytest.mark.parametrize("target",["device","stash","ring"])
+def test_online_feedback_follows_a_single_observation_across_small_camera_shifts(tmp_path,target):
+    from play_runtime.vision_choice_model import ChoiceHead
+    state,_=fixture_choices()
+    frame=np.full((576,960,3),60,np.uint8)
+    def options(*xs):
+        return pure_features(frame,[Option("wait")]+[Option("click",point=(x,190),label=target) for x in xs])
+    values=options(444)
+    labels=["",target]
+    p=ScorePolicy(tmp_path,1440,256,seed=12)
+    p.set_choice_head(ChoiceHead.learn([(state,values,labels,1,1.)],[],[],Event(),version=2))
+    for _ in range(6):
+        p.update(state,values[1],-2.,state,values,online=True,label=target,unique_target=True)
+    def verdict(x,*points):
+        return p.choice_distribution(x,options(*points),[""]+[target]*len(points))[0]
+    assert verdict(state,445)>.9 and verdict(state,458)>.9
+    assert verdict(state,445,452)<.1 and verdict(state,775)<.1
+    changed=state.copy()
+    changed[:1008]+=.5
+    assert verdict(changed,445)<.1
+    changed=state.copy()
+    changed[-3]=1.
+    assert verdict(changed,445)<.1
+    assert verdict(changed,444)<.1
+    p.begin_area()
+    for _ in range(6):
+        p.update(state,values[1],-2.,state,values,online=True,label=target,unique_target=False)
+    assert verdict(state,445)<.1
+    assert verdict(state,444)>.9
+
+
 def test_same_pixels_learn_different_outcomes_without_priority_or_order_bias(tmp_path):
     from play_runtime.vision_choice_model import ChoiceHead
     state,options=fixture_choices()
