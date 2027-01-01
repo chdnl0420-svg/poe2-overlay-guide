@@ -47,6 +47,31 @@ def test_only_actual_matching_inputs_can_be_replayed(tmp_path):
         proof(folder,original)
 
 
+def test_stationary_external_cursor_is_not_a_wasd_target(tmp_path):
+    from tools.verified_guide_feedback import proof
+    folder,row=recording(tmp_path)
+    for field in ("before","proof","after"):
+        row[field]["cursor"]=[1034,-18]
+    def inspect():
+        source=folder/"evidence.json"
+        source.write_text(json.dumps(row))
+        return proof(folder,hashlib.sha256(source.read_bytes()).hexdigest())
+    assert inspect().row["input"]=="press_key"
+    row["after"]["cursor"]=[1034,-19]
+    with pytest.raises(ValueError):
+        inspect()
+    row["after"]["cursor"]=[1034,-18]
+    row.update(input="mouse_curve",step="point_device",point=[434,185],outcome="pointed")
+    row.pop("key")
+    row["after"]["cursor"]=[434,185]
+    with pytest.raises(ValueError):
+        inspect()
+    row["after"]["cursor"]=[1034,-18]
+    row.update(input="click",step="open_device",point=[1034,-18],button="left",clicks=1,outcome="atlas")
+    with pytest.raises(ValueError):
+        inspect()
+
+
 def test_no_duplicate_actions_or_screen_leakage_into_validation():
     from tools.verified_guide_feedback import check_split
     from types import SimpleNamespace
@@ -121,6 +146,33 @@ def test_brief_occlusion_preserves_only_verified_net_progress_not_the_hidden_ste
         assert credited_rows([a,broken,c,click])=={"opened":1.4}
     with pytest.raises(ValueError):
         credited_rows([a,b,c,dict(click,split="validation")])
+
+
+def test_verified_walk_gains_before_first_marker_only_after_bound_arrival():
+    from tools.verified_guide_feedback import credited_rows
+    marker=lambda y:[("device",480,y)] if y else []
+    def walk(n,before,after,shift):
+        return dict(key=str(n),issued=n,step="move_up",source="hideout",destination="hideout",
+                    before=marker(before),after=marker(after),shift=(0.,shift,abs(shift)),zone="A",
+                    raw_score=2.,episode="one",continuous=n>1,game=[1,2,3])
+    first=walk(1,None,None,60.)
+    reveal=walk(2,None,120,50.)
+    approach=walk(3,120,165,45.)
+    click=dict(key="open",step="open_device",source="hideout",destination="atlas",zone="A",
+               target=("device",480,165),episode="one",raw_score=2.,issued=4.,continuous=True,game=[1,2,3])
+    assert not credited_rows([first,reveal,approach])
+    score=credited_rows([first,reveal,approach,click])
+    assert all(score.get(key,0)>0 for key in ("1","2","3","open"))
+    assert sum(score.values())==pytest.approx(2.)
+    loss=walk(3,120,None,60.)
+    back=walk(4,None,165,-15.)
+    interrupted=credited_rows([first,reveal,loss,back,dict(click,issued=5.)])
+    assert set(interrupted)=={"1","2","open"}
+    assert sum(interrupted.values())==pytest.approx(2.)
+    for bad in (dict(reveal,continuous=False),dict(first,game=[2,1,3]),dict(first,shift=(0.,0.,0.)),
+                dict(first,shift=(0.,-60.,60.))):
+        rows=[first,bad] if bad["key"]=="2" else [bad,reveal]
+        assert "1" not in credited_rows(rows+[approach,click])
 
 
 def test_archived_positive_cannot_teach_a_misopened_stash_or_replace_an_existing_checkpoint(monkeypatch,tmp_path):

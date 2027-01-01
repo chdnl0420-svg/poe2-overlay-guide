@@ -161,6 +161,23 @@ class ChoiceHead:
             raise ValueError("invalid observed scores")
         return scores
 
+    def condition(self, scores, state, actions, labels, observations):
+        keys=[(name,option[:27].tobytes()) for name,option in zip(labels,actions)]
+        matches={key:[] for key in keys}
+        zone=state[_ZONE].tobytes()
+        for x,a,name,outcome in observations:
+            group=matches.get((name,a[:27].tobytes()))
+            if group is not None and x[_ZONE].tobytes()==zone:
+                group.append((x[:_VIEW],outcome))
+        for i,key in enumerate(keys):
+            if not matches[key]:
+                continue
+            frames,returns=zip(*matches[key])
+            diff=np.stack(frames)-state[:_VIEW]
+            squared=np.einsum("ij,ij->i",diff,diff)
+            support=np.square(np.maximum(0.,1.-squared/self.width**2))
+            scores[i]=(scores[i]+self.scale*(support @ returns))/(1.+support.sum())
+
     def _fit_context(self, examples, cancel):
         count = len(self.anchors)
         distances = np.empty((count, count))

@@ -402,6 +402,13 @@ def test_dynamic_node_panel_detects_upper_daegwangjang_lower_rocky_and_rejects_e
     assert obs_em.atlas_node_selected is False
     assert obs_em.waystone_inserted is False
 
+    terrain = _base_client_atlas_frame()
+    terrain[int(.30*h):int(.88*h),int(.27*w):int(.61*w),:3]=(14,14,14)
+    terrain[int(lay0*h):int(lay1*h):2,int(.412*w):int(.451*w):3,:3]=(94,140,200)
+    unselected=build_atlas_observation_from_frame(terrain,zone_kind="hideout",anchors=anc)
+    assert unselected.atlas_ui_open and not unselected.atlas_node_selected
+    assert not unselected.waystone_inserted and unselected.activate_button_point is None
+
 
 def test_is_active_ingame_hud_tolerates_bottom_strip_crop_drift_when_globes_and_skills_strong():
     import numpy as np

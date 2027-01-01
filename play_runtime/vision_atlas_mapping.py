@@ -577,13 +577,18 @@ def _evaluate_node_panel_at_offset(
         score += max(0.0, 22.0 - w_mean)
     elif slot_has_item:
         score += 18.0
+    pad=max(2,round((w_y1-w_y0)*h*.15))
+    grid=bgr[max(0,round(w_y0*h)-pad):round(w_y1*h)+pad,round(wx0*w):round(wx1*w),:3]
+    edges=grid.astype("float32").mean(axis=2)
+    support=(abs(edges[1:]-edges[:-1])>10.).mean(axis=1)
+    framed=bool(len(support)>4*pad and support[:2*pad].max()>.4 and support[-2*pad:].max()>.4)
     return {
         "dy": dy,
         "score": score,
         "activate_enabled": act_enabled,
         "activate_pt": (round(acx, 4), round(a_cy, 4)) if act_enabled else None,
         "waystone_inserted": slot_has_item,
-        "backdrop_visible": bool(left_wing.any() and right_wing.any()),
+        "backdrop_visible": bool(framed and left_wing.any() and right_wing.any()),
     }
 
 

@@ -522,6 +522,7 @@ class ScorePolicy:
         self.updates = 0
         self.last_saved_sha256 = None
         self.replay = deque(maxlen=2048)
+        self.observations = deque(maxlen=self.replay.maxlen)
         self._persist_replay = True
         self._save_lock = threading.Lock()
         self._save_state_lock = threading.Lock()
@@ -546,10 +547,12 @@ class ScorePolicy:
         return np.column_stack((np.tanh(x @ encoder) * .25, np.ones(len(x), np.float32)))
 
     def begin_area(self):
+        self.observations.clear()
         self.trace_start=self.updates
         self.episode_start=self.updates
 
     def begin_guided_replay(self):
+        self.observations.clear()
         self.replay.clear()
         self.skips.clear()
         self._persist_replay = False
@@ -559,6 +562,7 @@ class ScorePolicy:
         if not self._compact_replay or not isinstance(head, ChoiceHead):
             raise ValueError("unsupported choice model")
         self.choice_head = ChoiceHead.unpack(head.packed())
+        self.observations.clear()
         self.choice_anchor = self.weights.copy()
         self._saved_updates = -1
 
@@ -571,6 +575,8 @@ class ScorePolicy:
             raise ValueError("missing online anchor")
         hidden = self._hidden(_matrix([state], self.state_dim), self.encoder)
         score += m @ (hidden @ (self.weights-self.choice_anchor))[0] / .24
+        if self.observations:
+            self.choice_head.condition(score,state,m,labels,self.observations)
         probabilities = np.exp(score - score.max())
         return probabilities / probabilities.sum()
 
@@ -689,7 +695,7 @@ class ScorePolicy:
                     geometry_ids=np.asarray(indices), pixel_choices=np.concatenate(pixels))
 
     def update(self, state, action, reward, next_state, next_actions, *,
-               bootstrap_blocked=False, online=False):
+               bootstrap_blocked=False, online=False, label=""):
         x = _matrix([state], self.state_dim)[0]
         a = _matrix([action], self.action_dim)[0]
         if not np.isfinite(reward) or (next_state is None) != (next_actions is None):
@@ -701,6 +707,8 @@ class ScorePolicy:
             nx = _matrix([next_state], self.state_dim)[0]
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -16, 5)), nx, na
+        if online and self.choice_head is not None and self.choice_head.supports(x):
+            self.observations.append((x.copy(),a.copy(),label,transition[2]))
         if online and (self.pretrained or self.updates >= 100):
             if not self._anchored_frozen:
                 self._anchor_weights = self.weights.copy()

@@ -1110,6 +1110,7 @@ class ScoreRun:
                     None if terminal else state,
                     None if terminal else vectors,
                     online=True,
+                    **({"label":previous.action.label} if getattr(self.policy,"choice_head",None) is not None else {}),
                 )
             self.totals.update(self.rewards)
             self.last_rewards = dict(self.rewards)

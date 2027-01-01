@@ -13,6 +13,35 @@ def fixture_choices():
     return encode_visual_state(frame,zone_kind="hideout"),pure_features(frame,opts)
 
 
+def test_online_outcomes_reverse_overconfident_choices_only_in_observed_context(tmp_path):
+    from play_runtime.vision_choice_model import ChoiceHead
+    x,_=fixture_choices()
+    opts=[Option("play",keys=(key,),duration=.58) for key in ("move_left","move_right")]
+    actions=pure_features(np.zeros((576,960,3),np.uint8),opts)
+    labels=["",""]
+    for selected in range(2):
+        p=ScorePolicy(tmp_path/str(selected),1440,256,seed=12)
+        p.set_choice_head(ChoiceHead.learn([(x,actions,labels,selected,1.)],[],[],Event()))
+        p.begin_guided_replay()
+        p.pretrained=True
+        assert p.choice_distribution(x,actions,labels)[selected]>.99
+        for _ in range(6):
+            p.update(x,actions[selected],-2.5,x,actions,online=True)
+        assert p.choice_distribution(x,actions,labels)[selected]<.5
+        other=x.copy()
+        other[:1008]+=1.
+        assert p.choice_distribution(other,actions,labels)[selected]>.99
+        p.begin_area()
+        assert p.choice_distribution(x,actions,labels)[selected]>.99
+        for _ in range(6):
+            p.update(x,actions[selected],-2.5,x,actions,online=True)
+        assert p.choice_distribution(x,actions,labels)[selected]<.5
+        for _ in range(12):
+            p.update(x,actions[selected],3.,x,actions,online=True)
+        assert p.choice_distribution(x,actions,labels)[selected]>.5
+        assert np.isfinite(p.choice_distribution(x,actions,labels)).all()
+
+
 def test_same_pixels_learn_different_outcomes_without_priority_or_order_bias(tmp_path):
     from play_runtime.vision_choice_model import ChoiceHead
     state,options=fixture_choices()

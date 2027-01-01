@@ -56,7 +56,11 @@ def proof(folder,expected):
         if digest!=info.get("sha256") or not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("frame digest mismatch")
         frame=cv2.imdecode(np.frombuffer(data,np.uint8),cv2.IMREAD_COLOR)
-        if frame is None or not _valid_point(info.get("cursor"),frame.shape):
+        cursor=info.get("cursor")
+        target=row.get("input")!="press_key"
+        if (frame is None or not isinstance(cursor,list) or len(cursor)!=2
+                or not all(type(n) is int and -(2**31)<=n<2**31 for n in cursor)
+                or target and not _valid_point(cursor,frame.shape)):
             raise ValueError("invalid frame or cursor")
         if frames and frames[0].shape!=frame.shape:
             raise ValueError("changed client rectangle")
@@ -104,7 +108,7 @@ def _input(row,digests,frame,after):
     elif row.get("input")=="press_key":
         movement={"move_up":"W","move_left":"A","move_down":"S","move_right":"D"}
         if (step not in movement or row.get("key")!=movement[step] or row.get("holdMs")!=180
-                or row.get("outcome")!="needs_review" or "button" in row or "clicks" in row):
+                or row.get("outcome")!="needs_review" or "button" in row or "clicks" in row or "point" in row):
             raise ValueError("unknown movement")
     else:
         raise ValueError("unsupported input")
@@ -140,6 +144,53 @@ def continuous_view(previous,current):
     frames=[cv2.resize(image,(240,144),interpolation=cv2.INTER_AREA) for image in (previous,current)]
     delta=cv2.absdiff(*frames).max(axis=2)
     return bool(np.mean(delta>25)<.08 and all(np.std(f)>5 for f in frames))
+
+
+def approach_history(moves,target,score):
+    name,x,y=target
+    if (not moves or any(p[0]==name for p in moves[0]["before"])
+            or [p for p in moves[-1]["after"] if p[0]==name]!=[target]):
+        return []
+    point=np.asarray((x,y),dtype=float)
+    centre=np.asarray((480.,264.))
+    finish=np.linalg.norm(point-centre)
+    reveal=next((i for i,row in enumerate(moves)
+                 if any(p[0]==name for p in row["before"]+row["after"])),None)
+    if reveal is None:
+        return []
+    stop=reveal+int(not any(p[0]==name for p in moves[reveal]["before"]))
+    arc=0.
+    positions=[]
+    for step in reversed(moves):
+        dx,dy,travel=step["shift"]
+        if not all(map(math.isfinite,(dx,dy,travel))) or abs(math.hypot(dx,dy)-travel)>1.:
+            return []
+        for phase in ("after","before"):
+            if phase=="before" and travel>=3.:
+                point=point-(dx,dy)
+                arc+=travel
+            marks=[p[1:] for p in step[phase] if p[0]==name]
+            if len(marks)>1:
+                return []
+            if marks:
+                if math.dist(point,marks[0])>arc*.5:
+                    return []
+                point=np.asarray(marks[0],dtype=float)
+                arc=0.
+            if phase=="after":
+                end=np.linalg.norm(point-centre)
+        positions.append((step["key"],np.linalg.norm(point-centre),end,travel))
+    best=positions[-1][1]
+    gains=[]
+    for key,start,end,travel in list(reversed(positions))[:stop]:
+        advance=min(start,best)-max(finish,end)
+        if advance>=4. and travel>=3.:
+            gains.append((key,advance))
+        best=min(best,end)
+    total=sum(gain for _,gain in gains)
+    if not total:
+        return []
+    return [(key,float(score*gain/(total+max(finish,best)))) for key,gain in gains]
 
 
 def observed_progress(moves,target,score):
@@ -232,6 +283,10 @@ def credited_rows(rows):
                 if score>0 and not delayed and row.get("continuous") and moves:
                     delayed=observed_progress(moves,row["target"],score)
                     score-=sum(value for _,value in delayed)
+                if score>0 and row.get("continuous") and moves:
+                    history=approach_history(moves,row["target"],score)
+                    score-=sum(value for _,value in history)
+                    delayed.extend(history)
                 moves.clear()
                 if score>0:
                     result[row["key"]]=score
@@ -355,6 +410,9 @@ def replay(library,net,progress,study,*,appearance,cancel=None,contexts=None):
         split=episode["split"]
         if split not in groups or not episode["records"]:
             raise ValueError("invalid review episode")
+        session=episode.get("game",study["game"])
+        if split=="validation" and session!=study["game"]:
+            raise ValueError("validation session changed")
         reader=Reader()
         reader.device_appearance=appearance
         last=None
@@ -375,7 +433,7 @@ def replay(library,net,progress,study,*,appearance,cancel=None,contexts=None):
                 item=proof(library/uid,receipt["sha256"])
                 row=item.row
                 if (row["step"]!=receipt["step"] or row.get("released")!=receipt["release"]
-                        or row["game"]!=study["game"] or last is not None and row["issued"]<=last):
+                        or row["game"]!=session or last is not None and row["issued"]<=last):
                     raise ValueError("record inconsistent with independent request review")
                 last=row["completed"]
                 if row["input"]=="mouse_curve":
