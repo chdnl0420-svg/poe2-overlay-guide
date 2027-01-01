@@ -1398,8 +1398,15 @@ def _tier_marks(raw,xs,ys,pitch,cols):
 
 def _close_button(frame, bounds, max_y=None, *, require_red_base=False):
     x1,y1,x2,y2 = bounds
-    pixels = [(x,y) for x in range(x1,x2) for y in range(y1,y2)
-              if panels._is_red_close_at(frame,x,y,min_y=6,max_y=max_y)]
+    x1,y1=max(1,x1),max(1,y1)
+    x2,y2=min(frame.shape[1]-1,x2),min(frame.shape[0]-1,y2)
+    if x2<=x1 or y2<=y1:
+        return None
+    red=frame[y1-1:y2+1,x1-1:x2+1,2]
+    peaks=cv2.dilate(red,None)[1:-1,1:-1]
+    ys,xs=np.nonzero(peaks>=135)
+    centers=zip((xs+x1).tolist(),(ys+y1).tolist())
+    pixels = [(x,y) for x,y in centers if panels._is_red_close_at(frame,x,y,min_y=6,max_y=max_y)]
     if pixels and require_red_base:
         def red_base(x,y):
             patch=frame[y-6:y+7,x-6:x+7].astype(np.int16)
@@ -2154,7 +2161,7 @@ class Reader:
         self._bag_tiers = {}
         self.frame = self.original = None
         self.captured = None
-        self._title_read = None
+        self._text_regions = {}
         self.frontier = None
         self.frontier_misses = 0
         self.last_life = None
@@ -2235,7 +2242,7 @@ class Reader:
         self.frame = frame
         self.original = original
         self.captured = captured
-        self._title_read = None
+        self._text_regions={k:v for k,v in self._text_regions.items() if k[0]!=(420,1,540,36)}
 
     def transfer_permits(self, scene, cursor):
         if not cursor or scene.screen not in ("atlas", "stash"):
@@ -2278,13 +2285,17 @@ class Reader:
         sx, sy = raw.shape[1] / 960., raw.shape[0] / 576.
         x, y, x2, y2 = box
         patch = raw[round(y * sy):round(y2 * sy), round(x * sx):round(x2 * sx)]
-        title = frame is self.frame and box==(420,1,540,36) and scale==4.
-        if title and self._title_read is not None and np.array_equal(patch,self._title_read[0]):
-            rows = [dict(r) for r in self._title_read[1]]
+        cacheable=frame is self.frame and 0<patch.nbytes<=1<<20
+        key=(tuple(box),raw.shape,raw.dtype.str,scale)
+        entry=self._text_regions.get(key) if cacheable else None
+        if entry is not None and np.array_equal(patch,entry[0]):
+            rows=[dict(r) for r in entry[1]]
         else:
             rows = self.read_text(patch, max(1., scale / 2 if sx >= 2. else scale / sx))
-            if title:
-                self._title_read = patch.copy(), [dict(r) for r in rows]
+            if cacheable and rows:
+                if key not in self._text_regions and len(self._text_regions)>=12:
+                    self._text_regions.pop(next(iter(self._text_regions)))
+                self._text_regions[key]=patch.copy(),[dict(r) for r in rows]
         if raw is frame:
             return rows
         return [dict(row, x=round(row["x"]/sx), y=round(row["y"]/sy),
@@ -2297,6 +2308,7 @@ class Reader:
         return self.ocr.recognize_bgr(image, upscale=upscale)
 
     def close(self):
+        self._text_regions.clear()
         if self.ocr:
             self.ocr.close()
             self.ocr = None
@@ -2409,7 +2421,7 @@ class Reader:
             self.frame,
             self.original,
             self.captured,
-            self._title_read,
+            dict(self._text_regions),
             self._bag_tier_layout,
             dict(self._bag_tiers),
             self.missing_mark,
@@ -2460,7 +2472,7 @@ class Reader:
                 self.frame,
                 self.original,
                 self.captured,
-                self._title_read,
+                self._text_regions,
                 self._bag_tier_layout,
                 bag_tiers,
                 self.missing_mark,

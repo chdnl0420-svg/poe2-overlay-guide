@@ -6,6 +6,49 @@ import pytest
 from play_runtime.vision_score_scene import Option, Scene, Target, guided_options
 
 
+def test_close_search_prefilters_blank_centers_and_matches_pixel_reference(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    from unittest.mock import Mock
+    original=sc.panels._is_red_close_at
+    probe=Mock(wraps=original)
+    monkeypatch.setattr(sc.panels,"_is_red_close_at",probe)
+    img=np.zeros((576,960,3),np.uint8)
+    roi=(272,19,312,52)
+    assert sc._close_button(img,roi) is None
+    assert not probe.called
+    for red in (134,135,172):
+        img[30:42,288:300,2]=red
+        points=[(x,y) for x in range(272,312)for y in range(19,52)
+                if original(img,x,y,min_y=6)]
+        expected=tuple(map(int,np.median(points,axis=0).round())) if points else None
+        assert sc._close_button(img,roi)==expected
+
+
+def test_ocr_reuses_identical_bound_pixels_but_never_old_identity_after_one_pixel_change(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    reader=Reader()
+    frame=np.zeros((576,960,3),np.uint8)
+    native=np.zeros((1152,1920,3),np.uint8)
+    box=(98,18,248,53)
+    calls=[]
+    def ocr(patch,scale):
+        calls.append(scale)
+        return [dict(text="길드 보관함" if patch.any() else "보관함",x=5,y=5,w=55,h=14)]
+    monkeypatch.setattr(reader,"read_text",ocr)
+    reader.bind(frame,native,1.)
+    result=reader.region(frame,box,4.)
+    result[0]["text"]="변경"
+    reader.bind(frame,native.copy(),2.)
+    assert reader.region(frame,box,4.)[0]["text"]=="보관함"
+    assert len(calls)==1
+    native[37,197]=1
+    reader.bind(frame,native,3.)
+    assert reader.region(frame,box,4.)[0]["text"]=="길드 보관함"
+    reader.region(frame,box,3.)
+    assert len(calls)==3
+    reader.close()
+
+
 def test_world_labels_are_not_workbench_title_evidence():
     from play_runtime.vision_score_scene import _has_workbench_title_box
     row=dict(x=60,y=7,w=74,h=14)
