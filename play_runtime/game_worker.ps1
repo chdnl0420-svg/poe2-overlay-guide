@@ -1,5 +1,5 @@
 ﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid, [switch]$GuidedOnly, [string]$ApprovedBindingHash, [string]$InputOptionStep)
-if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse')) { throw 'INVALID_OPTION_MODE' }
+if ($InputOptionStep -and (-not $GuidedOnly -or $InputOptionStep -cnotin 'open','input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse','point_stash','open_stash','point_close','close_stash')) { throw 'INVALID_OPTION_MODE' }
 $PreferredPort = 47842
 $ErrorActionPreference = 'Stop'
 $owner = Get-Process -Id $OwnerPid
@@ -3303,9 +3303,9 @@ function Test-InputOptionCommand([string]$step, [string]$action, $p) {
     return ($action -ceq 'press_key' -and $p.keys -ceq 'O' -and $p.approvedKey -ceq 'O' -and
             $p.approvedAction -ceq 'open_options' -and $p.holdMs -eq 40)
   }
-  if ($step -cnotin 'input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse' -or $p.approvedAction -cne $step) { return $false }
-  if ($action -ceq 'mouse_curve') { return $step -cne 'wasd' -and $p.duration -eq 90 }
-  if ($step -ceq 'point_wasd') { return $false }
+  if ($step -cnotin 'input','selector','point_wasd','wasd','apply','close','restore_selector','restore_mouse','point_stash','open_stash','point_close','close_stash' -or $p.approvedAction -cne $step) { return $false }
+  if ($action -ceq 'mouse_curve') { return $step -cnotin 'wasd','open_stash','close_stash' -and $p.duration -eq 90 }
+  if ($step -cin 'point_wasd','point_stash','point_close') { return $false }
   return ($action -ceq 'click' -and $p.approvedGesture -ceq 'click' -and $p.aimed -eq $true -and
           $p.button -ceq 'left' -and -not $p.ctrl -and $p.holdMs -eq 40)
 }

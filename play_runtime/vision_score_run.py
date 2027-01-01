@@ -555,6 +555,14 @@ class ScoreRun:
             return False
         return bool(self._need_waystone_supply or self.book.need_supply or getattr(self.book, "shortage_from", None))
 
+    def has_static_hub_ui(self, frame, kind, *, zone="", now=0., raw=None):
+        private = kind == "hideout" and bool(zone) and zone == self.book.private_hub
+        panel = self.reader.static_hub_screen(
+            frame, kind, raw=raw, private_hub=private,
+            supply_active=private and not self.book.supplied,
+        )
+        return panel is not None
+
     def _observed_stash_withdrawal(self, native, frame, cursor, captured, zone, kind, deaths):
         from .vision_waystone_supply import _bag_stock, stash_tier_slot
 

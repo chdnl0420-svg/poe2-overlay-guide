@@ -187,6 +187,8 @@ PLAY_TOOLS = {
     "get_play_log": "최근 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
     "get_play_screenshot": "가이드에서 현재 맨 앞에 있는 POE2 게임 창 한 장을 읽습니다. 입력과 녹화를 시작하지 않습니다.",
     "get_input_settings": "가이드의 이동 방식과 최근 WASD 설정 변경 상태를 확인합니다.",
+    "record_stash_demo": "승인한 개인 보관함 열기 또는 닫기 시연 한 단계를 가이드에서 녹화합니다. 좌표와 물품 조작은 받지 않습니다.",
+    "get_stash_demo_status": "가이드의 개인 보관함 시연 녹화 결과를 확인합니다.",
     "configure_wasd": "사용자가 승인한 WASD 전환을 가이드가 설정에서 진행합니다. 중단 후 미저장된 입력 방식만 기존 값으로 돌려 다시 검증할 수 있습니다. 같은 작업에서 WASD를 직접 선택한 경우에만 저장합니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
     "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작됩니다.",
@@ -216,9 +218,10 @@ for name, description in PLAY_TOOLS.items():
     if name == "start_recording":
         properties = {"confirmed": {"type": "boolean"}}
         required = ["confirmed"]
-    if name == "configure_wasd":
+    if name in ("configure_wasd", "record_stash_demo"):
+        steps = guide_control.WASD_STEPS if name == "configure_wasd" else guide_control.DEMO_STEPS
         properties = {"confirmed": {"type": "boolean", "const": True},
-                      "step": {"type": "string", "enum": list(guide_control.WASD_STEPS)}}
+                      "step": {"type": "string", "enum": list(steps)}}
         required = ["confirmed", "step"]
     if name in ("stop_learning", "stop_recording"):
         properties = {"for_update": {"type": "boolean"}}
@@ -309,10 +312,11 @@ class Poe2GuideMCPServer:
         }
 
     def _play_tool(self, name, args):
-        if name == "configure_wasd":
+        if name in ("configure_wasd", "record_stash_demo"):
+            steps = guide_control.WASD_STEPS if name == "configure_wasd" else guide_control.DEMO_STEPS
             if (not isinstance(args, dict) or set(args) != {"step", "confirmed"}
-                    or args["confirmed"] is not True or args["step"] not in guide_control.WASD_STEPS):
-                raise ValueError("승인된 WASD 설정 단계만 요청할 수 있습니다.")
+                    or args["confirmed"] is not True or args["step"] not in steps):
+                raise ValueError("승인된 설정 또는 시연 단계만 요청할 수 있습니다.")
             return guide_control.request(self.base_dir, name, args=dict(args, request_id=uuid.uuid4().hex,
                                                                       issued_at=time.time()))
         if name == "start_vision_practice":

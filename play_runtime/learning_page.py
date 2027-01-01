@@ -4065,6 +4065,15 @@ class LearningPage(QtWidgets.QWidget):
             return
         self._active_run_id = 0
         job, self._job = self._job, None
+        if job == "interaction_demo":
+            if error:
+                self._demo_result.update(state="blocked", message=self._sanitize_status_text(error))
+            else:
+                self._demo_flow, report = result
+                self._demo_result.update(report)
+            self._set_operation(self._demo_result["message"])
+            self._sync()
+            return
         if job == "input_options":
             if not error and isinstance(result, dict) and result.get("step") in ("selector","wasd","restore_selector","point_wasd","check_wasd"):
                 self._wasd_flow = result

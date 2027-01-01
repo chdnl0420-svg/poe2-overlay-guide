@@ -1572,6 +1572,10 @@ def verified_panel_score(action, before, after, score, *, supply_verified=False)
 def stable_interaction(first, second, point):
     if first is None or second is None or first.cursor != point or second.cursor != point:
         return False
+    return stable_target_patch(first, second, point)
+
+
+def stable_target_patch(first, second, point):
     if first.frame is None or second.frame is None or first.frame.shape != second.frame.shape:
         return False
     x,y = point
@@ -2448,11 +2452,6 @@ class Reader:
                     if len(tab) == 1 and "".join(tab[0]["text"].lower().split()) in ("엔드게임","endgame"):
                         return Scene("atlas",(Target("unread",close),),signals=("covered_title",))
             if top_chrome:
-                close = _close_button(frame, (585, 5, 632, 43)) or _close_button(frame, (929, 23, 953, 54))
-                if close:
-                    inv_open = any(_detect_inventory_panel_header(frame, 576, 960, client_y=m) for m in (False, True))
-                    return Scene("stash", (Target("close", close),), signals=("non_personal_stash", "unknown_panel"),
-                                 inventory_closed=not inv_open)
                 return None
             if (any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True))
                     or (_close_button(frame,(929,23,953,54)) is not None and _has_inventory_grid_frame(frame))):

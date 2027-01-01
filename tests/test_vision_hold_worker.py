@@ -885,6 +885,8 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
         (Test-InputOptionCommand 'input' 'click' $click)
         (Test-InputOptionCommand 'input' 'mouse_curve' @{approvedAction='input';duration=90})
         (Test-InputOptionCommand 'point_wasd' 'mouse_curve' @{approvedAction='point_wasd';duration=90})
+        (Test-InputOptionCommand 'point_stash' 'mouse_curve' @{approvedAction='point_stash';duration=90})
+        (Test-InputOptionCommand 'close_stash' 'click' @{approvedAction='close_stash';button='left';approvedGesture='click';aimed=$true;holdMs=40})
     )
     $bad=@(
         (Test-InputOptionCommand 'open' 'click' $click)
@@ -897,12 +899,16 @@ def test_settings_worker_rejects_gameplay_modified_clicks_and_unrelated_keys(tmp
         (Test-InputOptionCommand 'point_wasd' 'click' @{approvedAction='point_wasd';button='left';approvedGesture='click';aimed=$true;holdMs=40})
         (Test-InputOptionCommand 'wasd' 'mouse_curve' @{approvedAction='wasd';duration=90})
         (Test-InputOptionCommand 'check_wasd' 'click' @{approvedAction='check_wasd';button='left';approvedGesture='click';aimed=$true;holdMs=40})
+        (Test-InputOptionCommand 'open_stash' 'mouse_curve' @{approvedAction='open_stash';duration=90})
+        (Test-InputOptionCommand 'point_stash' 'click' @{approvedAction='point_stash';button='left';approvedGesture='click';aimed=$true;holdMs=40})
+        (Test-InputOptionCommand 'open_stash' 'click' @{approvedAction='open_stash';button='left';approvedGesture='click';aimed=$true;holdMs=40;ctrl=$true})
+        (Test-InputOptionCommand 'close_stash' 'game_panel' @{})
     )
     $open.keys='P'
     $bad+=Test-InputOptionCommand 'open' 'press_key' $open
     @{valid=$valid;bad=$bad} | ConvertTo-Json -Compress
     """)
-    assert result == {"valid":[True]*5,"bad":[False]*11}
+    assert result == {"valid":[True]*7,"bad":[False]*15}
 
 
 def test_worker_checks_the_selected_action_in_the_active_keymap(tmp_path: Path):

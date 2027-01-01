@@ -594,9 +594,10 @@ def test_score_hub_static_frozen_screen_recovers_only_for_verified_score_hub_pan
         sentinel_frame = np.full((576, 960, 3), 7, dtype=np.uint8)
         run.reader.bind(sentinel_frame, sentinel_frame, 12.5)
         run.reader.missing_mark = True
-        run.atlas_progress.requested = False
-        run.atlas_progress._missing_since = 3.25
-        run.supply.last_frame = 9.0
+        previous_stock = ("HideoutShrine:1", 9.0, 3, 1, 2)
+        run._stash_stock = previous_stock
+        run._need_waystone_supply = True
+        original_progress = dict(vars(run.book))
 
         atlas_pair = make_top_chrome_panel("세계")
         tree_pair = make_top_chrome_panel("아틀라스 스킬")
@@ -655,9 +656,10 @@ def test_score_hub_static_frozen_screen_recovers_only_for_verified_score_hub_pan
         assert run.reader.original is sentinel_frame
         assert run.reader.captured == 12.5
         assert run.reader.missing_mark is True
-        assert run.atlas_progress.requested is False
-        assert run.atlas_progress._missing_since == 3.25
-        assert run.supply.last_frame == 9.0
+        assert not hasattr(run, "supply") and not hasattr(run, "atlas_progress")
+        assert run._stash_stock is previous_stock
+        assert run._need_waystone_supply is True
+        assert vars(run.book) == original_progress
         assert run.book.private_hub == "HideoutShrine:1"
 
         from play_runtime import vision_waystone_supply as supply_mod

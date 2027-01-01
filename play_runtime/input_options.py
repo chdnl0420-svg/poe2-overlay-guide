@@ -73,13 +73,14 @@ def _stop_flags():
     return bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG
 
 
-def request(page, args):
+def request(page, args, *, demonstration=False):
     baseline = demo._flags(_stop_flags())
     tick = demo._last_input_tick()
     if not isinstance(args, dict) or set(args) != {"confirmed", "request_id", "issued_at", "step"}:
         return {"error": "잘못된 옵션 변경 요청입니다."}
     rid, issued, step = args["request_id"], args["issued_at"], args["step"]
-    if (args["confirmed"] is not True or step not in guide_control.WASD_STEPS
+    steps = guide_control.DEMO_STEPS if demonstration else guide_control.WASD_STEPS
+    if (args["confirmed"] is not True or step not in steps
             or type(issued) not in (int, float) or not -.5 <= time.time() - issued <= 4.
             or not isinstance(rid, str) or not re.fullmatch("[a-f0-9]{32}", rid)):
         return {"error": "승인된 최신 설정 변경 요청만 허용합니다."}
@@ -92,6 +93,18 @@ def request(page, args):
     target = game_identity()
     if target is None:
         return {"error": "게임 창을 찾지 못했습니다."}
+    if demonstration:
+        from .guide_demonstrations import follows
+        previous = getattr(page, "_demo_flow", None)
+        if demo._foreground_game() != target or not follows(step, previous, target, tick):
+            return {"error": "게임 창, 사용자 입력 또는 직전 시연 단계를 확인할 수 없습니다."}
+        page._reset_cancel()
+        page._demo_result = dict(step=step, request_id=rid, state="checking", issued_at=issued)
+        cancel = page._cancel
+        destination = page.root / "guide_demos" / rid
+        page._launch("interaction_demo", lambda: run_step(step, cancel, issued, tick, target, baseline,
+                                                         previous, destination=destination))
+        return {"accepted": True, "step": step, "request_id": rid}
     previous = getattr(page, "_wasd_flow", None)
     page._wasd_flow = None
     if step in ("point_wasd","check_wasd","wasd","apply","restore_mouse"):
@@ -468,7 +481,7 @@ def input_error(command, reason, age):
     return f"{command} {reason} ({round(age * 1000)}ms)"
 
 
-def run_step(step, cancel, issued, tick, target, baseline, previous=None):
+def run_step(step, cancel, issued, tick, target, baseline, previous=None, *, destination=None):
     from . import controller, vision_session as vs
     from .vision_io_core import WORKER_FILE, PAUSE_FLAG
     if not vs._lock.acquire(blocking=False):
@@ -476,9 +489,12 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
     source = session = reader = None
     bot = controller.bot
     try:
+        recording = destination is not None
+        steps = guide_control.DEMO_STEPS if recording else guide_control.WASD_STEPS
         if (demo._flags(_stop_flags()) != baseline or PAUSE_FLAG.exists()
-                or game_frames.GameFrames.current or WORKER_FILE.exists() or step not in guide_control.WASD_STEPS
-                or not -.5 <= time.time() - issued < 4. or not ensure_foreground(target, cancel, tick)
+                or game_frames.GameFrames.current or WORKER_FILE.exists() or step not in steps
+                or not -.5 <= time.time() - issued < 4.
+                or not (demo._target(target) if recording else ensure_foreground(target, cancel, tick))
                 or demo._flags(_stop_flags()) != baseline):
             raise RuntimeError("가이드 입력이 없는 상태에서 게임 창이 맨 앞에 있어야 합니다.")
         if step == "focus":
@@ -486,12 +502,14 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
         rect = demo._client(target[0])
         config = vs._config_path(skill_bar)
         text = config.read_text(encoding="utf-8-sig")
-        if options_key(text) != "O":
+        if not recording and options_key(text) != "O":
             raise RuntimeError("게임의 옵션 키를 확인하지 못했습니다.")
         signature = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if not next_step(step, previous, target, tick, signature, time.monotonic()):
+        if not recording and not next_step(step, previous, target, tick, signature, time.monotonic()):
             raise RuntimeError("이전 설정 변경과 이어지지 않습니다.")
         mode = skill_bar.movement_bindings(text)[0]
+        if recording and (mode != "wasd" or vs._desktop_idle_seconds() < 3):
+            raise RuntimeError("WASD 설정과 3초간 입력 대기를 확인하지 못했습니다.")
         if step == "close" and mode != "wasd":
             raise RuntimeError("WASD 저장이 확인되지 않았습니다.")
         if step in ("selector","point_wasd","check_wasd","wasd","apply","restore_selector","restore_mouse") and mode != "mouse":
@@ -574,7 +592,7 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
             return None, stamp
 
         def send(command, params, stamp):
-            nonlocal prepared
+            nonlocal prepared, tick
             verified_worker(session, bot.call_worker("status"), seq)
             guard()
             if not prepared:
@@ -601,8 +619,20 @@ def run_step(step, cancel, issued, tick, target, baseline, previous=None):
             if command == "mouse_curve":
                 guard()
                 verified_worker(session, bot.call_worker("status"), seq)
+            if recording and command == "click":
+                tick = click_receipt(result)
+                verified_worker(session, bot.call_worker("status"), seq)
             return result
 
+        if recording:
+            from .guide_demonstrations import record
+            def watch():
+                guard()
+                if session.cancelled.is_set() or session.stop_event.is_set():
+                    raise RuntimeError("시연 중지 요청을 확인했습니다.")
+                if prepared and any(path.exists() for path in session.flags):
+                    raise RuntimeError("시연 정지 상태가 변경됐습니다.")
+            return record(step, destination, previous, source, target, rect, signature, watch, send)
         if step == "open":
             available, stamp = observe()
             if not available:

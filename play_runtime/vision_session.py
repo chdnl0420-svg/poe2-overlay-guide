@@ -6117,7 +6117,7 @@ def _play(
                             frame=frame,
                             zone=str(getattr(zone_tracker, "instance_key", "") or ""),
                             now=float(after or 0.0),
-                            raw=None,
+                            raw=demo.client_view(shot,image,rect,native=True) if score_run is not None else None,
                         )
                         if in_static_score_hub_ui:
                             release_held_inputs()

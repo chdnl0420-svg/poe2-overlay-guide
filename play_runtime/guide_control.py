@@ -6,11 +6,13 @@ from .state import read
 
 
 WASD_STEPS = ("focus", "open", "input", "selector", "point_wasd", "check_wasd", "wasd", "apply", "close", "restore_selector", "restore_mouse")
+DEMO_STEPS = ("point_stash", "open_stash", "point_close", "close_stash")
 ACTIONS = ("update_guide", "get_play_screenshot", "get_input_settings", "configure_wasd",
+           "record_stash_demo", "get_stash_demo_status",
            "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
            "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
            "get_pending_exalted_observations", "confirm_exalted_change")
-ARGS_ACTIONS = ("configure_wasd", "start_vision_practice", "stop_learning",
+ARGS_ACTIONS = ("configure_wasd", "record_stash_demo", "start_vision_practice", "stop_learning",
                 "start_recording", "stop_recording",
                 "get_pending_exalted_observations", "confirm_exalted_change")
 

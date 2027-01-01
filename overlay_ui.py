@@ -2500,11 +2500,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if action == "get_play_screenshot":
             from play_runtime.game_frames import game_preview
             return game_preview()
-        if action in ("configure_wasd", "get_input_settings"):
+        if action in ("configure_wasd", "get_input_settings", "record_stash_demo", "get_stash_demo_status"):
             from play_runtime import input_options
             page = getattr(self, "learning_page", None)
             if page is None or self._update_downloading or getattr(self, "_mcp_update_requested", False):
                 return {"error": "가이드가 준비되지 않았거나 업데이트 중입니다."}
+            if action == "get_stash_demo_status":
+                return dict(running=page._job == "interaction_demo", last=getattr(page, "_demo_result", None))
+            if action == "record_stash_demo":
+                return input_options.request(page, args, demonstration=True)
             return input_options.status(page) if action == "get_input_settings" else input_options.request(page, args)
         if action in ("get_vision_practice_status", "start_vision_practice", "stop_vision_practice"):
             page = getattr(self, "learning_page", None)
@@ -2562,7 +2566,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self._update_downloading:
                 return {"state": "downloading"}
             page = getattr(self, "learning_page", None)
-            if getattr(page, "_job", None) == "input_options":
+            if getattr(page, "_job", None) in ("input_options", "interaction_demo"):
                 return {"state": "deferred"}
             if page is not None:
                 if page.is_recording():
