@@ -4365,7 +4365,7 @@ def _rejection_code(code,detail):
     known=("stale_observation","lost_focus","cursor_move_failed","guard_unavailable",
            "binding_changed","unaimed_click","cursor_moved","OUTSIDE_GAME","NO_WINDOW")
     if code in ("worker_dispatch","worker_rejected") and isinstance(detail,str) and detail in known:
-        return code+"/"+detail
+        return code+"_"+detail
     return code
 
 
@@ -5763,8 +5763,10 @@ def _play(
                             return None
                         moving = (recheck and resolved_kind=="hideout" and choice.kind=="play" and
                                   not choice.point and choice.keys and all(k.startswith("move_") for k in choice.keys))
+                        header_only=(recheck and selected.screen=="stash" and choice.kind=="click" and choice.label=="close")
                         scene = score_run.observe_choices(frame_to_read, resolved_kind, zone_id, position,
-                                                          zone_tracker.is_atlas_map, when, raw, verify_movement=bool(moving))
+                                                          zone_tracker.is_atlas_map, when, raw, verify_movement=bool(moving),
+                                                          header_only=header_only)
                         if scene is None:
                             return None
                         return _score_map_scene(scene, frame_to_read, raw, tab_map_guard, bot, when, "",
@@ -5865,7 +5867,10 @@ def _play(
                             return None
                         live_cursor = (round((current.get("cursorX", rect[0]) - rect[0]) * 960 / rect[2]),
                                        round((current.get("cursorY", rect[1]) - rect[1]) * 576 / rect[3]))
+                        inspect_at=time.monotonic()
+                        stages["fresh_capture"]=round((inspect_at-after)*1000)
                         checked_scene = observe(last_frame, latest_native, live_cursor, after, recheck=True)
+                        stages["fresh_scene"]=round((time.monotonic()-inspect_at)*1000)
                         return checked_scene
 
                     def allow():

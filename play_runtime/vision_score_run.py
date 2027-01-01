@@ -962,7 +962,8 @@ class ScoreRun:
                                                          kwargs={"min_batch": 1}, daemon=True)
             self._audit_upload_thread.start()
 
-    def observe_choices(self, frame, kind, zone, cursor, atlas, captured, native_frame=None, *, verify_movement=False):
+    def observe_choices(self, frame, kind, zone, cursor, atlas, captured, native_frame=None, *, verify_movement=False,
+                        header_only=False):
         from . import demo_recording as demo
         from .vision_score_scene import inventory_boundary, _confirmation_visible
         from .vision_session import _score_frame_safety
@@ -973,7 +974,8 @@ class ScoreRun:
         self.reader.bind(frame, raw, captured)
         self.reader.desired_tier = self.book.desired_tier
         observed = self.reader.read(frame, kind, _score_frame_safety(frame), cursor, atlas, False,
-                                    private_hub=str(zone).startswith("Hideout"),verify_movement=verify_movement)
+                                    private_hub=str(zone).startswith("Hideout"),verify_movement=verify_movement,
+                                    header_only=header_only)
         if observed is None or (observed.screen in ("field", "town", "hideout") and not demo._panel_hud(frame)):
             return Scene("unknown")
         from dataclasses import replace

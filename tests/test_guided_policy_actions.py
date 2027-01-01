@@ -74,11 +74,34 @@ def test_unobserved_scene_and_equipment_only_offer_wait():
 
 
 def test_worker_rejection_records_known_reason_without_private_text():
-    from play_runtime.vision_session import _rejection_code
-    assert _rejection_code("worker_rejected","stale_observation")=="worker_rejected/stale_observation"
-    assert _rejection_code("worker_dispatch","cursor_move_failed")=="worker_dispatch/cursor_move_failed"
+    from play_runtime.vision_session import _rejection_code,_sanitize_drop_reason
+    for prefix,reason in (("worker_rejected","stale_observation"),("worker_dispatch","cursor_move_failed")):
+        code=_rejection_code(prefix,reason)
+        assert code.replace("_","").isalnum() and code.isascii()
+        assert _sanitize_drop_reason(code)!="redacted" and reason in code
     assert _rejection_code("worker_dispatch","message from guild chat")=="worker_dispatch"
     assert _rejection_code("worker_dispatch",{})=="worker_dispatch"
+
+
+def test_panel_header_recheck_does_not_rescan_bag_and_still_checks_title(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    reader=sc.Reader()
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[29:42,288:301]=(25,35,188)
+    frame[29:42,934:947]=(25,35,188)
+    reader.bind(frame,frame,1.)
+    title=["보관함"]
+    monkeypatch.setattr(reader,"region",lambda f,b,s:[dict(text="소지품창" if b[0]>700 else title[0])])
+    monkeypatch.setattr(sc,"stamped_cells",lambda *args:pytest.fail("unrelated item scan"))
+    monkeypatch.setattr(sc,"_stash_close",lambda f:(294,35))
+    check=reader.stash(frame,None,header_only=True)
+    assert check.targets==(Target("close",(294,35)),) and "personal" in check.signals
+    title[0]="길드 보관함"
+    other=reader.stash(frame,None,header_only=True)
+    assert "personal" not in other.signals and all(t.name=="close" for t in other.targets)
+    frame[29:42,934:947]=0
+    assert reader.stash(frame,None,header_only=True) is None
+    reader.close()
 
 
 def test_dispatch_requires_matching_action_and_scene():

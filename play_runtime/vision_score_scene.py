@@ -2490,10 +2490,11 @@ class Reader:
             self._bag_tiers.update(bag_tiers)
 
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None,
-             verify_movement=False):
+             verify_movement=False,header_only=False):
         chat_open = detail == "채팅 입력창"
         scene = self._read_scene(frame, kind, cursor, atlas, poll_banner, private_hub=private_hub,
-                                 map_pool=map_pool, chat_open=chat_open, verify_movement=verify_movement)
+                                 map_pool=map_pool, chat_open=chat_open, verify_movement=verify_movement,
+                                 header_only=header_only)
         if chat_open and scene is not None:
             signals = scene.signals if "chat_open" in scene.signals else scene.signals + ("chat_open",)
             targets = scene.targets
@@ -2503,7 +2504,7 @@ class Reader:
         return scene
 
     def _read_scene(self, frame, kind, cursor, atlas, poll_banner, *, private_hub=False, map_pool=None,
-                    chat_open=False, verify_movement=False):
+                    chat_open=False, verify_movement=False,header_only=False):
         if (kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
@@ -2569,7 +2570,7 @@ class Reader:
                         covered = self.covered_stash(frame)
                         if covered is not None:
                             return covered
-                    return self.stash(frame,cursor)
+                    return self.stash(frame,cursor,header_only=True) if header_only else self.stash(frame,cursor)
                 inv_close = _close_button(frame, (929, 23, 953, 54))
                 if inv_close:
                     return Scene("stash", (Target("close", inv_close),), signals=("inventory_only",))
@@ -2699,7 +2700,7 @@ class Reader:
                     position=(754+round(header["x"]+header["w"]/2),21+round(header["y"]+header["h"]/2))
                 return Scene("stash",(Target("unread",point),),signals=("covered",),header_point=position)
 
-    def stash(self,frame,cursor):
+    def stash(self,frame,cursor,*,header_only=False):
         from .vision_atlas_mapping import _detect_inventory_panel_header
         close = _stash_close(frame)
         inventory_close = _close_button(frame, (929,23,953,54))
@@ -2745,6 +2746,8 @@ class Reader:
         if not read_stash_title():
             return Scene("stash", (Target("close", close),), signals=("non_personal_stash",))
         targets = [Target("close",close)]
+        if header_only:
+            return Scene("stash",tuple(targets),signals=("personal",))
         bag_known = True
         if self.frame is frame:
             bag_stones = stamped_cells(self.original)
