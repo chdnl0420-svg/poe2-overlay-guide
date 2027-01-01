@@ -705,6 +705,10 @@ def _guided_pointer(scene, action):
 
 
 def _covered_world(frame, *, allow_terrain=False):
+    return bool(_cover_reason(frame,allow_terrain))
+
+
+def _cover_reason(frame,allow_terrain):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_atlas_top_chrome
     if _detect_atlas_top_chrome(frame, *frame.shape[:2]):
@@ -712,9 +716,9 @@ def _covered_world(frame, *, allow_terrain=False):
         band = frame[:round(.105 * height), round(.43 * width):round(.57 * width)]
         rows = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY).mean(axis=1)
         if np.any(np.abs(np.diff(rows)) >= 40):
-            return True
+            return "atlas_header"
     if detect_ui_headers(frame).visible_panels:
-        return True
+        return "panel_header"
     gray = cv2.cvtColor(frame[54:467, :875], cv2.COLOR_BGR2GRAY)
     edges = np.diff(gray.astype(np.int16), axis=0)
     width = 176
@@ -734,14 +738,15 @@ def _covered_world(frame, *, allow_terrain=False):
                 if np.mean(content < 55) < .89:
                     continue
                 borders=edges[[top,bottom],x:x+width]
-                if (not allow_terrain or np.median(np.abs(borders))>=18 or np.percentile(content,95)>=55
-                        or np.sign(borders[0].sum())==np.sign(borders[1].sum())):
-                    return True
+                if not allow_terrain:
+                    return "covered_panel"
+                if np.median(np.abs(borders))>=18 or np.percentile(content,95)>=55:
+                    return "panel_contrast"
                 sides=np.diff(gray[top+4:bottom-4].astype(np.int16),axis=1)
                 vertical=np.maximum((sides>6).mean(axis=0),(sides< -6).mean(axis=0))
                 if (vertical[:x+12]>.7).any() and (vertical[x+width-12:]>.7).any():
-                    return True
-    return False
+                    return "panel_sides"
+    return ""
 
 
 def world_input_block(scene):
@@ -750,7 +755,7 @@ def world_input_block(scene):
     if scene.frame is None:
         return ""
     terrain=scene.screen=="field" and "life_confirmed" in scene.signals and 0.<scene.life<=1.
-    return "panel" if _covered_world(scene.frame,allow_terrain=terrain) else ""
+    return _cover_reason(scene.frame,terrain)
 
 
 def guided_options(scene, bound, *, atlas_bound=False):

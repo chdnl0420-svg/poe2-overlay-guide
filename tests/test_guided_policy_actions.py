@@ -1207,6 +1207,9 @@ def test_dark_parallel_landscape_edges_need_sides_or_a_distinct_frame():
     f[187,235:535]=f[280,235:535]=22
     assert _covered_world(f)
     assert not _covered_world(f,allow_terrain=True)
+    f[301,270:494]=23
+    f[302:307,270:494]=9
+    assert not _covered_world(f,allow_terrain=True)
     f[188:280,260:519]=8
     f[188:280,259]=f[188:280,519]=22
     assert _covered_world(f,allow_terrain=True)
