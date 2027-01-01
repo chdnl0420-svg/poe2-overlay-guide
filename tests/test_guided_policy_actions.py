@@ -83,6 +83,120 @@ def test_worker_rejection_records_known_reason_without_private_text():
     assert _rejection_code("worker_dispatch",{})=="worker_dispatch"
 
 
+def test_translucent_label_needs_current_matching_text_and_distinct_foreground():
+    from play_runtime.vision_score_scene import matching_veiled_label
+    rng=np.random.default_rng(79)
+    title=rng.integers(0,248,(9,130,3),np.uint8)
+    dim=np.rint(title*.26).astype(np.uint8)
+    assert matching_veiled_label(title,dim)
+    for different in (title,dim[:,::-1],np.zeros_like(title),dim[:,:-1],np.roll(dim,3,axis=1)):
+        assert not matching_veiled_label(title,different)
+    hidden=dim.copy()
+    hidden[:,46:83]=70
+    assert not matching_veiled_label(title,hidden)
+    assert not matching_veiled_label(np.full_like(title,200),np.full_like(title,50))
+
+
+def test_storage_identity_is_bound_to_visible_glyphs_slot_context_and_time():
+    from dataclasses import replace
+    import hashlib
+    from play_runtime.vision_score_scene import StockIdentity
+    rng=np.random.default_rng(382)
+    source=rng.integers(0,244,(1080,1920,3),np.uint8)
+    box=(191,32,254,51)
+    point=(31,195)
+    identity=StockIdentity.capture(source,box,point,"zone",12.,1)
+    fog=source.copy()
+    fog[32:83,191:445]//=4
+    assert not identity.matches(fog,point,"zone",13.,1)
+    identity=replace(identity,completed=12.6)
+    assert not identity.matches(fog,point,"zone",12.6,1)
+    assert not identity.matches(fog,point,"zone",12.4,1)
+    assert identity.matches(fog,point,"zone",13.,1)
+    frame=np.zeros((576,960,3),np.uint8)
+    identity=replace(identity,panel_digest=hashlib.sha256(frame[285:472,16:348].tobytes()).digest())
+    assert identity.unchanged_panel(frame)
+    frame[417,31,1]=2
+    assert not identity.unchanged_panel(frame)
+    for changed in ((point,"wrong",13.,1),(point,"zone",12.,1),(point,"zone",20.,1),
+                    ((32,195),"zone",13.,1),(point,"zone",13.,2)):
+        assert not identity.matches(fog,*changed)
+    for box in (np.s_[32:82,191:445],np.s_[345:390,41:84]):
+        broken=fog.copy()
+        broken[box]=0
+        assert not identity.matches(broken,point,"zone",13.,1)
+
+
+def test_hover_receipt_cannot_be_reused_for_another_position_or_after_interruption(tmp_path):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import StockIdentity
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path)
+    point=(31,195)
+    token=StockIdentity.capture(np.zeros((1080,1920,3),np.uint8),(191,32,254,51),point,"test",1.,1)
+    try:
+        hover=SimpleNamespace(action=Option("hover",point=point,label="unread"),stock_reference=token,captured=1.)
+        run._observe_receipt(hover,False,1.5)
+        assert run._stock_reference is None
+        run._observe_receipt(hover,True,1.)
+        assert run._stock_reference is None
+        run._observe_receipt(hover,True,1.5)
+        assert run._stock_reference.completed==1.5
+        run.interrupt()
+        assert run._stock_reference is None
+        run._observe_receipt(hover,True,1.5)
+        run._observe_receipt(SimpleNamespace(action=Option("click",point=point,label="close"),stock_reference=token),True,2.)
+        assert run._stock_reference is None
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("bad",["non_personal_stash","inventory_only","chat_open","unknown_panel","personal"])
+def test_first_contradictory_observation_cannot_turn_into_a_stock_offer(tmp_path,monkeypatch,bad):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime import vision_session
+    from unittest.mock import Mock
+    run=ScoreRun(tmp_path)
+    try:
+        frame=np.full((576,960,3),50,np.uint8)
+        ref=Mock(tier=1)
+        ref.matches.return_value=True
+        run._stock_reference=ref
+        run.book.private_hub="Hideout:1"
+        run.book.need_supply=True
+        monkeypatch.setattr(vision_session,"_score_frame_safety",lambda *a,**kw:"")
+        monkeypatch.setattr(run.reader,"read",lambda *a,**kw:Scene("stash",signals=(bad,)))
+        monkeypatch.setattr(run.reader,"covered_stash",lambda *a:Scene("stash",signals=("covered",)))
+        observed=run.observe_choices(frame,"hideout","Hideout:1",(31,195),False,8.,frame)
+        ref.readback.assert_not_called()
+        assert run._stock_reference is None
+        assert observed is None or not any(a.kind=="transfer" for a in guided_options(observed,()))
+    finally:
+        run.close()
+
+
+def test_occluded_stock_proof_never_grants_other_slots_or_arbitrary_clicks():
+    from play_runtime import vision_score_scene as sc
+    from dataclasses import replace
+    import hashlib
+    frame=np.zeros((576,960,3),np.uint8)
+    point=(31,195)
+    header=(804,38)
+    receipt=sc.VerifiedStock(point,hashlib.sha256(frame.tobytes()).digest())
+    seen=Scene("stash",(Target("stone",point),Target("unread",header)),frame=frame,
+               signals=("personal","stock","bag_unmarked","verified_tooltip"),cursor=point,
+               header_point=header,transfer_points=(point,),verified_stock=receipt)
+    choices=guided_options(seen,{})
+    assert [o.kind for o in choices].count("transfer")==1
+    assert not any(o.kind=="click" for o in choices)
+    for changed in (replace(seen,cursor=(32,195)),replace(seen,transfer_points=((714,194),)),
+                    replace(seen,signals=seen.signals+("chat_open",)),
+                    replace(seen,signals=seen.signals+("non_personal_stash",)),
+                    replace(seen,targets=seen.targets+(Target("stone",(56,195)),)),
+                    replace(seen,frame=frame+1)):
+        assert guided_options(changed,{})==[Option("wait")]
+
+
 def test_storage_conflict_proof_records_geometry_not_chat_pixels_or_ocr():
     from play_runtime.vision_score_scene import storage_diagnosis
     f=np.zeros((576,960,3),np.uint8)
@@ -134,6 +248,20 @@ def test_recorded_grid_intervals_are_distinct_from_an_added_chat_border():
     assert check["periodic"] and check["edge_inside"] and not check["personal"]
     f[363,16:348]=85
     assert not storage_diagnosis(f)["edge_inside"]
+
+
+def test_ambiguous_sidebar_texture_and_dim_chat_remain_blocked():
+    from play_runtime.vision_score_scene import stash_border_only
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[50:465,318:435]=(22,110,35)
+    for y in (286,312,338,364,393):
+        frame[y,16:309]=95
+    frame[286,309:316]=50
+    frame[393,318:348:2]+=10
+    frame[393,309]=18
+    assert not stash_border_only(frame,(295,35))
+    frame[393,309:348]=frame[392,309:348]+10
+    assert not stash_border_only(frame,(295,35))
 
 
 def test_ui_interaction_consumes_fresh_post_preflight_evidence_for_every_send():

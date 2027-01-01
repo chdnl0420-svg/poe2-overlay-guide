@@ -4265,7 +4265,7 @@ def _score_frame_barrier(previous,now,completed):
     return max(previous,completed,now-.016)
 
 
-def _score_frame_safety(frame):
+def _score_frame_safety(frame, *, inspected_panel=None):
     from ui_header_detector import detect_ui_headers
     from . import panels as _panels
     from .vision_atlas_mapping import _detect_inventory_panel_header
@@ -4289,6 +4289,11 @@ def _score_frame_safety(frame):
                 and _detect_inventory_panel_header(frame, 576, 960, client_y=True)
                 and ((close and stash_border_only(frame, close)) or occluded_title)
             )
+            if (not stash_ok and inspected_panel is not None and not close and inv_close
+                    and inspected_panel.close and inspected_panel.unchanged_panel(frame)
+                    and _detect_inventory_panel_header(frame,576,960,client_y=True)
+                    and stash_border_only(frame,inspected_panel.close)):
+                stash_ok=True
             if not stash_ok:
                 return "채팅 입력창"
     return ""

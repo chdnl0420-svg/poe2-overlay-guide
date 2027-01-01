@@ -29,6 +29,7 @@ from .github_sync import _validate_policy_npz, enqueue_audit_sample, upload_pend
 from .vision_score_scene import (
     ACTION_DIM,
     PANEL_SCREENS,
+    StockIdentity,
     STATE_DIM,
     Option,
     Reader,
@@ -166,6 +167,7 @@ class Offer:
     landmarks: tuple = ()
     transfer_points: tuple = ()
     panel_checks: dict | None = None
+    stock_reference: object = None
 
 
 def _fallback_encode_96(frame):
@@ -283,6 +285,7 @@ class ScoreRun:
         self._hideout_resupplied = bool(self.book.supplied and not self.book.need_supply)
         self._stash_stock = None
         self._stash_probe = None
+        self._stock_reference = None
         self._empty_bag_view = None
         self._repeat_action_key = None
         self._repeat_streak = 0
@@ -860,6 +863,7 @@ class ScoreRun:
             self.book.portals.add(zone)
 
     def hold_failed(self, captured, zone, reason):
+        self._stock_reference=None
         self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
@@ -871,6 +875,7 @@ class ScoreRun:
         self._reward_net_before = None
 
     def unverified(self, captured, zone, deaths):
+        self._stock_reference=None
         self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
@@ -883,6 +888,7 @@ class ScoreRun:
         self._policy_predecessor = None
 
     def interrupt(self):
+        self._stock_reference=None
         self._empty_bag_view=None
         self.approach.clear()
         self._clear_stash_observation()
@@ -988,13 +994,31 @@ class ScoreRun:
         from .vision_session import _score_frame_safety
         if (kind in ("unknown", "other", "") or not zone or _confirmation_visible(frame)
                 or not isinstance(frame, np.ndarray) or frame.shape != (576, 960, 3)):
+            self._stock_reference=None
             return Scene("unknown")
         raw = native_frame if native_frame is not None else frame
         self.reader.bind(frame, raw, captured)
         self.reader.desired_tier = self.book.desired_tier
-        observed = self.reader.read(frame, kind, _score_frame_safety(frame), cursor, atlas, False,
+        ref=self._stock_reference
+        if ref is not None and not (kind=="hideout" and zone==self.book.private_hub and self.book.need_supply
+                                    and ref.matches(raw,cursor,zone,captured,self.book.desired_tier)):
+            ref=self._stock_reference=None
+        original_detail=_score_frame_safety(frame)
+        detail=_score_frame_safety(frame,inspected_panel=ref) if original_detail and ref is not None else original_detail
+        observed = self.reader.read(frame, kind, detail, cursor, atlas, False,
                                     private_hub=str(zone).startswith("Hideout"),verify_movement=verify_movement,
-                                    header_only=header_only)
+                                    header_only=header_only,inspect_cover=ref is not None)
+        if self._stock_reference is not None:
+            ref=self._stock_reference
+            verified=None
+            if (not detail and observed is not None and observed.screen=="stash"
+                    and observed.signals==("covered",)):
+                verified=ref.readback(self.reader,observed,raw,frame,cursor,zone,captured)
+            if verified is not None:
+                return verified
+            self._stock_reference=None
+            if original_detail:
+                return Scene("unknown",signals=("chat_open",))
         if observed is None or (observed.screen in ("field", "town", "hideout") and not demo._panel_hud(frame)):
             return Scene("unknown")
         from dataclasses import replace
@@ -1060,6 +1084,7 @@ class ScoreRun:
         if scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals):
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)
+            panel_checks["verified_item"]=bool(scene.verified_stock)
         landmarks = tuple((o.label,*o.point) for o in choices if o.kind=="click" and o.label in PANELS)
         zk = normalize_zone_kind(scene.screen)
         frame = private_observation(frame)
@@ -1285,13 +1310,23 @@ class ScoreRun:
             landmarks,
             transfer_points=tuple(scene.transfer_points),
             panel_checks=panel_checks,
+            stock_reference=StockIdentity.observe(scene,native_frame,action,zone,captured,self.book.desired_tier,self.reader),
         )
         return self.proposal
+
+    def _observe_receipt(self,proposal,approved,at):
+        self._stock_reference=None
+        if (approved and proposal.action.kind=="hover" and proposal.action.label=="unread"
+                and isinstance(proposal.stock_reference,StockIdentity) and proposal.action.point==proposal.stock_reference.point
+                and proposal.stock_reference.observed==proposal.captured<at):
+            from dataclasses import replace
+            self._stock_reference=replace(proposal.stock_reference,completed=at)
 
     def ack(self, proposal, approved, at, *, reason="", stages_ms=None):
         if proposal is not self.proposal or proposal is None:
             return
         self.proposal = None
+        self._observe_receipt(proposal,approved,at)
         ctx = self._pending_ctx
         self._pending_ctx = None
         self._log(

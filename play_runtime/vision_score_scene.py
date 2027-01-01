@@ -1,5 +1,6 @@
 from functools import lru_cache
 import re
+import hashlib
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -48,6 +49,7 @@ class Scene:
     inventory_left: int = 615
     transfer_points: tuple = ()
     header_point: tuple | None = None
+    verified_stock: object=field(default=None,repr=False,compare=False)
 
 
 @dataclass(frozen=True)
@@ -700,6 +702,12 @@ def guided_options(scene, bound, *, atlas_bound=False):
             or _confirmation_visible(scene.frame)):
         return [wait]
     world = scene.screen in _WORLD_SCREENS
+    if scene.verified_stock is not None:
+        if not isinstance(scene.verified_stock,VerifiedStock) or not scene.verified_stock.current(scene):
+            return [wait]
+        return [wait]+[a for a in options(scene,(),click_durations=(.58,)) if
+                       (a.kind=="transfer" and a.point==scene.verified_stock.point or
+                        a.kind=="hover" and a.point==scene.header_point) and _guided_pointer(scene,a)]
     if scene.screen == "stash" and ("personal" not in scene.signals
             or not set(scene.signals).isdisjoint(("non_personal_stash", "inventory_only", "covered"))
             or not personal_stash_visible(scene.frame)):
@@ -1698,6 +1706,146 @@ def stash_border_only(frame, close):
     return _stash_border(frame,close[0]+12,close[1])
 
 
+def matching_veiled_label(clear,current):
+    if clear.shape!=current.shape or clear.ndim!=3 or clear.size<300:
+        return False
+    if clear.dtype!=np.uint8 or current.dtype!=np.uint8:
+        return False
+    source=cv2.cvtColor(clear,cv2.COLOR_BGR2GRAY).astype(np.float32)
+    seen=cv2.cvtColor(current,cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bright=source>140
+    if bright.mean()<.2 or (source<85).mean()<.035 or source.std()<25:
+        return False
+    gain=float(np.median(seen[bright]/source[bright]))
+    if not .12<gain<.7:
+        return False
+    visible=seen<=255*gain+6.
+    core=cv2.erode(visible.astype(np.uint8),None).astype(bool)
+    for a,b,exposed,keep in zip(*(np.array_split(v,3,axis=1) for v in (source,seen,visible,core))):
+        ink=a<95
+        if (ink.sum()<10 or exposed.mean()<.65 or keep.mean()<.4 or (keep&ink).sum()<.55*ink.sum()
+                or (np.abs(b[keep]-gain*a[keep])>11).mean()>.08
+                or (np.abs(b[keep&ink]-gain*a[keep&ink])>11).mean()>.15):
+            return False
+        x,y=a[keep],b[keep]
+        if x.std()<18 or y.std()<3 or np.corrcoef(x,y)[0,1]<.92:
+            return False
+    return True
+
+
+@dataclass(frozen=True,eq=False)
+class StockIdentity:
+    shape: tuple
+    point: tuple
+    zone: str
+    observed: float
+    tier: int
+    heading: tuple
+    cell: tuple
+    glyphs: np.ndarray=field(repr=False)
+    item: np.ndarray=field(repr=False)
+    close: tuple | None=None
+    completed: float | None=None
+    panel_digest: bytes=b""
+
+    @classmethod
+    def observe(cls,scene,raw,action,zone,stamp,tier,reader):
+        if (action.kind!="hover" or action.label!="unread" or scene.screen!="stash"
+                or set(scene.signals)!={"personal","stock","bag_unmarked"} or not zone
+                or not isinstance(raw,np.ndarray) or raw.shape[0]<1080
+                or not personal_stash_visible(scene.frame)
+                or not is_safe_grid_point(*action.point)
+                or action.point not in (stock_cells(raw) or ())):
+            return None
+        from ui_header_detector import detect_ui_headers
+        from .vision_waystone_supply import _bag_stock
+        from types import SimpleNamespace
+        headers=detect_ui_headers(raw)
+        if headers.visible_panels!={"inventory","stash"} or min(headers.scores[k] for k in headers.visible_panels)<.8:
+            return None
+        bag,free,_=_bag_stock(SimpleNamespace(original=raw),scene.frame,None,tier)
+        if bag!=0 or not free:
+            return None
+        words=reader.region(scene.frame,(98,18,248,53),4.)
+        if len(words)!=1 or "".join(words[0]["text"].split())!="보관함":
+            return None
+        r=words[0]
+        if not all(k in r for k in ("x","y","w","h")) or r["w"]<20 or r["h"]<7:
+            return None
+        x,y,w,h=headers.boxes["stash"]
+        sy,sx=raw.shape[0]/576.,raw.shape[1]/960.
+        box=tuple(round(n) for n in ((98+r["x"])*sx,(18+r["y"])*sy,r["w"]*sx,r["h"]*sy))
+        if not (x<box[0] and box[0]+box[2]<x+w and y<box[1] and box[1]+box[3]<=y+h):
+            return None
+        identity=cls.capture(raw,box,action.point,zone,stamp,tier)
+        return replace(identity,close=_stash_close(scene.frame),
+                       panel_digest=hashlib.sha256(scene.frame[285:472,16:348].tobytes()).digest())
+
+    @classmethod
+    def capture(cls,raw,box,point,zone,observed,tier):
+        x,y,w,h=box
+        heading=np.s_[y:y+h,x:x+w]
+        sy,sx=raw.shape[0]/576.,raw.shape[1]/960.
+        cx,cy=point
+        cell=np.s_[round((cy-8)*sy):round((cy+8)*sy),round((cx-8)*sx):round((cx+8)*sx)]
+        return cls(raw.shape,point,zone,observed,tier,heading,cell,raw[heading].copy(),raw[cell].copy())
+
+    def matches(self,raw,cursor,zone,stamp,tier):
+        if (not isinstance(raw,np.ndarray) or raw.shape!=self.shape or raw.dtype!=np.uint8
+                or self.point!=cursor or not zone or zone!=self.zone or tier!=self.tier
+                or self.completed is None or not self.observed<self.completed<stamp<=self.observed+3.):
+            return False
+        patch=raw[self.cell]
+        if (patch.size<300 or float(patch.std())<15. or
+                float(cv2.matchTemplate(self.item,patch,cv2.TM_CCOEFF_NORMED)[0,0])<.97
+                or float((cv2.absdiff(self.item,patch).max(axis=2)>30).mean())>.035):
+            return False
+        return matching_veiled_label(self.glyphs,raw[self.heading])
+
+    def unchanged_panel(self,frame):
+        return (bool(self.panel_digest) and frame.shape==(576,960,3)
+                and hashlib.sha256(frame[285:472,16:348].tobytes()).digest()==self.panel_digest)
+
+    def readback(self,reader,scene,raw,frame,cursor,zone,stamp):
+        from .vision_waystone_supply import strict_waystone_level,_bag_stock
+        if (scene.screen!="stash" or set(scene.signals)!={"covered"} or not self.unchanged_panel(frame)
+                or not self.close or not scene.header_point or reader.frame is not frame
+                or reader.original is not raw or reader.captured!=stamp
+                or not self.matches(raw,cursor,zone,stamp,reader.desired_tier)
+                or not stash_border_only(frame,self.close) or _confirmation_visible(frame)):
+            return None
+        from .vision_atlas_mapping import _detect_inventory_panel_header
+        if not _detect_inventory_panel_header(frame,576,960,client_y=True):
+            return None
+        edges=np.diff(cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16),axis=0)
+        rows=np.flatnonzero((np.abs(edges)>18).mean(axis=1)>.72)
+        if not _periodic_grid_edges(edges,rows,self.close[0]-4):
+            return None
+        bag,free,_=_bag_stock(reader,frame,None,self.tier)
+        if bag!=0 or not free:
+            return None
+        scan=reader._tooltip_scan(frame,cursor)
+        if not scan or len(scan[2])!=1 or not strict_waystone_level(scan[1],self.tier):
+            return None
+        evidence=VerifiedStock(self.point,hashlib.sha256(frame.tobytes()).digest())
+        return replace(scene,targets=(Target("stone",self.point),Target("unread",scene.header_point)),
+                       signals=("personal","stock","bag_unmarked","verified_tooltip"),frame=frame,
+                       cursor=cursor,transfer_points=(self.point,),verified_stock=evidence)
+
+
+@dataclass(frozen=True)
+class VerifiedStock:
+    point: tuple
+    digest: bytes
+
+    def current(self,scene):
+        return (scene.screen=="stash" and scene.frame is not None and self.point==scene.cursor
+                and scene.transfer_points==(self.point,)
+                and set(scene.signals)=={"personal","stock","bag_unmarked","verified_tooltip"}
+                and scene.targets==(Target("stone",self.point),Target("unread",scene.header_point))
+                and hashlib.sha256(scene.frame.tobytes()).digest()==self.digest)
+
+
 def storage_diagnosis(frame):
     from . import demo_recording as demo
     from .vision_atlas_mapping import _detect_inventory_panel_header
@@ -1711,13 +1859,17 @@ def storage_diagnosis(frame):
     coverage=(outside.sum(axis=1)*100//max(1,outside.shape[1])).tolist()
     headers=detect_ui_headers(frame)
     periodic=bool(left and limit<edges.shape[1] and _periodic_grid_edges(edges,rows,limit))
+    contrast=np.abs(edges)>5
+    weak=(contrast[:,limit:].sum(axis=1)*100)//max(edges.shape[1]-limit,1)
+    joins=np.flatnonzero((contrast[:,:limit].mean(axis=1)>.65)&(weak>=40))
     return dict(left_x=int(left[0]) if left else 0,left_y=int(left[1]) if left else 0,
                 right_x=int(right[0]) if right else 0,edge_inside=bool(stash_border_only(frame,left)),
                 periodic=periodic,owner_header=bool("stash" in headers.visible_panels and headers.scores.get("stash",0.)>=.8),
                 inventory=bool(_detect_inventory_panel_header(frame,576,960,client_y=True)),
                 chat_edge=bool(demo._chat(frame)),grid=bool(demo._stash_grid_explains_chat(frame)),
                 personal=bool(personal_stash_visible(frame)),rows=(rows[:12]+285).tolist(),
-                outside=coverage[:12],total=int(len(rows)))
+                outside=coverage[:12],total=int(len(rows)),joins=(joins[:12]+285).tolist(),
+                continuity=weak[joins[:12]].tolist())
 
 
 def _stash_glyphs(raw, x, y, width, height):
@@ -2538,11 +2690,11 @@ class Reader:
             self._bag_tiers.update(bag_tiers)
 
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None,
-             verify_movement=False,header_only=False):
+             verify_movement=False,header_only=False,inspect_cover=False):
         chat_open = detail == "채팅 입력창"
         scene = self._read_scene(frame, kind, cursor, atlas, poll_banner, private_hub=private_hub,
                                  map_pool=map_pool, chat_open=chat_open, verify_movement=verify_movement,
-                                 header_only=header_only)
+                                 header_only=header_only,inspect_cover=inspect_cover)
         if chat_open and scene is not None:
             signals = scene.signals if "chat_open" in scene.signals else scene.signals + ("chat_open",)
             targets = scene.targets
@@ -2552,7 +2704,7 @@ class Reader:
         return scene
 
     def _read_scene(self, frame, kind, cursor, atlas, poll_banner, *, private_hub=False, map_pool=None,
-                    chat_open=False, verify_movement=False,header_only=False):
+                    chat_open=False, verify_movement=False,header_only=False,inspect_cover=False):
         if (kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
@@ -2614,7 +2766,7 @@ class Reader:
             if (any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True))
                     or (_close_button(frame,(929,23,953,54)) is not None and _has_inventory_grid_frame(frame))):
                 if private_hub and kind in ("hideout", "unknown"):
-                    if chat_open and not _stash_close(frame) and _detect_inventory_panel_header(frame, 576, 960, client_y=True):
+                    if (chat_open or inspect_cover) and not _stash_close(frame) and _detect_inventory_panel_header(frame, 576, 960, client_y=True):
                         covered = self.covered_stash(frame)
                         if covered is not None:
                             return covered
