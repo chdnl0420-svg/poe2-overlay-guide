@@ -256,6 +256,29 @@ def test_counterexample_only_teaches_from_the_measured_outcome():
             assert score_for(target)>score_for(wrong)
 
 
+def test_scoped_visual_comparisons_do_not_rank_unrelated_objects():
+    from play_runtime.vision_choice_model import ChoiceHead
+    state,options=fixture_choices()
+    example=(state,options,["","device","ring"],1,.4)
+    frame=np.full((576,960,3),70,np.uint8)
+    frame[175:186,435:446]=198
+    m=pure_features(frame,[Option("click",label="node",point=pt) for pt in ((440,180),(240,210))])
+    comparison=(m,["node","node"],0,1.5)
+    old=ChoiceHead.learn([example],[],[comparison],Event(),version=2)
+    assert np.ptp(old.logits(state,m,["unread"]*2))>0
+    head=ChoiceHead.learn([example],[],[comparison],Event(),version=3,observed_returns=[2.])
+    restored=ChoiceHead.unpack(head.packed())
+    assert restored.version==3
+    assert np.ptp(restored.logits(state,m,["unread"]*2))==0
+    assert np.argmax(restored.logits(state,m,["node"]*2))==0
+    assert np.argmax(restored.logits(state,m[::-1],["node"]*2))==1
+    full=ChoiceHead.learn([(*example[:-1],2.)],[],[],Event(),version=2)
+    np.testing.assert_allclose(restored.value,full.value)
+    for invalid in (None,[],[0.],[np.inf],[.2],[1.,1.]):
+        with pytest.raises(ValueError):
+            ChoiceHead.learn([example],[],[],Event(),version=3,observed_returns=invalid)
+
+
 def test_invalid_or_canceled_choice_learning_cannot_generate_policy():
     from play_runtime.vision_choice_model import ChoiceHead
     state,options=fixture_choices()

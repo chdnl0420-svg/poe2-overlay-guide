@@ -2542,6 +2542,7 @@ class Reader:
         self.log_area_tier = None
         self._bag_tier_layout = None
         self._bag_tiers = {}
+        self._bag_appearance = {}
         self.frame = self.original = None
         self.captured = None
         self._text_regions = {}
@@ -2828,6 +2829,7 @@ class Reader:
             dict(self._text_regions),
             self._bag_tier_layout,
             dict(self._bag_tiers),
+            self._bag_appearance,
             self.missing_mark,
             self.empty_frame,
         )
@@ -2879,6 +2881,7 @@ class Reader:
                 self._text_regions,
                 self._bag_tier_layout,
                 bag_tiers,
+                self._bag_appearance,
                 self.missing_mark,
                 self.empty_frame,
             ) = saved
@@ -2891,6 +2894,8 @@ class Reader:
         scene = self._read_scene(frame, kind, cursor, atlas, poll_banner, private_hub=private_hub,
                                  map_pool=map_pool, chat_open=chat_open, verify_movement=verify_movement,
                                  header_only=header_only,inspect_cover=inspect_cover)
+        if scene is None or scene.screen!="atlas" or "slot_empty" not in scene.signals:
+            self._bag_appearance={}
         if chat_open and scene is not None:
             signals = scene.signals if "chat_open" in scene.signals else scene.signals + ("chat_open",)
             targets = scene.targets
@@ -3389,6 +3394,16 @@ class Reader:
         points = tuple(dict.fromkeys(points))
         cache_stone = layout_key is not None
         layout = (self.desired_tier, cache_stone, points if layout_key is None else layout_key)
+        pointed=next((p for p in points if cursor and max(abs(a-b) for a,b in zip(p,cursor))<8),None)
+        covered=bool(cache_stone and pointed and self._tooltip_box(frame,pointed))
+        previous=self._bag_appearance
+        if (covered and pointed in previous and self._bag_tier_layout
+                and self._bag_tier_layout[:2]==layout[:2]):
+            points=tuple(previous)
+            layout=self._bag_tier_layout
+        elif not covered:
+            self._bag_appearance={(x,y):frame[y-8:y+11,x-7:x+11].tobytes()
+                                  for x,y in points} if cache_stone and not pointed else {}
         if layout != self._bag_tier_layout:
             self._bag_tiers.clear()
             self._bag_tier_layout = layout
@@ -3409,9 +3424,16 @@ class Reader:
                     continue
                 if tier or self._tooltip_seen is True or (
                         self._tooltip_seen is None and self._has_non_waystone_tooltip(frame,(x,y))):
+                    if covered and tier and (x,y) in previous:
+                        plain=np.frombuffer(previous[x,y],np.uint8).reshape(tile.shape)
+                        if cv2.absdiff(plain,tile).mean()<6:
+                            mark=previous[x,y]
                     self._bag_tiers[(x,y)] = mark, False
                     continue
                 self._bag_tiers.pop((x,y),None)
+            elif covered:
+                if known and not known[1] and known[0]==previous.get((x,y)):
+                    continue
             elif known and known[0] == mark:
                 if known[1]:
                     targets.append(Target("stone",(x,y)))
@@ -3515,7 +3537,9 @@ class Reader:
                 if getattr(obs,"waystone_slot_point",None) and obs.waystone_inserted is False:
                     signals.append("slot_empty")
                 stamps = stamped_cells(self.original) if self.frame is frame else ()
-                self.observe_marks(frame,stamps)
+                tooltip=bool(cursor and 650<=cursor[0]<906 and 316<=cursor[1]<463
+                             and self._tooltip_box(frame,cursor))
+                self.observe_marks(frame,None if tooltip else stamps)
                 stamp_points = tuple((x,y) for x,y in (stamps or ()) if 650 <= x < 906 and 316 <= y < 463)
                 slot_points = tuple((x,y) for x,y in map(_pixel,obs.unidentified_slots)
                                     if 650 <= x < 906 and 316 <= y < 463)
@@ -3530,7 +3554,7 @@ class Reader:
                     bag = self._bag_candidates(frame, cand, cursor, layout_key)
                     targets.extend(bag)
                     base_set = occ_points or stamp_points
-                    if base_set and cand and not bag and set(base_set).issubset(cand):
+                    if not tooltip and base_set and cand and not bag and set(base_set).issubset(cand):
                         signals.append("bag_tier_mismatch")
                 else:
                     bag = self._bag_candidates(frame,stamp_points,cursor,stamp_points) if stamp_points else []

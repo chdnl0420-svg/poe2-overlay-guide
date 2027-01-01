@@ -845,6 +845,31 @@ def test_dispatch_propagates_frame_time_and_always_allows_release(monkeypatch):
     assert "observedMs" not in received[-1][1]
 
 
+def test_bag_tooltip_does_not_create_ghost_items_or_erase_observed_mismatches(monkeypatch):
+    from play_runtime.vision_score_scene import Reader,Target
+    reader=Reader()
+    reader.desired_tier=3
+    plain=np.full((576,960,3),80,np.uint8)
+    a,b,ghost=(688,335),(714,363),(739,360)
+    cells=(a,b)
+    covered=plain.copy()
+    covered[310:349,650:790]=10
+    covered[355:374,707:725,1]+=12
+    monkeypatch.setattr(reader,"_tooltip_box",lambda frame,pt:(550,165,824,235) if frame is covered else None)
+    monkeypatch.setattr(reader,"item_tier",lambda frame,pt:7 if frame is covered else 0)
+    try:
+        assert len(reader._bag_candidates(plain,cells,None,cells))==2
+        extra=(*cells,ghost)
+        assert reader._bag_candidates(covered,extra,b,extra)==[Target("unread",a)]
+        assert reader._bag_candidates(plain,cells,None,cells)==[Target("unread",a)]
+        changed=plain.copy()
+        changed[358:365,709:714]=210
+        assert len(reader._bag_candidates(changed,cells,None,cells))==2
+        assert len(reader._bag_candidates(plain,extra,None,extra))==3
+    finally:
+        reader.close()
+
+
 def test_bag_hover_is_not_a_transfer_permit_and_no_equipment_can_be_a_stone():
     from dataclasses import replace
     bag = (691, 330)

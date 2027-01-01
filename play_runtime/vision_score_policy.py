@@ -586,7 +586,7 @@ class ScorePolicy:
             scale=1./.24
             q=self.values(state,actions)
             score=np.log(np.maximum(base.astype(np.float64),np.finfo(np.float64).tiny))
-            origin=q.mean() if self.choice_head.version==2 else 0.
+            origin=q.mean() if self.choice_head.version>=2 else 0.
             score+=scale*(q.max()-origin)-score.max()
         if self.observations:
             self.choice_head.condition(score,state,m,labels,self.observations,scale)

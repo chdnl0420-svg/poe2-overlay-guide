@@ -859,7 +859,7 @@ class ScoreRun:
             self._panel_idle=None
             return score,""
         elapsed=max(0.,captured-previous.captured)
-        contextual=getattr(getattr(self.policy,"choice_head",None),"version",1)==2
+        contextual=getattr(getattr(self.policy,"choice_head",None),"version",1)>=2
         if (contextual and previous.zone==zone and previous.screen in PANEL_SCREENS and scene.screen in ("hideout","town","field")
                 and scene.inventory_closed and not _in_forbidden_ui(scene.signals)):
             if self._panel_idle is not None and self._panel_idle>2.8:

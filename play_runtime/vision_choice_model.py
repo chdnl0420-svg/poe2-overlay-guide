@@ -36,7 +36,7 @@ def _features(labels, actions, version):
     codes = _kind_codes(labels, actions)
     xy = np.asarray(actions[:, 21:23], np.float64)
     shared=codes.copy()
-    if version==2:
+    if version>=2:
         from .vision_score_scene import PURE_TYPES
         shared[:,len(_names())+len(PURE_TYPES):]=0.
     return codes, _spatial(shared, xy)
@@ -125,14 +125,14 @@ class ChoiceHead:
 
     def packed(self):
         return np.concatenate(([self.version, len(self.anchors), self.width, self.scale], _schema(),
-                               self.domains, self.value, self.marker, self.anchors.ravel(),
+                               self.domains, self.value, self.marker.ravel(), self.anchors.ravel(),
                                self.response.ravel())).astype(np.float64)
 
     @classmethod
     def unpack(cls, values):
         values = np.asarray(values)
         if (values.ndim != 1 or values.size < 44 or not np.isfinite(values).all()
-                or values[0] not in (1,2) or not np.array_equal(values[4:36], _schema())):
+                or values[0] not in (1,2,3) or not np.array_equal(values[4:36], _schema())):
             raise ValueError("invalid choice schema")
         n, width, scale = values[1:4]
         if not (1 <= n <= _MAX_EXAMPLES and int(n)==n and 0. < width and 0. < scale):
@@ -140,12 +140,13 @@ class ChoiceHead:
         n = int(n)
         codes = len(_names()) + 21
         marker = 44 + 3*codes
-        anchors = marker + _MARKER_FEATURES
+        shape=(len(_names()),_MARKER_FEATURES) if values[0]==3 else (_MARKER_FEATURES,)
+        anchors = marker + int(np.prod(shape))
         response = anchors + _VIEW*n
         if (values.size != response + n*codes or not np.isin(values[36:44], [0.,1.]).all()
                 or not np.any(values[36:44])):
             raise ValueError("invalid choice dimensions")
-        return cls(values[44:marker].copy(), values[marker:anchors].copy(),
+        return cls(values[44:marker].copy(), values[marker:anchors].reshape(shape).copy(),
                    values[anchors:response].reshape(n,_VIEW).astype(np.float32),
                    values[response:].reshape(n,codes).copy(), values[36:44].copy(),
                    float(width), float(scale),int(values[0]))
@@ -159,13 +160,17 @@ class ChoiceHead:
     def tracks(self,state):
         from .vision_score_scene import _PURE_ZONE_KINDS,PANEL_DOMAINS
         return self.supports(state) or any(state[_ZONE][i] for i,zone in enumerate(_PURE_ZONE_KINDS)
-                                           if zone in PANEL_DOMAINS or (self.version==2 and zone in ("field","death")))
+                                           if zone in PANEL_DOMAINS or (self.version>=2 and zone in ("field","death")))
 
     def _base(self, actions, labels):
         codes, geometry = _features(labels, actions,self.version)
         _, group = np.unique(codes, axis=0, return_inverse=True)
         utility = geometry @ self.value
-        local = _marker_features(actions) @ self.marker
+        if self.version==3:
+            weights=codes[:,:len(_names())] @ self.marker
+            local=np.einsum("ij,ij->i",_marker_features(actions),weights)
+        else:
+            local = _marker_features(actions) @ self.marker
         scores = np.empty(len(actions), np.float64)
         for key in np.unique(group):
             mask = group == key
@@ -187,12 +192,12 @@ class ChoiceHead:
         matches={key:[] for key in keys}
         zone=state[_ZONE].tobytes()
         labels=tuple(labels)
-        single={name:i for i,name in enumerate(labels) if self.version==2 and name
+        single={name:i for i,name in enumerate(labels) if self.version>=2 and name
                 and labels.count(name)==1 and actions[i,2]>.5}
         for x,a,name,outcome,unique in observations:
             if x[_ZONE].tobytes()!=zone:
                 continue
-            if self.version==2 and name and (x[-14]!=state[-14] or not np.array_equal(x[-3:],state[-3:])):
+            if self.version>=2 and name and (x[-14]!=state[-14] or not np.array_equal(x[-3:],state[-3:])):
                 continue
             group=matches.get((name,a[:27].tobytes()))
             distance=0.
@@ -249,9 +254,15 @@ class ChoiceHead:
                 break
 
     @classmethod
-    def learn(cls, examples, outcomes, comparisons, cancel, *, version=1):
-        if type(version) is not int or version not in (1,2):
+    def learn(cls, examples, outcomes, comparisons, cancel, *, version=1,observed_returns=None):
+        if type(version) is not int or version not in (1,2,3):
             raise ValueError("unsupported context model")
+        if version==3:
+            totals=np.asarray(observed_returns,dtype=np.float64)
+            if totals.shape!=(len(examples),) or not np.isfinite(totals).all():
+                raise ValueError("missing observed returns")
+        elif observed_returns is not None:
+            raise ValueError("unexpected observed returns")
         if cancel.is_set():
             raise InterruptedError
         if not 0 < len(examples) <= _MAX_EXAMPLES:
@@ -265,7 +276,10 @@ class ChoiceHead:
             domains = np.maximum(domains, state[_ZONE])
             views.append(_context_view(state,version))
             features.append(_features(labels, actions,version)[1][index])
-            rewards.append(reward)
+            observed=totals[len(rewards)] if version==3 else reward
+            if observed<reward:
+                raise ValueError("allocated credit exceeds outcome")
+            rewards.append(observed)
             markers.append((actions, labels, index, reward))
         for label, observed, reward in outcomes:
             if not np.isfinite(reward) or reward == 0.:
@@ -286,7 +300,12 @@ class ChoiceHead:
         value = matrix.T @ np.linalg.solve(matrix @ matrix.T + .01*np.eye(len(matrix)), rewards)
         anchors = np.stack(views)
         weights = np.zeros((len(anchors), len(_names()) + 21))
-        head = cls(value, _fit_markers(markers, cancel), anchors, weights, domains, 1., 1.,version)
+        if version==3:
+            marker=np.stack([_fit_markers([row for row in markers if row[1][row[2]]==name],cancel)
+                             for name in _names()])
+        else:
+            marker=_fit_markers(markers,cancel)
+        head = cls(value, marker, anchors, weights, domains, 1., 1.,version)
         head._fit_context(examples, cancel)
         pairs = [(head.logits(s, a, l), i, r) for s, a, l, i, r in examples]
         head.scale = _fit_scale(pairs, cancel)

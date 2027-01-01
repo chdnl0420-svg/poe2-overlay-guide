@@ -682,11 +682,20 @@ def review(directory,output,fingerprint,cancel,*,publish=None):
                 train_choices(candidate,training,credit,cancel)
             else:
                 from .vision_choice_model import ChoiceHead
-                examples=[(x,m,r["labels"],r["index"],credit[r["key"]]) for r,x,m,_ in training if r["key"] in credit]
+                version=plan.get("context_version",1)
+                examples=[]
+                totals=[] if version==3 else None
+                for r,x,m,_ in training:
+                    if r["key"] not in credit:
+                        continue
+                    share=credit[r["key"]]
+                    examples.append((x,m,r["labels"],r["index"],share))
+                    if totals is not None:
+                        totals.append(r["raw_score"] if r.get("target") else share)
                 outcomes,comparisons=_extra_results(directory,plan,cancel)
                 candidate.begin_guided_replay()
                 candidate.set_choice_head(ChoiceHead.learn(examples,outcomes,comparisons,cancel,
-                                                          version=plan.get("context_version",1)))
+                                                          version=version,observed_returns=totals))
             candidate.save()
             digest=candidate.last_saved_sha256
             model=ScorePolicy(folder/"candidate",STATE_DIM,ACTION_DIM,seed=265,group_by=pure_action_groups)
