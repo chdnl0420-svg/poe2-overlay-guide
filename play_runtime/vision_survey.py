@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 
-def wall_observation(raw):
+def wall_observation(raw,*,include_fog=False):
     if raw is None or raw.ndim!=3:
         return None
     if raw.shape[:2]!=(1351,2560):
@@ -34,7 +34,11 @@ def wall_observation(raw):
     _,labels,stats,_=cv2.connectedComponentsWithStats(binary)
     good=(stats[:,4]>=12)&(stats[:,4]<12000)
     good[0]=False
-    return good[labels].astype(np.uint8)
+    walls=good[labels].astype(np.uint8)
+    if include_fog:
+        marks=cv2.resize(fog,(640,338),interpolation=cv2.INTER_AREA)
+        return walls,(marks>=23).astype(np.uint8)
+    return walls
 
 
 def registration(before,after,*,extended=False,partial_reference=False):
@@ -58,13 +62,55 @@ def registration(before,after,*,extended=False,partial_reference=False):
     return (x-dx)*4,(y-dy)*4
 
 
+def _boundary_arcs(walls,fog):
+    kernel=np.ones((3,3),np.uint8)
+    thin=cv2.morphologyEx(fog,cv2.MORPH_CLOSE,kernel)
+    plain=walls&~cv2.dilate(fog,kernel)
+    h,w=walls.shape
+    for contour in cv2.findContours(thin,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)[0]:
+        x,y,bw,bh=cv2.boundingRect(contour)
+        if min(x,y,w-x-bw,h-y-bh)<5 or max(bw,bh)<13:
+            continue
+        points=contour[:,0]
+        center=points.mean(axis=0)
+        _,_,axes=np.linalg.svd(points-center,full_matrices=False)
+        u,v=((points-center)@axes.T).T
+        if np.ptp(v)>.5*np.ptp(u) or cv2.contourArea(contour)>5*np.ptp(u):
+            continue
+        ends=points[[np.argmin(u),np.argmax(u)]]
+        if all(cv2.countNonZero(plain[j-5:j+6,i-5:i+6])>=4 for i,j in ends):
+            yield center,ends
+
+
+def frontier_gain(before,fog,after,current,here,there,seen):
+    step=np.subtract(there,here)
+    if not seen or np.linalg.norm(step)<16:
+        return 0.
+    moved=list(_boundary_arcs(after,current))
+    gain=0.
+    for center,ends in _boundary_arcs(before,fog):
+        expected=ends+step/4
+        matches=[p for p,edge in moved if min(np.linalg.norm(edge-expected),
+                 np.linalg.norm(edge[::-1]-expected))<=3. and np.linalg.norm(p-center-step/4)<=2.]
+        if len(matches)!=1:
+            continue
+        origin=(before.shape[1]//2,round(338*.485)-60)
+        location=4*(center-origin)-here
+        prior=np.linalg.norm(np.asarray(list(seen))+location,axis=1).min()
+        distance=max(np.linalg.norm(location+there),4*np.linalg.norm(matches[0]-origin))
+        nearest=min(prior,np.linalg.norm(location+here))
+        if nearest-distance>=16:
+            gain=max(gain,min(1.,(nearest-distance)/np.linalg.norm(step)))
+    return float(gain)
+
+
 def coverage_view(raw):
     if raw is None or raw.ndim!=3 or min(raw.shape[:2])<576:
         return None
-    walls=wall_observation(raw)
-    if walls is None:
+    sample=wall_observation(raw,include_fog=True)
+    if sample is None:
         return None
-    return walls[60:279,160:480].copy()
+    return tuple(mask[60:279,160:480].copy() for mask in sample)
 
 
 class MapCoverage:
@@ -76,6 +122,7 @@ class MapCoverage:
         self.oscillation=False
         self.displaced=False
         self.bypass=False
+        self.frontier=0.
 
     @staticmethod
     def detour(before,after,approach,delta):
@@ -135,6 +182,12 @@ class MapCoverage:
     def measure(self,zone,before,after):
         last,self._last=self._last,None
         self.oscillation=self.displaced=self.bypass=False
+        self.frontier=0.
+        fog=current=None
+        if isinstance(before,tuple) and isinstance(after,tuple):
+            (before,fog),(after,current)=before,after
+        elif isinstance(before,tuple) or isinstance(after,tuple):
+            return None
         if not zone or before is None or after is None or before.shape!=after.shape:
             return None
         delta=registration(before,after)
@@ -162,6 +215,8 @@ class MapCoverage:
             there=(origin[0]+end[0],origin[1]+end[1])
             seen.add(here)
             distance=min(math.dist(there,p) for p in seen)
+            if fog is not None and distance>=16.:
+                self.frontier=frontier_gain(before,fog,after,current,here,there,seen)
             seen.add(there)
             self.displaced=True
             reversed_step=bool(last and last[0]==zone and last[1] is before

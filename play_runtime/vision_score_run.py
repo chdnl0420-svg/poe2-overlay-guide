@@ -1137,9 +1137,10 @@ class ScoreRun:
                 and previous.action.kind=="play" and any(k.startswith("move_") for k in previous.action.keys)):
             self._coverage_gain=self._coverage.measure(previous.zone,previous.walls,walls)
             if self._coverage_gain is not None and self._coverage_gain>0:
-                self._travel_result="new_position"
-                self.book.note_result(previous.zone,{"explore":self._coverage_gain})
-                return self._coverage_gain
+                self._travel_result="frontier_progress" if self._coverage.frontier else "new_position"
+                gain=max(self._coverage_gain,self._coverage.frontier)
+                self.book.note_result(previous.zone,{"explore":gain})
+                return gain
             if self._coverage_gain==0.:
                 self._revisiting=self._coverage.displaced
                 if self._coverage.bypass:
@@ -1504,6 +1505,7 @@ class ScoreRun:
                 bars_after=scene.bars,
                 revisiting=self._revisiting,
                 coverage_gain=self._coverage_gain,
+                frontier_progress=self._coverage.frontier if self._coverage_gain is not None else None,
                 travel_result=self._travel_result,
                 travel_cost=round(self._travel_cost,4),
                 wall_detour=self._coverage_gain==0. and self._coverage.bypass,
@@ -1688,7 +1690,7 @@ class ScoreRun:
         )
         if (self._travel_memory and event=="result" and ack and not reason
                 and offer.screen=="field" and not offer.action.point and not timing.get("deaths_delta")
-                and timing.get("travel_result")in ("new_position","revisit","oscillation","stationary","detour")
+                and timing.get("travel_result")in ("new_position","frontier_progress","revisit","oscillation","stationary","detour")
                 and offer.action.keys and all(k.startswith("move_") for k in offer.action.keys)):
             self._travel_memory.append(record,offer.state,offer.vector)
         self.journal.append(record)

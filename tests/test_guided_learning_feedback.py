@@ -572,6 +572,43 @@ def test_field_memory_requires_matching_policy_and_action_result(tmp_path):
     assert not open_memory().recall(zone)
 
 
+def test_frontier_progress_requires_registered_thin_edges_and_a_new_distance_record():
+    from play_runtime.vision_survey import frontier_gain
+    walls=np.zeros((219,320),np.uint8)
+    fog=np.zeros_like(walls)
+    fog[93:116,226:229]=1
+    walls[90,207:240]=walls[118,207:240]=1
+    after=np.roll(fog,-10,axis=1)
+    aligned=np.roll(walls,-10,axis=1)
+    def check(later,seen,first=walls,second=aligned):
+        return frontier_gain(first,fog,second,later,(0,0),(-40,0),seen)
+    assert check(after,{(0,0)})==pytest.approx(1.)
+    assert check(after,{(0,0),(-52,0)})==0
+    assert check(fog,{(0,0)})==0
+    assert check(np.zeros_like(fog),{(0,0)})==0
+    assert check(after,{(0,0)},np.zeros_like(walls))==0
+    assert check(after,{(0,0)},walls,np.zeros_like(walls))==0
+    fog[93:116,207:230]=1
+    assert check(np.roll(fog,-10,axis=1),{(0,0)})==0
+
+
+def test_frontier_is_credited_once_only_when_both_views_match():
+    from play_runtime.vision_survey import MapCoverage
+    rng=np.random.default_rng(101)
+    wall=(rng.random((219,320))>.97).astype(np.uint8)
+    wall[90,207:240]=wall[118,207:240]=1
+    fog=np.zeros_like(wall)
+    fog[93:116,226:229]=1
+    before=wall,fog
+    after=tuple(np.roll(q,-10,axis=1) for q in before)
+    meter=MapCoverage()
+    assert meter.measure("area",before,after)>0 and meter.frontier>0.
+    assert meter.measure("area",after,before)==0 and meter.frontier==0
+    assert meter.measure("area",before,after)==0 and meter.frontier==0
+    other=MapCoverage()
+    assert other.measure("area",before,(after[0],fog))>0 and other.frontier==0
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun
