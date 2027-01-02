@@ -309,7 +309,7 @@ class ScoreRun:
         self._panel_idle=None
         self._walk_context=None
         self._walk_views=deque(maxlen=128)
-        self._coverage=MapCoverage()
+        self._coverage=MapCoverage(folder)
         self._prev_zone_tick_at = 0.0
         self._last_boss_seen = -100.0
         self._next_banner_check = 0.0
@@ -981,6 +981,7 @@ class ScoreRun:
                 pass
             self._ocr_reader = None
         self.policy.save()
+        self._coverage.save()
         if self.book.play_seconds or self.book.need_supply or self.book.supplied:
             self.book.save()
         self.journal.flush(force=True)
@@ -1135,8 +1136,10 @@ class ScoreRun:
                 self.book.note_result(previous.zone,{"explore":self._coverage_gain})
                 return self._coverage_gain
             if self._coverage.displaced:
-                self._revisiting=self._coverage.oscillation
-                return -min(2.8,captured-previous.captured) if self._revisiting else 0.
+                self._revisiting=True
+                if self._coverage.bypass:
+                    return 0.
+                return -min(previous.action.duration,captured-self.ack_time)
             score=min(0.,score)
         if self._walk_repeated(previous.zone,before,after):
             self._revisiting=True
@@ -1489,6 +1492,7 @@ class ScoreRun:
                 bars_after=scene.bars,
                 revisiting=self._revisiting,
                 coverage_gain=self._coverage_gain,
+                wall_detour=self._coverage_gain==0. and self._coverage.bypass,
                 deaths_delta=deaths_n,
                 panel_evidence=panel_evidence,
                 approach_deferred=deferred,

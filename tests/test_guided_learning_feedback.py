@@ -483,12 +483,48 @@ def test_real_displacement_changes_credit_not_the_offered_directions(tmp_path,mo
         monkeypatch.setattr(vision_io_core,"estimate_background_shift_vec",lambda *args:(30.,20.,36.))
         monkeypatch.setattr(run,"_walk_repeated",lambda *args:False)
         step(5.,0,False)
-        assert run.last_rewards["reward_net"]<=0
+        assert run.last_rewards["reward_net"]==pytest.approx(-min(b.action.duration,1.99))
+        assert run._revisiting
+        assert run.policy.replay[-1][2]==pytest.approx(run.last_rewards["reward_net"])
         total=run.totals.copy()
         step(7.,35,False)
         assert run.totals==total
     finally:
         run.close()
+
+
+def test_coverage_survives_restart_for_same_instance_without_crediting_old_steps(tmp_path):
+    from play_runtime.vision_survey import MapCoverage
+    zone="MapTrial:24"
+    a=(np.random.default_rng(405).random((219,320))>.97).astype(np.uint8)
+    b=np.roll(a,10,axis=1)
+    start=MapCoverage(tmp_path)
+    assert start.measure(zone,a,b)>0
+    start.save()
+    later=MapCoverage(tmp_path)
+    assert later.measure(zone,a,b)==0
+    assert later.measure(zone,b,a)==0
+    assert not later.oscillation
+    assert later.measure("MapTrial:25",a,b)>0
+    assert later.measure(zone,b,np.roll(b,11,axis=1))>0
+    assert len(list(tmp_path.rglob("*.npz")))==1
+
+
+def test_detour_needs_a_persistent_wall_across_the_shortcut_not_the_walked_legs():
+    from play_runtime.vision_survey import MapCoverage
+    a=np.zeros((219,320),np.uint8)
+    prev=(64,0)
+    step=(0,-64)
+    def seen():
+        b=np.roll(a,-16,axis=0)
+        return MapCoverage.detour(a,b,prev,step)
+    assert not seen()
+    a[108:117,167:170]=1
+    assert seen()
+    assert not MapCoverage.detour(a,np.zeros_like(a),prev,step)
+    assert not MapCoverage.detour(a,a,prev,(-64,0))
+    a[102:107,167:170]=1
+    assert not seen()
 
 
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):

@@ -1,4 +1,7 @@
 import math
+import hashlib
+import io
+import zipfile
 from pathlib import Path
 
 import cv2
@@ -65,15 +68,73 @@ def coverage_view(raw):
 
 
 class MapCoverage:
-    def __init__(self):
+    def __init__(self,folder=None):
+        self.folder=folder
         self.maps={}
+        self.invalid=set()
         self._last=None
         self.oscillation=False
         self.displaced=False
+        self.bypass=False
+
+    @staticmethod
+    def detour(before,after,approach,delta):
+        if math.hypot(approach[0]+delta[0],approach[1]+delta[1])<16:
+            return False
+        h,w=before.shape
+        origin=(w//2,round(338*.485)-60)
+        a=(origin[0]+approach[0]//4,origin[1]+approach[1]//4)
+        b=(origin[0]-delta[0]//4,origin[1]-delta[1]//4)
+        shift=np.array([[1.,0.,-delta[0]/4],[0.,1.,-delta[1]/4]])
+        stable=before&cv2.warpAffine(after,shift,(w,h),flags=cv2.INTER_NEAREST)
+        direct=np.zeros_like(stable)
+        cv2.line(direct,a,b,1)
+        travelled=np.zeros_like(stable)
+        cv2.line(travelled,a,origin,1,2)
+        cv2.line(travelled,origin,b,1,2)
+        return not np.any(stable&travelled) and cv2.countNonZero(stable&direct)>=2
+
+    def _path(self,zone):
+        return self.folder/"coverage"/(hashlib.sha256(zone.encode()).hexdigest()+".npz")
+
+    def save(self):
+        if self.folder is None:
+            return
+        from .vision_policy_evidence import _atomic_npz
+        for zone,(anchors,visited) in self.maps.items():
+            masks,origins=zip(*anchors)
+            _atomic_npz(self._path(zone),dict(zone=zone,masks=np.packbits(masks,axis=2),
+                        origins=np.asarray(origins,np.int32),visited=np.asarray(sorted(visited),np.int32)))
+
+    def _restore(self,zone):
+        from .vision_policy_evidence import open_shared
+        path=self._path(zone)
+        if not path.exists():
+            return
+        try:
+            with open_shared(path) as stream:
+                raw=stream.read((4<<20)+1)
+            with zipfile.ZipFile(io.BytesIO(raw)) as f:
+                if sum(p.file_size for p in f.infolist())>4<<20:
+                    raise ValueError
+            with np.load(io.BytesIO(raw),allow_pickle=False) as doc:
+                masks,origins,visited=doc["masks"],doc["origins"],doc["visited"]
+                if (str(doc["zone"])!=zone or masks.dtype!=np.uint8 or not 1<=len(masks)<=4
+                        or masks.shape!=(len(masks),219,40) or origins.shape!=(len(masks),2)
+                        or visited.ndim!=2 or visited.shape[1]!=2 or not len(visited)
+                        or origins.dtype!=np.int32 or visited.dtype!=np.int32):
+                    raise ValueError
+                points={tuple(map(int,pt)) for pt in visited}
+                refs=[(m,tuple(map(int,p))) for m,p in zip(np.unpackbits(masks,axis=2),origins)]
+                if not all(p in points for _,p in refs):
+                    raise ValueError
+                self.maps[zone]=refs,points
+        except (OSError,EOFError,ValueError,KeyError,TypeError,zipfile.BadZipFile):
+            self.invalid.add(zone)
 
     def measure(self,zone,before,after):
         last,self._last=self._last,None
-        self.oscillation=self.displaced=False
+        self.oscillation=self.displaced=self.bypass=False
         if not zone or before is None or after is None or before.shape!=after.shape:
             return None
         delta=registration(before,after)
@@ -81,6 +142,10 @@ class MapCoverage:
             return None
         if math.hypot(*delta)<16:
             return 0.
+        if self.folder is not None and zone not in self.maps and zone not in self.invalid:
+            self._restore(zone)
+        if zone in self.invalid:
+            return None
         if zone not in self.maps:
             self.maps[zone]=([(before,(0,0))],{(0,0)})
         references,seen=self.maps[zone]
@@ -104,6 +169,8 @@ class MapCoverage:
             self.oscillation=reversed_step and last[4]
             self._last=zone,after,here,there,reversed_step
             if distance<16.:
+                if last and last[0]==zone and last[1] is before and math.dist(here,last[3])<8 and not reversed_step:
+                    self.bypass=self.detour(before,after,(last[3][0]-last[2][0],last[3][1]-last[2][1]),delta)
                 return 0.
             if min(math.dist(there,p) for _,p in references)>=min(before.shape)/2:
                 references.append((after,there))
