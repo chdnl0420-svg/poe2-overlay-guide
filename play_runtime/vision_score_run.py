@@ -1597,7 +1597,7 @@ class ScoreRun:
         estimate=None
         if travel is not None and index in travel.indices:
             i=travel.indices.index(index)
-            estimate=dict(samples=travel.samples,delta=travel.displacements[i].round(2).tolist(),
+            estimate=dict(samples=travel.samples,origin=travel.origin,delta=travel.displacements[i].round(2).tolist(),
                           value=round(float(travel.values[i]),4),alternatives=len(travel.indices),
                           best=round(float(travel.values.max()),4))
         skill = controls.get(action.keys[-1], "") if isinstance(controls, dict) and action.keys else ""
@@ -1767,6 +1767,8 @@ class ScoreRun:
         return action.kind + ("/" + action.label if action.label else "")
 
     def _log(self, offer, event, ack, rewards, reason="", **timing):
+        if self._travel_critic and event in ("correction","unverified"):
+            self._travel_critic.retract((self.session,offer.captured))
         record = dict(
             t=time.time(),
             session=self.session,
@@ -1806,7 +1808,9 @@ class ScoreRun:
             self._travel_memory.append(record,offer.state,offer.vector)
             if timing.get("map_displacement") is not None:
                 self._travel_critic.record(offer.zone,offer.action,timing["map_displacement"],
-                                           timing["travel_result"],rewards["reward_net"])
+                                           timing["travel_result"],rewards["reward_net"],
+                                           origin=(offer.travel_estimate or {}).get("origin"),
+                                           receipt=(self.session,offer.captured))
         self.journal.append(record)
 
     def snapshot(self):

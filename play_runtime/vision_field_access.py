@@ -9,14 +9,14 @@ import numpy as np
 
 
 MIN_FIELD_LOGIT=3.
-WEAK_GEOMETRY=frozenset(("panel_bounds","panel_rims"))
+WEAK_GEOMETRY=frozenset(("panel_bounds","panel_rims","context_uncertain"))
 
 
-@lru_cache(maxsize=1)
-def _weights():
+@lru_cache(maxsize=2)
+def _weights(name="field_access.npz",expected="2226ece2787b4db7d2236ae40ddc972429269b60c6565e4164d97f79d564c17b"):
     try:
-        data=Path(__file__).with_name("field_access.npz").read_bytes()
-        if hashlib.sha256(data).hexdigest()!="af1d9497b70984069d5ef7301c351a24d30bc6b22c50c03f052b29cc45ca7072":
+        data=Path(__file__).with_name(name).read_bytes()
+        if hashlib.sha256(data).hexdigest()!=expected:
             return None
         with np.load(io.BytesIO(data),allow_pickle=False) as model:
             return tuple((model[f"w{i}"],model[f"b{i}"]) for i in range(5))
@@ -74,6 +74,14 @@ class FieldEvidence:
                 and self.signature==_signature(scene))
 
 
+def context_score(features):
+    model=_weights("field_context.npz","af1d9497b70984069d5ef7301c351a24d30bc6b22c50c03f052b29cc45ca7072")
+    if model is None:
+        return 0.
+    scores=(scene_score(features,model),scene_score(features[:,::-1],model))
+    return min(scores) if np.isfinite(scores).all() else 0.
+
+
 class FieldObserver:
     def __init__(self):
         self.previous=None
@@ -105,6 +113,16 @@ class FieldObserver:
         score=self.score(features)
         if score is None or not np.isfinite(score):
             score=0.
+        if score>=MIN_FIELD_LOGIT:
+            context=context_score(features)
+            details["context_logit"]=round(context,3)
+            if context<MIN_FIELD_LOGIT:
+                private=features.copy()
+                private[38:,:64]=0
+                context=context_score(private)
+                details["preview_logit"]=round(context,3)
+                reason=reason or "context_uncertain"
+            score=min(score,context)
         signature=_signature(scene)
         consistent=False
         if score>=MIN_FIELD_LOGIT:

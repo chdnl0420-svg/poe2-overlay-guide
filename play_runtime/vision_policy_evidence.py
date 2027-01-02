@@ -143,13 +143,17 @@ class TravelMemory:
             if (any(row.get(k)!=result.get(k) for k in ("instance","action","duration","point","visual"))
                     or ident!=self._id(result,x,a) or result.get("deaths_delta")!=0):
                 continue
+            estimate=result.get("travel_estimate")
+            if estimate!=row.get("travel_estimate") or not isinstance(estimate,(type(None),dict)):
+                continue
             reward=result["scores"]["reward_net"]
             self.samples[ident]=x,a
             self.confirmed[ident]=result["instance"],reward
             displacement=result.get("map_displacement")
             if (isinstance(displacement,list) and len(displacement)==2
                     and all(type(v) is int and -219<=v<=219 for v in displacement)):
-                self.motion[ident]=result["action"],result["duration"],displacement,result["travel_result"]
+                origin=(estimate or {}).get("origin")
+                self.motion[ident]=result["action"],result["duration"],displacement,result["travel_result"],origin,key
         self.samples=dict(reversed(self.samples.items()))
 
     def append(self,row,x,a):
@@ -169,8 +173,9 @@ class TravelMemory:
         model.begin(zone)
         for i in self.samples:
             if i in self.motion and self.confirmed[i][0]==zone:
-                action,t,delta,outcome=self.motion[i]
-                model.record(zone,Option("play",tuple(action.split("+")),duration=t),delta,outcome,self.confirmed[i][1])
+                action,t,delta,outcome,origin,receipt=self.motion[i]
+                model.record(zone,Option("play",tuple(action.split("+")),duration=t),
+                             delta,outcome,self.confirmed[i][1],origin=origin,receipt=receipt)
 
     def save(self):
         if self.samples:

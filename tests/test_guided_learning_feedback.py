@@ -551,6 +551,7 @@ def test_field_memory_requires_matching_policy_and_action_result(tmp_path):
     base=dict(session="s",instance=zone,screen="field",source="score_policy",
               selection_mode="observed_choices",captured=100.,action="move_up",ack=True,reason="")
     base["duration"]=.58
+    base["travel_estimate"]={"origin":[-60,20]}
     result=dict(base,event="result",travel_result="revisit",scores={"reward_net":-.58},deaths_delta=0,
                 map_displacement=[4,16])
     learn.append(result,x,a)
@@ -563,8 +564,9 @@ def test_field_memory_requires_matching_policy_and_action_result(tmp_path):
     critic=TravelCritic()
     open_memory().restore_motion(zone,critic)
     assert critic.samples==1
+    assert critic.transitions[0].origin==(-60,20)
     open_memory().restore_motion("MapTrial:3",critic)
-    assert not critic.samples
+    assert not critic.samples and not critic.transitions
     assert len(stored)==1 and stored[0][3]==pytest.approx(-.58)
     np.testing.assert_array_equal(stored[0][1],a)
     assert not open_memory("b"*64).recall(zone)
@@ -741,6 +743,73 @@ def test_travel_critic_uses_heldout_calibration_and_preserves_other_choice_mass(
     assert learner.samples==175
     learner.record("other",Option("play",("move_right",)),(10,0),"stationary",-.5)
     assert learner.samples==175
+
+
+def test_predicted_displacement_adapts_to_local_results_and_not_to_another_position():
+    import cv2
+    from play_runtime.vision_spatial import TravelCritic
+    from play_runtime.vision_score_scene import Option
+    from play_runtime.vision_survey import MapCoverage
+    model=TravelCritic.calibrated()
+    model.begin("area")
+    actions=[Option("play",(key,),duration=1.6)for key in ("move_up","move_down","move_left","move_right")]
+    survey=MapCoverage()
+    walls=np.zeros((219,320),np.uint8)
+    rng=np.random.default_rng(824)
+    for i in range(35):
+        x,y=rng.integers(10,270),rng.integers(10,63)
+        cv2.line(walls,(x,y),(x+16,y+12),1)
+    positions={(x,y)for x in range(-120,25,8)for y in range(-119,108,8)}
+    survey.maps["area"]=([(walls,(0,0))],positions)
+    def estimate():
+        return model.evaluate(survey,"area",(walls,np.zeros_like(walls)),actions)
+    before=estimate()
+    j=before.values.argmax()
+    for _ in range(7):
+        model.record("area",actions[j],(0,0),"stationary",-1.6,origin=before.origin)
+    here=estimate()
+    assert here.values[j]<here.values.max()
+    assert np.linalg.norm(here.displacements[j])<np.linalg.norm(before.displacements[j])/3
+    assert here.indices==before.indices
+    survey.maps["area"]=([(walls,(-104,0))],positions)
+    far=estimate()
+    assert np.linalg.norm(far.displacements[j])>np.linalg.norm(here.displacements[j])*3
+
+
+def test_correction_retracts_only_the_matching_observation_while_running():
+    from play_runtime.vision_spatial import TravelCritic
+    from play_runtime.vision_score_scene import Option
+    model=TravelCritic()
+    step=Option("play",("move_right",))
+    for t in (1.,2.,3.):
+        model.record("area",step,(-24,0),"revisit",-.58,origin=(16,0),receipt=("run",t))
+    assert model.samples==3
+    model.retract(("other",2.))
+    assert model.samples==3
+    model.retract(("run",2.))
+    assert model.samples==2
+    model.retract(("run",2.))
+    assert model.samples==2
+    model.begin("other")
+    assert model.samples==0
+
+
+def test_experience_does_not_cross_a_wall_even_when_displacement_was_zero():
+    from play_runtime.vision_spatial import _empirical
+    mask=np.zeros((31,31),np.uint8)
+    mask[:,13]=1
+    indices=np.arange(mask.size,dtype=np.int32).reshape(mask.shape)
+    delta=np.array([[22.,0.]])
+    local=[(0,(12,0),(0,0))]
+    _empirical(indices,np.array((15,15)),np.array((0,0)),local,delta,mask.size,mask)
+    assert delta[0,0]==22.
+    mask.fill(0)
+    mask[14,15]=mask[15,14]=1
+    corner=[(0,(4,4),(0,0))]
+    _empirical(indices,np.array((15,15)),np.array((0,0)),corner,delta,mask.size,mask)
+    assert delta[0,0]==22.
+    _empirical(indices,np.array((15,15)),np.array((0,0)),local,delta,mask.size,np.zeros_like(mask))
+    assert delta[0,0]<22.
 
 
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):

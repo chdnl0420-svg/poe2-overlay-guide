@@ -1439,6 +1439,7 @@ def test_input_scope_is_derived_from_visual_evidence_not_the_requested_action(mo
                 signals=("life_confirmed","tab_map_visible"),bars=((510,140,34),))
     controls={"move_left":"","move_up":"","mouse_right":"Ice_Shot","dodge":"Escape_Shot"}
     observer=FieldObserver()
+    monkeypatch.setattr("play_runtime.vision_field_access.context_score",lambda frame:5.)
     monkeypatch.setattr(observer,"score",lambda frame:5.)
     def observe(view,when,zone="Map:1"):
         return observer.read(view,zone,when,atlas=True)
@@ -1498,6 +1499,7 @@ def test_one_safety_evaluation_per_observation_and_no_cross_frame_cache(monkeypa
         return ""
     monkeypatch.setattr(sc,"_cover_reason",measured)
     monkeypatch.setattr(detector,"score",lambda a:4.)
+    monkeypatch.setattr("play_runtime.vision_field_access.context_score",lambda frame:5.)
     current=detector.read(scene,"field:1",1.,atlas=True)
     choices=guided_options(current,{"move_up":""})
     assert len(choices)>1
@@ -1527,6 +1529,48 @@ def test_field_score_requires_a_consistent_class_across_training_views(monkeypat
     assert np.array_equal(expected,features)
     monkeypatch.setattr(access,"scene_score",lambda view,weights:5.)
     assert field.score(features)>=access.MIN_FIELD_LOGIT
+
+
+def test_cross_view_never_authorizes_a_rejected_full_screen_or_grants_pointer(monkeypatch):
+    from play_runtime import vision_field_access as access
+    from play_runtime import vision_score_scene as sc
+    from dataclasses import replace
+    field=access.FieldObserver()
+    data=np.full((576,960,3),70,np.uint8)
+    controls={"move_up":"","mouse_right":"Ice_Shot"}
+    scene=Scene("field",frame=data,surface=data,inventory_closed=True,life=1.,
+                signals=("life_confirmed","tab_map_visible"),bars=((490,230,14),))
+    def step(t):
+        f=data.copy()
+        f[215:232,540:560]=int(47*t)
+        return field.read(replace(scene,frame=f,surface=f), "map",t,atlas=True)
+    monkeypatch.setattr(field,"score",lambda image:1.)
+    monkeypatch.setattr(access,"context_score",lambda image:8.)
+    assert guided_options(step(1.),controls)==[Option("wait")]
+    monkeypatch.setattr(field,"score",lambda image:8.)
+    monkeypatch.setattr(access,"context_score",lambda image:8. if image[50,20,0]==0 else 0.)
+    assert guided_options(step(1.5),controls)==[Option("wait")]
+    current=step(2.)
+    assert sc.world_scope(current)[0]=="keyboard_motion"
+    choices=guided_options(current,controls)
+    assert len(choices)>1 and not any(a.point for a in choices)
+    monkeypatch.setattr(access,"context_score",lambda image:0.)
+    assert guided_options(step(2.5),controls)==[Option("wait")]
+
+
+def test_field_image_models_load_real_bundled_weights_and_fail_closed_on_damage():
+    from play_runtime import vision_field_access as access
+    from pathlib import Path
+    import hashlib
+    root=Path(access.__file__).parent
+    current=access._weights()
+    assert current is not None
+    expected=hashlib.sha256((root/"field_context.npz").read_bytes()).hexdigest()
+    auxiliary=access._weights("field_context.npz",expected)
+    assert auxiliary is not None and len(auxiliary)==len(current)
+    features=np.zeros((80,146,7),np.uint8)
+    assert access.context_score(features)==pytest.approx(access.scene_score(features,auxiliary))
+    assert access._weights("field_context.npz","0"*64) is None
 
 
 def test_unaligned_texture_cannot_be_a_modal_frame():
