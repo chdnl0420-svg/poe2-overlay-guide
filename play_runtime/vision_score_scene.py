@@ -860,12 +860,12 @@ def _cover_reason(frame,allow_terrain,details=None):
     return uncertain
 
 
-def world_input_block(scene,details=None):
+def world_input_block(scene,details=None,*,checked_shape=False):
     if not scene.inventory_closed or _is_inventory_panel_open(scene.frame):
         return "inventory"
     if scene.frame is None:
         return ""
-    if scene.surface is not None and (_confirmation_visible(scene.surface) or _is_inventory_panel_open(scene.surface)):
+    if scene.surface is not None and ((not checked_shape and _confirmation_visible(scene.surface)) or _is_inventory_panel_open(scene.surface)):
         return "protected_panel"
     terrain=scene.screen=="field" and "life_confirmed" in scene.signals and 0.<scene.life<=1.
     reason=_cover_reason(scene.frame,terrain,details)
@@ -876,6 +876,13 @@ def world_input_block(scene,details=None):
         details.clear()
         details["resampled"]=True
     return _cover_reason(scene.surface,True,details)
+
+
+def _registered_motion_only(scene):
+    from .vision_field_access import FieldEvidence
+    proof=scene.field_evidence
+    return (isinstance(proof,FieldEvidence) and proof.motion and proof.consistent and proof.confidence==0.
+            and dict(proof.details).get("band_review") is True and proof.matches(scene))
 
 
 def world_scope(scene,details=None):
@@ -899,7 +906,8 @@ def world_scope(scene,details=None):
             and {"life_confirmed","tab_map_visible"}.issubset(scene.signals)
             and _BLOCKED_SIGNALS.isdisjoint(scene.signals) and "covered" not in scene.signals
             and 0.<scene.life<=1. and scene.inventory_closed
-            and not _confirmation_visible(scene.frame) and not _confirmation_visible(scene.surface)
+            and (_registered_motion_only(scene) or
+                 (not _confirmation_visible(scene.frame) and not _confirmation_visible(scene.surface)))
             and not _is_inventory_panel_open(scene.surface)):
         return "keyboard_motion",reason
     return "none",reason
@@ -915,7 +923,7 @@ def guided_options(scene, bound, *, atlas_bound=False):
                 and is_safe_grid_point(x,y)):
             return [wait,Option("hover",point=scene.header_point,label="unread")]
     if (scene is None or scene.screen not in _ALLOWED or not _BLOCKED_SIGNALS.isdisjoint(scene.signals)
-            or _confirmation_visible(scene.frame)):
+            or (_confirmation_visible(scene.frame) and not _registered_motion_only(scene))):
         return [wait]
     world = scene.screen in _WORLD_SCREENS
     if scene.verified_stock is not None:
@@ -2474,10 +2482,15 @@ def _is_inventory_panel_open(frame):
 
 
 def _confirmation_visible(frame):
+    return bool(_confirmation_shape(frame))
+
+
+def _confirmation_shape(frame):
     if frame is None:
-        return False
+        return ""
     if getattr(frame, "shape", None) != (576, 960, 3):
-        return True
+        return "controls"
+    band=False
     center = frame[205:377, 336:624].max(axis=2).astype(np.int16)
     gradient = np.diff(center, axis=0)
     paired = (gradient[:, :130] > 9) & (gradient[:, -130:][:, ::-1] > 9)
@@ -2489,9 +2502,20 @@ def _confirmation_visible(frame):
         if not len(bottom):
             continue
         bases = (bottom[:, :130] < -9) & (bottom[:, -130:][:, ::-1] < -9)
-        if np.any((bases & paired[top]).sum(axis=1) >= 35):
-            return True
-    return _destroy_confirm_danger_bounds(frame) is not None
+        for index in np.flatnonzero((bases & paired[top]).sum(axis=1) >= 35):
+            shared=np.flatnonzero(bases[index]&paired[top])
+            inner=int(shared[len(shared)//2])
+            lower=int(top+13+index)
+            baseline=(gradient[lower]<-9).astype(np.uint8)[None,:]
+            linked=cv2.morphologyEx(baseline,cv2.MORPH_CLOSE,np.ones((1,5),np.uint8))
+            content=center[top+3:lower-1]
+            if (not linked[0,inner:len(baseline[0])-inner].all()
+                    or np.any(content>=128)):
+                return "controls"
+            band=True
+    if _destroy_confirm_danger_bounds(frame) is not None:
+        return "controls"
+    return "band" if band else ""
 
 
 def _destroy_confirm_danger_bounds(frame):

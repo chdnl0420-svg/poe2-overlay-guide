@@ -343,7 +343,7 @@ class FieldObserver:
         return _classify(features,_weights())
 
     def read(self,scene,zone,stamp,*,atlas):
-        from .vision_score_scene import _BLOCKED_SIGNALS,_confirmation_visible,world_input_block
+        from .vision_score_scene import _BLOCKED_SIGNALS,_confirmation_shape,world_input_block
         previous,self.previous=self.previous,None
         if scene is not None and scene.field_evidence is not None:
             scene=replace(scene,field_evidence=None)
@@ -359,14 +359,23 @@ class FieldObserver:
             return replace(scene,field_evidence=previous[5])
         primary=scene.field_review[0] if scene.field_review else classify_screen(scene.frame)
         details={}
-        reason=world_input_block(scene,details)
+        shapes=(_confirmation_shape(scene.frame),_confirmation_shape(scene.surface))
+        if "controls" in shapes:
+            return scene
+        band="band" in shapes
+        reason=world_input_block(scene,details,checked_shape=True)
         if primary is not None:
             details.update(scene_prediction=primary[0],scene_margin=round(primary[1],3))
-        if _confirmation_visible(scene.frame):
-            return scene
-        review=reason=="panel_text"
+        review=reason=="panel_text" or band
         if review:
-            margin=_review_text(scene,primary,details)
+            if band:
+                details["band_review"]=True
+            if reason=="panel_text":
+                margin=_review_text(scene,primary,details)
+            elif not reason and scene.measured_hud and scene.field_review:
+                margin=scene.field_review[1]
+            else:
+                margin=None
             if margin is None:
                 return replace(scene,field_evidence=FieldEvidence(_signature(scene),0.,False,reason,tuple(details.items())))
             details["review_box"]=scene.measured_hud
@@ -424,7 +433,7 @@ class FieldObserver:
                 distinct=recent and changed_at==stamp
                 consistent=(distinct and score>=MIN_FIELD_LOGIT and last.confidence>=MIN_FIELD_LOGIT)
                 paired=consistent and confirmed and other
-                if recent and dict(last.details).get("review_box")==details.get("review_box"):
+                if recent and all(dict(last.details).get(key)==details.get(key) for key in ("review_box","band_review")):
                     support=last.support
                     if chart is not None and prior_chart is not None and registration(prior_chart,chart) is not None:
                         matched=series

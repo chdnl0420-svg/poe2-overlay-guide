@@ -1090,15 +1090,19 @@ class ScoreRun:
                         header_only=False):
         self._stock_checks={}
         from . import demo_recording as demo
-        from .vision_score_scene import inventory_boundary, _confirmation_visible
+        from .vision_score_scene import inventory_boundary, _confirmation_shape
         from .vision_session import _score_frame_safety
-        if (kind in ("unknown", "other", "") or not zone or _confirmation_visible(frame)
+        if (kind in ("unknown", "other", "") or not zone
                 or not isinstance(frame, np.ndarray) or frame.shape != (576, 960, 3)):
             self._stock_reference=None
             return Scene("unknown")
         raw = native_frame if native_frame is not None else frame
         from .vision_field_access import classify_screen,focus_margin
         primary=classify_screen(frame) if kind in ("field","combat") else None
+        shape=_confirmation_shape(frame)
+        if shape and (shape!="band" or not atlas or not primary or primary[0]!="field"):
+            self._stock_reference=None
+            return Scene("unknown",signals=("confirmation",))
         self.reader.bind(frame, raw, captured)
         self.reader.desired_tier = self.book.desired_tier
         ref=self._stock_reference
@@ -1133,7 +1137,7 @@ class ScoreRun:
             self._stock_reference=None
             if original_detail:
                 return Scene("unknown",signals=("chat_open",))
-        if observed is None or (observed.screen in ("field", "town", "hideout") and not demo._panel_hud(frame)):
+        if observed is None or (shape and observed.screen!="field") or (observed.screen in ("field", "town", "hideout") and not demo._panel_hud(frame)):
             return Scene("unknown")
         from dataclasses import replace
         surface=None
@@ -1374,7 +1378,8 @@ class ScoreRun:
                 and (scene.field_evidence is not None or len(choices)==1 and choices[0].kind=="wait")):
             from .vision_score_scene import world_scope,_confirmation_visible
             details={}
-            scope,reason=("none","confirmation") if _confirmation_visible(scene.frame) else world_scope(scene,details)
+            scope,reason=(("none","confirmation") if scene.field_evidence is None and _confirmation_visible(scene.frame)
+                          else world_scope(scene,details))
             if scope!="normal" or scene.field_evidence is not None:
                 panel_checks={"scope":scope,"observation":reason,**details}
                 if scope=="none":

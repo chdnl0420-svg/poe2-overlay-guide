@@ -2160,6 +2160,61 @@ def test_scene_review_uses_calibrated_confidence_only_after_independent_consent(
     assert not approval(6.,5.,regional,joint)
 
 
+def test_confirmation_shape_distinguishes_a_single_ledge_from_two_controls():
+    from play_runtime import vision_score_scene as sc
+    f=np.full((576,960,3),8,np.uint8)
+    for x in (380,510):
+        f[292:294,x:x+70]=134
+        f[310:312,x:x+70]=134
+    assert sc._confirmation_visible(f)
+    assert sc._confirmation_shape(f)=="controls"
+    f[310:312,375:585]=134
+    assert sc._confirmation_visible(f)
+    assert sc._confirmation_shape(f)=="band"
+    center_label=f.copy()
+    center_label[296:304,470:492]=218
+    assert sc._confirmation_shape(center_label)=="controls"
+    f[296:304,409:421]=216
+    f[296:304,535:548]=216
+    assert sc._confirmation_shape(f)=="controls"
+    assert sc._confirmation_shape(f[:14])=="controls"
+
+
+def test_unresolved_center_band_requires_full_scene_review_and_still_blocks_mouse(monkeypatch):
+    from play_runtime import vision_field_access as va, vision_score_scene as sc
+    from dataclasses import replace
+    obs=va.FieldObserver()
+    mask=(np.random.default_rng(121).random((219,320))>.97).astype(np.uint8)
+    monkeypatch.setattr(obs,"score",lambda a:7.)
+    monkeypatch.setattr(va,"context_score",lambda a:7.)
+    monkeypatch.setattr(va,"stability_score",lambda a:7.)
+    monkeypatch.setattr(va,"screen_scores",lambda a:(7.,)*3)
+    monkeypatch.setattr(va,"joint_evidence",lambda f,a:(7.,)*6)
+    monkeypatch.setattr(va,"layout_score",lambda a:7.)
+    def read(i,strong=False):
+        f=np.full((576,960,3),8,np.uint8)
+        for x in (380,510):
+            f[292:294,x:x+70]=134
+            f[310:312,x:x+70]=134
+        if not strong:
+            f[310:312,375:585]=134
+        f[53:80,412:466]=i*14
+        monkeypatch.setattr(va,"map_signature",lambda a:np.roll(mask,i,axis=1))
+        view=Scene("field",frame=f,surface=f.copy(),inventory_closed=True,life=1.,
+                   signals=("life_confirmed","tab_map_visible"),measured_hud=(22,426,93,444),
+                   field_review=(("field",6.),6.),bars=((426,198,30),))
+        return obs.read(view,"Map:1",i*.37,atlas=True)
+    bound={"move_right":"","mouse_right":"Ice_Shot","flask":""}
+    assert all(guided_options(read(i),bound)==[Option("wait")]for i in range(1,5))
+    valid=read(5)
+    choices=guided_options(valid,bound)
+    assert len(choices)>1
+    assert all(not o.point and not set(o.keys)-{"move_right"} for o in choices)
+    assert guided_options(replace(valid,field_review=(("inventory",5.),6.)),bound)==[Option("wait")]
+    assert guided_options(read(6,True),bound)==[Option("wait")]
+    assert guided_options(read(7),bound)==[Option("wait")]
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
