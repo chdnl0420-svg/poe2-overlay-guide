@@ -381,8 +381,9 @@ def test_unconfirmed_motion_is_not_a_reward_and_revisits_cost_time(tmp_path,monk
         run.close()
 
 
+@pytest.mark.parametrize("end",["channel_elapsed","choice_no_longer_available"])
 @pytest.mark.parametrize("changed,expired,death",[(False,False,False),(True,False,False),(False,True,False),(False,False,True)])
-def test_ended_hold_preserves_executed_result_only_for_same_fresh_field(tmp_path,changed,expired,death):
+def test_ended_hold_preserves_executed_result_only_for_same_fresh_field(tmp_path,end,changed,expired,death):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun
     from play_runtime.vision_score_scene import Scene,guided_options
@@ -392,19 +393,21 @@ def test_ended_hold_preserves_executed_result_only_for_same_fresh_field(tmp_path
     run._maybe_hot_reload_reward_net=lambda:None
     run._queue_audit=lambda *args:None
     f=np.full((576,960,3),60,np.uint8)
-    bound={"move_up":"w","mouse_right":"Ice_Shot"}
+    channel=end=="channel_elapsed"
+    key,skill=("skill_6","Snipe") if channel else ("mouse_right","Ice_Shot")
+    bound={"move_up":"w",key:skill}
     live=Scene("field",life=1.,inventory_closed=True,bars=((478,201,60),),signals=("life_confirmed",))
     choices=guided_options(live,bound)
-    idx=next(i for i,o in enumerate(choices) if o.keys==("move_up","mouse_right") and o.duration>1.)
+    idx=next(i for i,o in enumerate(choices) if o.keys==("move_up",key) and o.duration>1.)
     run.policy.choose=lambda s,m:idx
     try:
         pick=run.offer(f,scene=live,zone="MapA:1",kind="field",captured=1.,bound=bound)
         run.ack(pick,True,1.3)
-        run.hold_failed(1.5,"MapA:1","choice_no_longer_available")
+        run.hold_failed(2.72 if channel else 1.5,"MapA:1",end)
         assert run.pending is None and not run.policy.replay
         run.policy.choose=lambda s,m:0
         run.offer(f,scene=Scene("death") if death else live,zone="MapA:2" if changed else "MapA:1",
-                  kind="field",captured=5. if expired else 1.8,bound=bound,deaths=int(death))
+                  kind="field",captured=5. if expired else (2.93 if channel else 1.8),bound=bound,deaths=int(death))
         assert run.pending is None
         if changed or expired:
             assert not run.policy.replay

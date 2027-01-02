@@ -908,11 +908,12 @@ class ScoreRun:
         self.approach.clear()
         self._clear_stash_observation()
         pending = self.pending or self._awaiting_result
+        ended=reason=="channel_elapsed" and pending is not None and pending is self.pending
         if pending is not None:
-            self._log(pending, "dropped", False, {}, reason=reason)
+            self._log(pending, "hold_end" if ended else "dropped", False, {}, reason=reason)
         if (pending is self.pending and pending is not None and pending.screen=="field"
                 and pending.action.kind=="play" and pending.action.keys and zone and pending.zone==zone
-                and reason in ("choice_no_longer_available","death_observed")
+                and reason in ("choice_no_longer_available","death_observed","channel_elapsed")
                 and 0.<captured-self.ack_time<=2.8):
             self.pending=None
             self._awaiting_result=pending

@@ -4185,13 +4185,15 @@ def _score_skill_frame(frame,raw):
     return cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
 
 
-def _score_controls(frame,bindings,slots):
-    controls = {k:"" for k in bindings.values() if k not in slots}
-    if bindings.get(1) == "mouse_left":
+def _score_controls(frame,bindings,slots,selected_keys=None):
+    controls = {k:"" for k in bindings.values() if k not in slots and (selected_keys is None or k in selected_keys)}
+    if bindings.get(1) == "mouse_left" and (selected_keys is None or "mouse_left" in selected_keys):
         from . import skill_bar
         if skill_bar.identify(frame,1) == "Freezing_Mark":
             controls["mouse_left"] = "Freezing_Mark"
     for action,slot in slots.items():
+        if selected_keys is not None and action not in selected_keys:
+            continue
         name,role = _score_skill(frame,action,slot,bindings)
         if name and role in ("primary","channel","area","retreat","buff"):
             controls[action] = name
@@ -5772,9 +5774,9 @@ def _play(
                     zone_id = zone_tracker.instance_key
                     resolved_kind = pre_kind
                     skill_frame = frame
-                    def available_controls():
+                    def available_controls(selected_keys=None):
                         if resolved_kind in ("field", "combat"):
-                            return _score_controls(skill_frame,bindings,slots)
+                            return _score_controls(skill_frame,bindings,slots,selected_keys)
                         return {v: v for v in bindings.values()}
                     had_clear = zone_id in score_run.book.cleared
                     def observe(frame_to_read, raw, position, when, *, recheck=False):
@@ -5782,10 +5784,12 @@ def _play(
                             return None
                         moving = (recheck and resolved_kind=="hideout" and choice.kind=="play" and
                                   not choice.point and choice.keys and all(k.startswith("move_") for k in choice.keys))
+                        verifying_play=(recheck and resolved_kind in ("field","combat") and
+                                        selected.screen=="field" and choice.kind=="play" and choice.keys)
                         header_only=(recheck and selected.screen=="stash" and choice.kind=="click"
                                      and (choice.label=="close" or (choice.label=="tab" and selected.tier_choice is not None)))
                         scene = score_run.observe_choices(frame_to_read, resolved_kind, zone_id, position,
-                                                          zone_tracker.is_atlas_map, when, raw, verify_movement=bool(moving),
+                                                          zone_tracker.is_atlas_map, when, raw, verify_movement=bool(moving or verifying_play),
                                                           header_only=header_only)
                         if scene is None:
                             return None
@@ -5834,7 +5838,7 @@ def _play(
                     if decision is None:
                         from .vision_score_scene import guided_action_present
                         current_scene = observe(frame, raw, cursor, after, recheck=True)
-                        if not guided_action_present(choice, selected.screen, current_scene, available_controls()):
+                        if not guided_action_present(choice, selected.screen, current_scene, available_controls(choice.keys)):
                             release_held_inputs()
                             score_run.hold_failed(after, zone_id, "choice_no_longer_available")
                             diag.record_drop("choice_no_longer_available")
@@ -5940,7 +5944,8 @@ def _play(
                             return {"ok": False, "vetoed": rejection}
                         if command != "vision_release":
                             current_scene = _command_observation(command,choice,checked_scene,view)
-                            current_controls = available_controls() if choice.kind in ("play", "panel") else ()
+                            current_controls = available_controls(choice.keys) if choice.kind=="play" else (
+                                available_controls() if choice.kind=="panel" else ())
                             if (choice.kind == "play" and choice.keys and selected.skill_name
                                     and current_controls.get(choice.keys[-1]) != selected.skill_name):
                                 rejection = "skill_changed"

@@ -1240,6 +1240,52 @@ def test_parallel_bands_need_two_measured_corners_on_both_edges():
     assert world_input_block(scene)
 
 
+def test_field_input_recheck_reads_live_bars_and_guards_without_interaction_scan(monkeypatch):
+    from play_runtime import vision_score_scene as sc
+    reader=sc.Reader()
+    frame=np.full((576,960,3),30,np.uint8)
+    bar=((450,210,45),)
+    monkeypatch.setattr(sc,"overhead_bars",lambda raw:bar)
+    monkeypatch.setattr(reader,"field",lambda *a,**k:pytest.fail("non-input scan"))
+    monkeypatch.setattr(sc,"frontier_offsets",lambda *a:pytest.fail("route scan"))
+    monkeypatch.setattr(reader,"life_ratio",lambda frame,hp:1.)
+    from play_runtime import demo_recording as demo
+    monkeypatch.setattr(demo,"physical_esc_triggered",lambda:False)
+    monkeypatch.setattr(demo,"_pause_menu_info",lambda *a:(False,None))
+    try:
+        def read():
+            reader.bind(frame,frame,1.)
+            return reader.read(frame,"field","",None,True,False,verify_movement=True)
+        seen=read()
+        assert seen.bars==bar and seen.inventory_closed and not seen.targets
+        monkeypatch.setattr(sc,"overhead_bars",lambda raw:())
+        assert not read().bars
+        monkeypatch.setattr(sc,"_has_inventory_grid_frame",lambda f:True)
+        assert not read().inventory_closed
+        monkeypatch.setattr(demo,"physical_esc_triggered",lambda:True)
+        assert "esc_pause" in read().signals
+    finally:
+        reader.close()
+
+
+def test_recheck_only_identifies_chosen_keys_without_reusing_old_slot(monkeypatch):
+    from play_runtime import vision_session as vs
+    calls=[]
+    def identify(frame,key,slot,bindings):
+        calls.append((key,slot))
+        return ("Ice_Shot","primary") if frame is first else (None,"unknown")
+    monkeypatch.setattr(vs,"_score_skill",identify)
+    first=object()
+    slots={"mouse_right":3,"skill_5":5}
+    bindings={87:"move_up",2:"mouse_right",70:"skill_5"}
+    keys=("move_up","mouse_right")
+    assert vs._score_controls(first,bindings,slots,keys)=={"move_up":"","mouse_right":"Ice_Shot"}
+    assert calls==[("mouse_right",3)]
+    assert vs._score_controls(object(),bindings,slots,keys)=={"move_up":""}
+    assert len(calls)==2
+    assert set(vs._score_controls(first,bindings,slots))==set(bindings.values())
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

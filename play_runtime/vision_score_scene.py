@@ -3094,7 +3094,7 @@ class Reader:
             or _has_inventory_grid_frame(frame)
             or bool(stamped_cells(self.original) if frame is self.frame else ())
         )
-        scan=map_pool.submit(frontier_offsets,self.original) if atlas and map_pool and frame is self.frame else None
+        scan=map_pool.submit(frontier_offsets,self.original) if atlas and map_pool and frame is self.frame and not verify_movement else None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
         previous_life = self.last_life
         if frame is self.frame:
@@ -3102,7 +3102,7 @@ class Reader:
         bars=overhead_bars(self.original) if frame is self.frame else ()
         self._bars_for_frame = (self.original, bool(bars)) if frame is self.frame else None
         try:
-            field = self.field(frame, atlas, poll_banner)
+            field = Scene("field") if verify_movement else self.field(frame, atlas, poll_banner)
         finally:
             self._bars_for_frame = None
         if bars and "mechanism_visible" in field.signals:
@@ -3115,7 +3115,7 @@ class Reader:
         signals = field.signals + (flask,) if flask else field.signals
         if self.last_life is not previous_life:
             signals += ("life_confirmed",)
-        if bars and scan is None:
+        if verify_movement or (bars and scan is None):
             return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
                          inventory_closed=not inv_open, bars=bars, cursor=cursor)
         points = scan.result() if scan else frontier_offsets(self.original) if atlas and frame is self.frame else ()
