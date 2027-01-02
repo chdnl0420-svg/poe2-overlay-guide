@@ -1439,7 +1439,9 @@ def test_input_scope_is_derived_from_visual_evidence_not_the_requested_action(mo
                 signals=("life_confirmed","tab_map_visible"),bars=((510,140,34),))
     controls={"move_left":"","move_up":"","mouse_right":"Ice_Shot","dodge":"Escape_Shot"}
     observer=FieldObserver()
-    monkeypatch.setattr("play_runtime.vision_field_access.context_score",lambda frame:5.)
+    monkeypatch.setattr("play_runtime.vision_field_access.screen_scores",lambda f:(observer.score(f),)*3)
+    monkeypatch.setattr("play_runtime.vision_field_access.context_score",lambda f:observer.score(f))
+    monkeypatch.setattr("play_runtime.vision_field_access.stability_score",lambda f:observer.score(f))
     monkeypatch.setattr(observer,"score",lambda frame:5.)
     def observe(view,when,zone="Map:1"):
         return observer.read(view,zone,when,atlas=True)
@@ -1451,6 +1453,9 @@ def test_input_scope_is_derived_from_visual_evidence_not_the_requested_action(mo
     hud_only=scene.frame.copy()
     hud_only[505:,500:556]=204
     assert choices(observe(replace(scene,frame=hud_only,surface=hud_only.copy()),1.6))==[Option("wait")]
+    hud_only[480:,0:330]=172
+    hud_only[:380,876:]=168
+    assert choices(observe(replace(scene,frame=hud_only,surface=hud_only.copy()),1.7))==[Option("wait")]
     current=scene.frame.copy()
     current[230:233,525:527]=70
     accepted=observe(replace(scene,frame=current,surface=current.copy()),1.8)
@@ -1499,7 +1504,9 @@ def test_one_safety_evaluation_per_observation_and_no_cross_frame_cache(monkeypa
         return ""
     monkeypatch.setattr(sc,"_cover_reason",measured)
     monkeypatch.setattr(detector,"score",lambda a:4.)
+    monkeypatch.setattr("play_runtime.vision_field_access.screen_scores",lambda f:(5.,)*3)
     monkeypatch.setattr("play_runtime.vision_field_access.context_score",lambda frame:5.)
+    monkeypatch.setattr("play_runtime.vision_field_access.stability_score",lambda frame:5.)
     current=detector.read(scene,"field:1",1.,atlas=True)
     choices=guided_options(current,{"move_up":""})
     assert len(choices)>1
@@ -1531,7 +1538,7 @@ def test_field_score_requires_a_consistent_class_across_training_views(monkeypat
     assert field.score(features)>=access.MIN_FIELD_LOGIT
 
 
-def test_cross_view_never_authorizes_a_rejected_full_screen_or_grants_pointer(monkeypatch):
+def test_disagreement_never_authorizes_a_rejected_full_screen_or_grants_pointer(monkeypatch):
     from play_runtime import vision_field_access as access
     from play_runtime import vision_score_scene as sc
     from dataclasses import replace
@@ -1545,16 +1552,19 @@ def test_cross_view_never_authorizes_a_rejected_full_screen_or_grants_pointer(mo
         f[215:232,540:560]=int(47*t)
         return field.read(replace(scene,frame=f,surface=f), "map",t,atlas=True)
     monkeypatch.setattr(field,"score",lambda image:1.)
+    monkeypatch.setattr(access,"screen_scores",lambda image:(6.,)*3)
+    monkeypatch.setattr(access,"stability_score",lambda image:1.)
     monkeypatch.setattr(access,"context_score",lambda image:8.)
     assert guided_options(step(1.),controls)==[Option("wait")]
     monkeypatch.setattr(field,"score",lambda image:8.)
-    monkeypatch.setattr(access,"context_score",lambda image:8. if image[50,20,0]==0 else 0.)
+    monkeypatch.setattr(access,"stability_score",lambda image:8.)
+    monkeypatch.setattr(access,"context_score",lambda image:0.)
     assert guided_options(step(1.5),controls)==[Option("wait")]
     current=step(2.)
     assert sc.world_scope(current)[0]=="keyboard_motion"
     choices=guided_options(current,controls)
     assert len(choices)>1 and not any(a.point for a in choices)
-    monkeypatch.setattr(access,"context_score",lambda image:0.)
+    monkeypatch.setattr(access,"stability_score",lambda image:0.)
     assert guided_options(step(2.5),controls)==[Option("wait")]
 
 
@@ -1571,6 +1581,49 @@ def test_field_image_models_load_real_bundled_weights_and_fail_closed_on_damage(
     features=np.zeros((80,146,7),np.uint8)
     assert access.context_score(features)==pytest.approx(access.scene_score(features,auxiliary))
     assert access._weights("field_context.npz","0"*64) is None
+    assert np.isfinite(access.stability_score(features))
+    assert np.isfinite(access.screen_scores(np.zeros((96,160,7),np.uint8))).all()
+
+
+def test_full_field_ensemble_needs_collective_agreement_and_records_uncertainty():
+    from play_runtime.vision_field_access import consensus
+    assert consensus((2.,1.,8.))[0]<3.
+    assert consensus((3.,3.1,-6.))[0]<3.
+    assert consensus((6.,6.,2.9))[1] is False
+    assert consensus((6.,6.,2.9))[0]>=3.
+    assert consensus((5.,6.,4.))[1] is True
+    for missing in (None,np.nan,np.inf):
+        assert consensus((7.,8.,missing))[0]<3.
+
+
+def test_observation_preserves_both_hud_margins_at_training_resolution():
+    from play_runtime.vision_field_access import observe_image
+    f=np.full((576,960,3),23,np.uint8)
+    result=observe_image(f)
+    assert result.shape==(96,160,7)
+    for r in (np.s_[504:561,570:758],np.s_[87:257,891:951]):
+        alert=f.copy()
+        alert[r]=127
+        assert not np.array_equal(observe_image(alert),result)
+
+
+def test_full_screen_evidence_can_veto_an_apparently_clear_field(monkeypatch):
+    from play_runtime import vision_field_access as access
+    from dataclasses import replace
+    obs=access.FieldObserver()
+    f=np.full((576,960,3),32,np.uint8)
+    field=Scene("field",frame=f,surface=f,inventory_closed=True,life=1.,signals=("life_confirmed","tab_map_visible"))
+    monkeypatch.setattr(obs,"score",lambda a:6.)
+    monkeypatch.setattr(access,"context_score",lambda a:6.)
+    monkeypatch.setattr(access,"stability_score",lambda a:6.)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(0.,0.,0.) if a[-6:,-6:,0].mean()>80 else (5.,6.,4.))
+    assert len(guided_options(obs.read(field,"test",1.,atlas=True),{"move_up":""}))>1
+    f=f.copy()
+    f[508:,901:]=166
+    changed=replace(field,frame=f,surface=f)
+    assert guided_options(obs.read(changed,"test",1.2,atlas=True),{"move_up":""})==[Option("wait")]
+    monkeypatch.setattr(access,"screen_scores",lambda a:(None,None,None))
+    assert guided_options(obs.read(field,"test",1.3,atlas=True),{"move_up":""})==[Option("wait")]
 
 
 def test_unaligned_texture_cannot_be_a_modal_frame():

@@ -12,7 +12,7 @@ MIN_FIELD_LOGIT=3.
 WEAK_GEOMETRY=frozenset(("panel_bounds","panel_rims","context_uncertain"))
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _weights(name="field_access.npz",expected="2226ece2787b4db7d2236ae40ddc972429269b60c6565e4164d97f79d564c17b"):
     try:
         data=Path(__file__).with_name(name).read_bytes()
@@ -25,8 +25,8 @@ def _weights(name="field_access.npz",expected="2226ece2787b4db7d2236ae40ddc97242
 
 
 def observe_image(frame):
-    area=frame[:480,:876].copy()
-    color=cv2.resize(area,(146,80),interpolation=cv2.INTER_AREA)
+    area=frame
+    color=cv2.resize(area,(160,96),interpolation=cv2.INTER_AREA)
     gray=cv2.cvtColor(area,cv2.COLOR_BGR2GRAY)
     rows=cv2.blur(gray,(9,1))
     cols=cv2.blur(gray,(1,9))
@@ -74,12 +74,45 @@ class FieldEvidence:
                 and self.signature==_signature(scene))
 
 
-def context_score(features):
-    model=_weights("field_context.npz","af1d9497b70984069d5ef7301c351a24d30bc6b22c50c03f052b29cc45ca7072")
+def _classify(features,model):
     if model is None:
-        return 0.
+        return None
     scores=(scene_score(features,model),scene_score(features[:,::-1],model))
-    return min(scores) if np.isfinite(scores).all() else 0.
+    return min(scores) if np.isfinite(scores).all() else None
+
+
+def context_score(features):
+    return _classify(features,_weights("field_context.npz","af1d9497b70984069d5ef7301c351a24d30bc6b22c50c03f052b29cc45ca7072"))
+
+
+def stability_score(features):
+    return _classify(features,_weights("field_stability.npz","956a6630d31aeab8d9cac8c10cc7f71b4447b8f259af866d10926a96603faf0b"))
+
+
+@lru_cache(maxsize=1)
+def _screen_weights():
+    try:
+        data=Path(__file__).with_name("field_screen.npz").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest()!="a1e41660807d9aa3534b4dcd09e02e8ea56c60d381bba3679192ec25d797e2e1":
+        return None
+    with np.load(io.BytesIO(data),allow_pickle=False) as m:
+        return float(m["gain"]),tuple(tuple((m[f"{k}_w{i}"],m[f"{k}_b{i}"]) for i in range(5)) for k in range(3))
+
+
+def screen_scores(features):
+    bundle=_screen_weights()
+    if bundle is None:
+        return (None,)*3
+    gain,nets=bundle
+    return tuple(None if score is None else score*gain for score in (_classify(features,m) for m in nets))
+
+
+def consensus(scores):
+    if len(scores)!=3 or any(v is None or not np.isfinite(v) for v in scores):
+        return 0.,False
+    return min(sorted(scores)[1],sum(scores)/3.), min(scores)>=MIN_FIELD_LOGIT
 
 
 class FieldObserver:
@@ -87,11 +120,7 @@ class FieldObserver:
         self.previous=None
 
     def score(self,features):
-        weights=_weights()
-        if weights is None:
-            return None
-        scores=(scene_score(features,weights),scene_score(features[:,::-1],weights))
-        return min(scores) if np.isfinite(scores).all() else None
+        return _classify(features,_weights())
 
     def read(self,scene,zone,stamp,*,atlas):
         from .vision_score_scene import _BLOCKED_SIGNALS,_confirmation_visible,world_input_block
@@ -109,25 +138,26 @@ class FieldObserver:
         reason=world_input_block(scene,details)
         if _confirmation_visible(scene.frame) or (reason and reason not in WEAK_GEOMETRY):
             return scene
-        features=observe_image(scene.surface)
-        score=self.score(features)
-        if score is None or not np.isfinite(score):
-            score=0.
-        if score>=MIN_FIELD_LOGIT:
-            context=context_score(features)
-            details["context_logit"]=round(context,3)
-            if context<MIN_FIELD_LOGIT:
-                private=features.copy()
-                private[38:,:64]=0
-                context=context_score(private)
-                details["preview_logit"]=round(context,3)
-                reason=reason or "context_uncertain"
-            score=min(score,context)
+        from .vision_policy_evidence import _jpeg_bytes
+        encoded=np.frombuffer(_jpeg_bytes(scene.surface),np.uint8)
+        features=observe_image(cv2.imdecode(encoded,cv2.IMREAD_COLOR))
+        world=features[:80,:146]
+        scores=(self.score(world),context_score(world),stability_score(world))
+        full=screen_scores(features)
+        details["screen_votes"]=tuple(None if s is None or not np.isfinite(s) else round(s,3) for s in full)
+        details["field_votes"]=tuple(None if s is None or not np.isfinite(s) else round(s,3) for s in scores)
+        score,unanimous=consensus(scores)
+        risk,clear=consensus(full)
+        score=min(score,risk)
+        if not (unanimous and clear) and score>=MIN_FIELD_LOGIT:
+            reason=reason or "context_uncertain"
         signature=_signature(scene)
         consistent=False
         if score>=MIN_FIELD_LOGIT:
+            interior=hashlib.sha256(scene.surface[:480,:876].tobytes()).digest()
             if previous is not None:
-                area,when,pixels=previous
-                consistent=area==zone and 0.<stamp-when<=1.5 and not np.array_equal(features,pixels)
-            self.previous=(zone,stamp,features)
+                area,when,prior,inputs=previous
+                consistent=(area==zone and 0.<stamp-when<=1.5 and interior!=prior
+                            and not np.array_equal(world,inputs))
+            self.previous=(zone,stamp,interior,world)
         return replace(scene,field_evidence=FieldEvidence(signature,score,consistent,reason,tuple(details.items())))
