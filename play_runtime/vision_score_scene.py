@@ -543,6 +543,26 @@ def aim_point(x,y, *, right_edge=None):
     return x,y
 
 
+def _same_projected_aim(old,body,frame,edge):
+    mark,previous,patch=old
+    x,y=body
+    point=aim_point(*mark,right_edge=edge)
+    if (point==mark or math.dist(body,previous)>32 or patch.shape!=(25,23,3)
+            or patch.std(axis=(0,1)).max()<12):
+        return None
+    search=frame[y-20:y+21,x-19:x+20]
+    if search.shape!=(41,39,3):
+        return None
+    matches=cv2.matchTemplate(search,patch,cv2.TM_CCOEFF_NORMED)
+    _,confidence,_,(u,v)=cv2.minMaxLoc(matches)
+    if not np.isfinite(matches).all() or confidence<.8 or np.count_nonzero(matches>=.8)!=1:
+        return None
+    if search[v:v+25,u:u+23].std(axis=(0,1)).max()<12:
+        return None
+    observed=x+u-8,y+v-8
+    return observed if aim_point(*observed,right_edge=edge)==point else None
+
+
 def aim_relation(option,bars):
     if option.kind!="play" or not option.point or "dodge" in option.keys:
         return ""
@@ -2616,6 +2636,7 @@ class Reader:
         self._rings=()
         self._previous_rings=()
         self._aim_marks=self._prior_marks=()
+        self._body=self._prior_body=None
 
     def observe_marks(self,frame,points):
         if frame is not self.frame:
@@ -2690,6 +2711,8 @@ class Reader:
         self._previous_rings=self._rings if continuous else ()
         if not same_sample:
             self._prior_marks=self._aim_marks if continuous else ()
+            self._prior_body=self._body if continuous else None
+        self._body=None
         self._aim_marks=()
         self._rings=()
         self.frame = frame
@@ -2966,12 +2989,23 @@ class Reader:
                 and _BLOCKED_SIGNALS.isdisjoint(scene.signals)):
             def covers(mark,bar):
                 return abs(mark[0]-bar[0])<14 and 8<=mark[1]-bar[1]<=42
+            edge=inventory_boundary(self.original.shape[1],self.original.shape[0])
             def locate(bar):
                 found=[p for p in self._prior_marks if covers(p,bar)]
                 if len(found)==1 and sum(covers(found[0],b) for b in scene.bars)==1:
-                    return found[0]
+                    if not verify_movement or aim_point(*found[0],right_edge=edge)==found[0]:
+                        return found[0]
                 return bar[0],bar[1]+24
             marks=tuple(map(locate,scene.bars))
+            if len(scene.bars)==1:
+                x,y,_=scene.bars[0]
+                y+=24
+                if verify_movement and self._prior_body:
+                    retained=_same_projected_aim(self._prior_body,(x,y),frame,edge)
+                    if retained:
+                        marks=(retained,)
+                u,v=marks[0]
+                self._body=marks[0],(x,y),frame[v-12:v+13,u-11:u+12].copy()
             self._aim_marks=tuple(p for p in marks if sum(covers(p,b) for b in scene.bars)==1)
             return replace(scene,aim_marks=marks)
         return scene

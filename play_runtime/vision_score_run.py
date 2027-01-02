@@ -906,7 +906,7 @@ class ScoreRun:
         if zone and zone == self.book.unfinished and zone not in self.book.cleared:
             self.book.portals.add(zone)
 
-    def hold_failed(self, captured, zone, reason):
+    def hold_failed(self, captured, zone, reason, *, checks=None):
         self._stock_reference=None
         self._empty_bag_view=None
         self.approach.clear()
@@ -914,7 +914,8 @@ class ScoreRun:
         pending = self.pending or self._awaiting_result
         ended=reason=="channel_elapsed" and pending is not None and pending is self.pending
         if pending is not None:
-            self._log(pending, "hold_end" if ended else "dropped", False, {}, reason=reason)
+            self._log(pending, "hold_end" if ended else "dropped", False, {}, reason=reason,
+                      input_check=checks or None)
         if (pending is self.pending and pending is not None and pending.screen=="field"
                 and pending.action.kind=="play" and pending.action.keys and zone and pending.zone==zone
                 and reason in ("choice_no_longer_available","death_observed","channel_elapsed")
@@ -1608,7 +1609,7 @@ class ScoreRun:
             from dataclasses import replace
             self._stock_reference=replace(proposal.stock_reference,completed=at)
 
-    def ack(self, proposal, approved, at, *, reason="", stages_ms=None):
+    def ack(self, proposal, approved, at, *, reason="", stages_ms=None,checks=None):
         if proposal is not self.proposal or proposal is None:
             return
         self.proposal = None
@@ -1624,6 +1625,7 @@ class ScoreRun:
             reason="" if approved else reason,
             capture_to_ack_ms=round((at - proposal.captured) * 1000),
             stages_ms=stages_ms or {},
+            input_check=checks or None,
         )
         if not approved:
             self.approach.clear()

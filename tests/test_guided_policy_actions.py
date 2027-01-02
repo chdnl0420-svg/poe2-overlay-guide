@@ -1286,6 +1286,66 @@ def test_recheck_only_identifies_chosen_keys_without_reusing_old_slot(monkeypatc
     assert set(vs._score_controls(first,bindings,slots))==set(bindings.values())
 
 
+@pytest.mark.parametrize("size",[(960,576),(2560,1351)])
+def test_projected_arrow_retains_one_confirmed_body_along_its_ray(monkeypatch,size):
+    from play_runtime import vision_score_scene as sc
+    reader=sc.Reader()
+    sprite=np.random.default_rng(337).integers(30,215,(25,23,3),dtype=np.uint8)
+    controls={"move_up":"w","mouse_right":"Ice_Shot"}
+    def view(t,x,y,art=sprite,extra=(),offset=0):
+        f=np.full((576,960,3),49,np.uint8)
+        f[y+12+offset:y+37+offset,x-11:x+12]=art
+        v=Scene("field",inventory_closed=True,bars=((x,y,60),*extra),inventory_left=sc.inventory_boundary(*size))
+        raw=np.zeros((size[1],size[0],3),np.uint8)
+        reader.bind(f,raw,t)
+        monkeypatch.setattr(reader,"_read_scene",lambda *a,**kw:v)
+        return reader.read(f,"field","",None,True,False,verify_movement=True)
+    try:
+        target=next(o for o in guided_options(view(1.,720,150),controls)if o.keys==("move_up","mouse_right"))
+        def valid(*args):
+            return sc.guided_action_present(target,"field",view(*args),controls)
+        assert valid(1.12,695,160,sprite,(),-3)
+        assert not valid(1.28,674,162,sprite[::-1])
+        view(2.,720,150)
+        assert not valid(2.12,695,219)
+        view(3.,720,150)
+        assert not valid(3.12,695,160,sprite,((700,161,42),))
+        view(4.,720,150)
+        assert not valid(4.7,695,160)
+        view(5.,720,150)
+        assert not valid(5.1,695,160)
+        view(5.5,720,150)
+        assert not valid(5.6,724,156)
+        flat=np.full_like(sprite,(30,100,200))
+        view(6.,720,150,flat)
+        assert not valid(6.1,695,160,flat)
+        view(7.,720,150)
+        peaks=np.zeros((17,17),np.float32)
+        peaks[5:7,8]=.97
+        monkeypatch.setattr(sc.cv2,"matchTemplate",lambda *args:peaks.copy())
+        assert not valid(7.1,695,160,sprite,(),-3)
+    finally:
+        reader.close()
+
+
+def test_input_recheck_evidence_separates_elapsed_time_and_lost_aim():
+    from play_runtime.vision_session import _input_check_evidence
+    action=Option("play",("mouse_right",),(440,198),duration=.58)
+    v=Scene("field",inventory_closed=True,bars=((440,174,29),))
+    bindings={"mouse_right":"Ice_Shot"}
+    def check(view,t,keys=bindings):
+        return _input_check_evidence(action,"field",view,keys,1.,t,"vision_hold")
+    assert check(v,1.4)["reason"]=="stale"
+    assert check(v,1.1,{})["reason"]=="binding"
+    assert check(Scene("field",inventory_closed=True),1.1)["reason"]=="target_missing"
+    moved=Scene("field",inventory_closed=True,bars=((510,160,28),))
+    assert check(moved,1.1)["reason"]=="aim_changed"
+    assert check(Scene("field",bars=((440,174,29),)),1.1)["reason"]=="inventory"
+    assert check(None,1.1)["reason"]=="scene"
+    assert check(v,1.1)["reason"]=="present"
+    assert check(v,1.1)["age_ms"]==100
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

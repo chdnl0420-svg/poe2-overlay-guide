@@ -4401,6 +4401,30 @@ def _guided_recheck(choice, screen, scene, bound, captured, now):
     return 0 <= now - captured <= .35 and guided_action_present(choice, screen, scene, bound)
 
 
+def _input_check_evidence(choice,screen,scene,bound,captured,now,stage):
+    from .vision_score_scene import guided_action_present,world_input_block,_confirmation_visible
+    age=now-captured
+    if not 0<=age<=.35:
+        reason="stale"
+    elif scene is None or scene.screen!=screen:
+        reason="scene"
+    elif _confirmation_visible(scene.frame):
+        reason="confirmation"
+    elif set(scene.signals).intersection(("chat_open","esc_pause","unknown_panel","pause_dismiss")):
+        reason="blocked_ui"
+    elif screen=="field" and (block:=world_input_block(scene)):
+        reason=block
+    elif not set(choice.keys).issubset(bound):
+        reason="binding"
+    elif guided_action_present(choice,screen,scene,bound):
+        reason="present"
+    elif not scene.bars:
+        reason="target_missing"
+    else:
+        reason="aim_changed"
+    return dict(stage=stage,reason=reason,age_ms=round(age*1000),bars=len(scene.bars) if scene else 0)
+
+
 def _guided_key(choice, bindings):
     if choice.kind == "panel" and choice.label == "open_tab_map":
         return "tab" if bindings.get(9) == choice.label else None
@@ -5830,6 +5854,7 @@ def _play(
                         diag.record_drop("selection_zone_changed")
                         return
                     choice = selected.action
+                    checks={}
                     sustained = bool(choice.keys and (any(k in _MOVE_KEYS for k in choice.keys) or
                                      any(k in slots and _resolve_role_by_key(skill_frame, [k], slots).get(k)
                                          in ("primary", "channel") for k in choice.keys)))
@@ -5838,9 +5863,13 @@ def _play(
                     if decision is None:
                         from .vision_score_scene import guided_action_present
                         current_scene = observe(frame, raw, cursor, after, recheck=True)
-                        if not guided_action_present(choice, selected.screen, current_scene, available_controls(choice.keys)):
+                        controls=available_controls(choice.keys)
+                        if not guided_action_present(choice, selected.screen, current_scene, controls):
                             release_held_inputs()
-                            score_run.hold_failed(after, zone_id, "choice_no_longer_available")
+                            if selected.bars and choice.point:
+                                checks=_input_check_evidence(choice,selected.screen,current_scene,controls,after,
+                                                             time.monotonic(),"hold")
+                            score_run.hold_failed(after, zone_id, "choice_no_longer_available",checks=checks)
                             diag.record_drop("choice_no_longer_available")
                             return
                     aim = choice.point or (480, 200)
@@ -5949,9 +5978,14 @@ def _play(
                             if (choice.kind == "play" and choice.keys and selected.skill_name
                                     and current_controls.get(choice.keys[-1]) != selected.skill_name):
                                 rejection = "skill_changed"
+                                checks.update(stage=command,reason=rejection,age_ms=round((time.monotonic()-after)*1000))
                                 return {"ok": False, "vetoed": rejection}
+                            checked_at=time.monotonic()
                             if not _guided_recheck(choice, selected.screen, current_scene, current_controls,
-                                                    after, time.monotonic()):
+                                                    after, checked_at):
+                                if selected.bars and choice.kind=="play" and choice.point:
+                                    checks.update(_input_check_evidence(choice,selected.screen,current_scene,current_controls,
+                                                                        after,checked_at,command))
                                 rejection = "choice_no_longer_available"
                                 return {"ok": False, "vetoed": rejection}
                             if not allow():
@@ -5960,6 +5994,7 @@ def _play(
                             verify_worker_and_read_seq(require_unchanged=True)
                             if time.monotonic() - after > .35:
                                 rejection = "stale"
+                                checks.update(stage=command,reason=rejection,age_ms=round((time.monotonic()-after)*1000))
                                 return {"ok": False, "vetoed": rejection}
                             if choice.point and command != "mouse_curve":
                                 x, y = choice.point
@@ -6045,11 +6080,11 @@ def _play(
                         diag.record_veto(exc.code, str(exc), exc.detail)
                     finally:
                         if decision is not None:
-                            score_run.ack(decision, acked, time.monotonic(), reason=rejection, stages_ms=stages)
+                            score_run.ack(decision, acked, time.monotonic(), reason=rejection, stages_ms=stages,checks=checks)
                         if not acked:
                             release_held_inputs()
                             if not decision:
-                                score_run.hold_failed(after,zone_id,rejection)
+                                score_run.hold_failed(after,zone_id,rejection,checks=checks)
                             elif rejection == "unsafe_screen":
                                 score_run.unverified(after, zone_id, 0)
                             diag.record_drop(rejection)
