@@ -2215,6 +2215,79 @@ def test_unresolved_center_band_requires_full_scene_review_and_still_blocks_mous
     assert guided_options(read(7),bound)==[Option("wait")]
 
 
+def test_motion_review_uses_two_reviewer_medians_and_retains_hard_interlocks(monkeypatch):
+    from play_runtime import vision_field_access as va
+    op=va.motion_consensus
+    view=(("field",3.5),3.1)
+    js=(4.,3.9,1.2,4.,-3.6,3.5)
+    assert op(view,js,{})
+    assert op(view,js[2::-1]+js[:2:-1],{})
+    assert not op((("inventory",6.),5.),js,{})
+    assert not op((("field",5.),-.1),js,{})
+    assert not op(view,(.2,.1,-.1,.3,-.1,.2),{})
+    assert not op(view,(4.,3.9,float("nan"),4.,-3.6,3.5),{})
+    assert not op(None,js,{})
+    monkeypatch.setattr(va,"_motion_consensus_weights",lambda:None)
+    assert not op(view,js,{})
+
+
+def test_field_heads_work_on_the_same_read_only_frame_before_merging(monkeypatch):
+    import threading
+    from play_runtime import vision_field_access as va
+    barrier=threading.Barrier(2,timeout=2.)
+    seen=[]
+    def probe(f):
+        seen.append((threading.get_ident(),int(f[7,8,0])))
+        barrier.wait()
+        return 5.
+    def full(f):
+        value=probe(f)
+        return (value,)*3
+    monkeypatch.setattr(va,"screen_scores",full)
+    monkeypatch.setattr(va,"context_score",lambda a:3.)
+    monkeypatch.setattr(va,"stability_score",lambda a:4.)
+    view=np.full((96,160,7),73,np.uint8)
+    view.setflags(write=False)
+    scores,wide=va.parallel_scores(view,probe)
+    assert scores==(5.,3.,4.) and wide==(5.,5.,5.)
+    assert len(set(a for a,b in seen))==2 and all(b==73 for a,b in seen)
+
+
+def test_field_approval_uses_a_single_calibrated_verdict_on_registered_views_only(monkeypatch):
+    from play_runtime import vision_field_access as va,vision_score_scene as sc
+    from dataclasses import replace
+    observer=va.FieldObserver()
+    walls=(np.random.default_rng(743).random((219,320))>.97).astype(np.uint8)
+    monkeypatch.setattr(observer,"score",lambda a:1.9)
+    monkeypatch.setattr(va,"context_score",lambda a:2.)
+    monkeypatch.setattr(va,"stability_score",lambda a:1.5)
+    monkeypatch.setattr(va,"screen_scores",lambda a:(.3,-1.1,.1))
+    monkeypatch.setattr(va,"joint_evidence",lambda f,a:(4.,2.,1.,4.,-3.,3.))
+    def at(i,verdict=(("field",3.5),2.9)):
+        frame=np.full((576,960,3),62,np.uint8)
+        frame[150:185,315:362]=i*15
+        monkeypatch.setattr(va,"map_signature",lambda f:np.roll(walls,i,axis=1))
+        field=Scene("field",life=.95,inventory_closed=True,frame=frame,surface=frame.copy(),
+                    signals=("life_confirmed","tab_map_visible"),field_review=verdict,
+                    bars=((424,191,29),),targets=(Target("ring",(310,262)),))
+        return observer.read(field,"AnyMap",.37*i,atlas=True)
+    assert all(sc.world_scope(at(i))[0]=="none" for i in range(1,5))
+    verified=at(5)
+    assert sc.world_scope(verified)[0]=="keyboard_motion"
+    options=guided_options(verified,{"move_right":"","move_up":"","mouse_right":"Ice_Shot"})
+    assert len(options)>1 and all(not o.point and not set(o.keys)-{"move_up","move_right"}for o in options)
+    assert sc.world_scope(replace(verified,inventory_closed=False))[0]=="none"
+    assert sc.world_scope(at(6,(("inventory",6.),4.)))[0]=="none"
+    assert sc.world_scope(at(7))[0]=="none"
+    monkeypatch.setattr(va,"registered_view",lambda *args:True)
+    observer=va.FieldObserver()
+    for i in range(1,5):
+        assert sc.world_scope(at(i,()))[0]=="none"
+    assert sc.world_scope(at(5))[0]=="none"
+    assert all(sc.world_scope(at(i))[0]=="none"for i in (6,7,8))
+    assert sc.world_scope(at(9))[0]=="keyboard_motion"
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

@@ -1,4 +1,5 @@
 from dataclasses import dataclass,replace
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 import hashlib
@@ -335,6 +336,65 @@ def _review_text(scene,primary,details):
     return margin if not reason or reason=="panel_text" and located(second) else None
 
 
+@lru_cache(maxsize=1)
+def _motion_consensus_weights():
+    try:
+        data=Path(__file__).with_name("motion_consensus.npz").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest()!="7c1fb2f96a36a70871ad9e9e17b1f9574a8f831a965b04620672860ff463047a":
+        return None
+    with np.load(io.BytesIO(data),allow_pickle=False) as m:
+        return m["weights"]
+
+
+def motion_consensus(review,votes,details):
+    if not review or len(votes)!=6 or not np.isfinite(votes).all():
+        return False
+    primary,secondary=review
+    if (not primary or primary[0]!="field" or secondary is None
+            or not np.isfinite((primary[1],secondary)).all() or min(primary[1],secondary)<=0.):
+        return False
+    weights=_motion_consensus_weights()
+    if weights is None:
+        return False
+    confidence=float(weights@np.array((secondary,sorted(votes[3:])[1],sorted(votes[:3])[1],1.)))
+    details["motion_confidence"]=round(confidence,3)
+    return np.isfinite(confidence) and confidence>=MIN_FIELD_LOGIT
+
+
+@lru_cache(maxsize=1)
+def _image_workers():
+    return ThreadPoolExecutor(max_workers=4,thread_name_prefix="field-perception")
+
+
+def parallel_scores(features,score):
+    world=features[:80,:146]
+    full=_image_workers().submit(screen_scores,features)
+    scores=(score(world),context_score(world),stability_score(world))
+    return scores,full.result()
+
+
+def _geometry_votes(normalized,world):
+    geometry=oriented(normalized)
+    return geometry,joint_evidence(geometry,world)
+
+
+def _analyze_image(scene,score,inspect):
+    from .vision_policy_evidence import _jpeg_bytes
+    details={}
+    cover=_image_workers().submit(inspect,scene,details,checked_shape=True)
+    encoded=np.frombuffer(_jpeg_bytes(scene.surface),np.uint8)
+    normalized=cv2.imdecode(encoded,cv2.IMREAD_COLOR)
+    features=observe_image(normalized)
+    features.setflags(write=False)
+    world=features[:80,:146]
+    shape=_image_workers().submit(_geometry_votes,normalized,world)
+    scores,full=parallel_scores(features,score)
+    geometry,votes=shape.result()
+    return cover.result(),details,world,scores,full,geometry,votes
+
+
 class FieldObserver:
     def __init__(self):
         self.previous=None
@@ -358,15 +418,15 @@ class FieldObserver:
             self.previous=previous
             return replace(scene,field_evidence=previous[5])
         primary=scene.field_review[0] if scene.field_review else classify_screen(scene.frame)
-        details={}
         shapes=(_confirmation_shape(scene.frame),_confirmation_shape(scene.surface))
         if "controls" in shapes:
             return scene
         band="band" in shapes
-        reason=world_input_block(scene,details,checked_shape=True)
+        reason,details,world,scores,full,geometry,votes=_analyze_image(scene,self.score,world_input_block)
         if primary is not None:
             details.update(scene_prediction=primary[0],scene_margin=round(primary[1],3))
         review=reason=="panel_text" or band
+        details["verification_source"]="protected" if review else "consensus" if scene.field_review else "layout"
         if review:
             if band:
                 details["band_review"]=True
@@ -382,13 +442,6 @@ class FieldObserver:
             reason="context_uncertain"
         elif reason and reason not in WEAK_GEOMETRY:
             return scene
-        from .vision_policy_evidence import _jpeg_bytes
-        encoded=np.frombuffer(_jpeg_bytes(scene.surface),np.uint8)
-        normalized=cv2.imdecode(encoded,cv2.IMREAD_COLOR)
-        features=observe_image(normalized)
-        world=features[:80,:146]
-        scores=(self.score(world),context_score(world),stability_score(world))
-        full=screen_scores(features)
         details["screen_votes"]=tuple(None if s is None or not np.isfinite(s) else round(s,3) for s in full)
         details["field_votes"]=tuple(None if s is None or not np.isfinite(s) else round(s,3) for s in scores)
         score,unanimous=consensus(scores)
@@ -402,15 +455,17 @@ class FieldObserver:
         matched=()
         registered=False
         if all(x is not None and np.isfinite(x) for x in (*scores,*full)):
-            geometry=oriented(normalized)
-            votes=joint_evidence(geometry,world)
             if len(votes)==6 and np.isfinite(votes).all():
                 confirmed=not agreement and min(votes)>=MIN_FIELD_LOGIT
                 strength,required=movement_reading(full,scores,votes,details)
                 if required and strength<MIN_FIELD_LOGIT:
                     required+=1
-                trusted=(reviewed_field(geometry,scores,votes,primary,margin,details) if review else
-                         not reason and registered_view(geometry,full,scores,votes,details))
+                if review:
+                    trusted=reviewed_field(geometry,scores,votes,primary,margin,details)
+                elif scene.field_review:
+                    trusted=not reason and motion_consensus(scene.field_review,votes,details)
+                else:
+                    trusted=not reason and registered_view(geometry,full,scores,votes,details)
                 if trusted:
                     chart=map_signature(scene.surface)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
@@ -433,7 +488,8 @@ class FieldObserver:
                 distinct=recent and changed_at==stamp
                 consistent=(distinct and score>=MIN_FIELD_LOGIT and last.confidence>=MIN_FIELD_LOGIT)
                 paired=consistent and confirmed and other
-                if recent and all(dict(last.details).get(key)==details.get(key) for key in ("review_box","band_review")):
+                if recent and all(dict(last.details).get(key)==details.get(key)
+                                  for key in ("verification_source","review_box","band_review")):
                     support=last.support
                     if chart is not None and prior_chart is not None and registration(prior_chart,chart) is not None:
                         matched=series

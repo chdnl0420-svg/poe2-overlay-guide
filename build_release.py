@@ -287,6 +287,7 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
                  "scene_reader.npz",
                  "region_reviewer.npz",
                  "scene_calibration.npz",
+                 "motion_consensus.npz",
                  "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
                  "panels.py", "poe2_quest_goal_matcher.py", "vision_io_core.py", "vision_policy.py",
                  "vision_bridge.py", "recording_sources.py", "full_retrain.py", "play_goal.py",
