@@ -4402,7 +4402,7 @@ def _guided_recheck(choice, screen, scene, bound, captured, now):
 
 
 def _input_check_evidence(choice,screen,scene,bound,captured,now,stage):
-    from .vision_score_scene import guided_action_present,world_input_block,_confirmation_visible
+    from .vision_score_scene import guided_action_present,world_scope,_confirmation_visible
     age=now-captured
     if not 0<=age<=.35:
         reason="stale"
@@ -4412,12 +4412,16 @@ def _input_check_evidence(choice,screen,scene,bound,captured,now,stage):
         reason="confirmation"
     elif set(scene.signals).intersection(("chat_open","esc_pause","unknown_panel","pause_dismiss")):
         reason="blocked_ui"
-    elif screen=="field" and (block:=world_input_block(scene)):
-        reason=block
+    elif screen=="field" and (scope:=world_scope(scene))[0]=="none":
+        reason=scope[1]
     elif not set(choice.keys).issubset(bound):
         reason="binding"
     elif guided_action_present(choice,screen,scene,bound):
         reason="present"
+    elif screen=="field" and scope[0]=="keyboard_motion":
+        reason="restricted_input"
+    elif not choice.point:
+        reason="control_unavailable"
     elif not scene.bars:
         reason="target_missing"
     else:
@@ -5867,7 +5871,7 @@ def _play(
                         if (not guided_action_present(choice, selected.screen, current_scene, controls)
                                 or not score_run.same_selection(selected,current_scene)):
                             release_held_inputs()
-                            if selected.bars and choice.point:
+                            if selected.screen=="field":
                                 checks=_input_check_evidence(choice,selected.screen,current_scene,controls,after,
                                                              time.monotonic(),"hold")
                             score_run.hold_failed(after, zone_id, "choice_no_longer_available",checks=checks)
@@ -5988,7 +5992,7 @@ def _play(
                                 return {"ok":False,"vetoed":rejection}
                             if not _guided_recheck(choice, selected.screen, current_scene, current_controls,
                                                     after, checked_at):
-                                if selected.bars and choice.kind=="play" and choice.point:
+                                if selected.screen=="field" and choice.kind=="play":
                                     checks.update(_input_check_evidence(choice,selected.screen,current_scene,current_controls,
                                                                         after,checked_at,command))
                                 rejection = "choice_no_longer_available"

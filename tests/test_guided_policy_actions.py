@@ -1656,6 +1656,77 @@ def test_screen_ensemble_needs_independent_visual_confirmation_and_keeps_interlo
     assert check(16)==check(17)==[Option("wait")]
 
 
+def test_rechecking_a_capture_is_idempotent_but_an_identical_later_image_is_not_evidence(monkeypatch):
+    from play_runtime import vision_field_access as access
+    from dataclasses import replace
+    f=np.full((576,960,3),70,np.uint8)
+    scene=Scene("field",inventory_closed=True,life=1.,frame=f,surface=f,
+                signals=("life_confirmed","tab_map_visible"))
+    obs=access.FieldObserver()
+    monkeypatch.setattr(obs,"score",lambda x:8.)
+    monkeypatch.setattr(access,"screen_scores",lambda x:(0.,0.,0.))
+    monkeypatch.setattr(access,"context_score",lambda x:8.)
+    monkeypatch.setattr(access,"stability_score",lambda x:8.)
+    calls=[]
+    def joint(*args):
+        calls.append(1)
+        return (6.,)*6
+    monkeypatch.setattr(access,"joint_evidence",joint)
+    def read(im,t,area="Map:1"):
+        return obs.read(replace(scene,frame=im,surface=im),area,t,atlas=True)
+    assert not read(f,1.).field_evidence.consistent
+    other=f.copy()
+    other[130:170,215:345]=136
+    approved=read(other,1.3)
+    assert approved.field_evidence.consistent
+    checked=read(other,1.3)
+    assert checked.field_evidence==approved.field_evidence and len(calls)==2
+    assert not read(other,1.5).field_evidence.consistent
+    assert not read(f,1.5,"Map:2").field_evidence.consistent
+    other[175:201,340:382]=100
+    assert not read(other,1.5,"Map:2").field_evidence.consistent
+    assert not read(f,1.4,"Map:2").field_evidence.consistent
+
+
+def test_read_only_motion_scope_requires_every_world_expert_and_excludes_other_controls(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    from dataclasses import replace
+    obs=access.FieldObserver()
+    img=np.full((576,960,3),53,np.uint8)
+    base=Scene("field",inventory_closed=True,life=.9,signals=("life_confirmed","tab_map_visible"),
+               bars=((505,154,50),),targets=(Target("loot",(320,230)),))
+    bound={"move_left":"","move_up":"","flask":"","dodge":"","mouse_right":"Ice_Shot"}
+    monkeypatch.setattr(obs,"score",lambda x:4.)
+    monkeypatch.setattr(access,"context_score",lambda x:4.)
+    monkeypatch.setattr(access,"stability_score",lambda x:4.)
+    monkeypatch.setattr(access,"screen_scores",lambda x:(1.,.5,2.))
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:(.8,2.,4.,4.,4.,4.))
+    def view(i):
+        frame=img.copy()
+        frame[55:80,700:733]=i*21
+        return obs.read(replace(base,frame=frame,surface=frame.copy()),"current",i*.21,atlas=True)
+    assert sc.world_scope(view(1))[0]=="none"
+    active=view(2)
+    assert sc.world_scope(active)[0]=="keyboard_motion"
+    options=guided_options(active,bound)
+    assert {o.keys for o in options}=={(),("move_up",),("move_left",),("move_up","move_left")}
+    assert not any(o.point for o in options)
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:(.8,-2.,4.,4.,4.,4.))
+    rejected=view(3)
+    assert guided_options(rejected,bound)==[Option("wait")]
+    from play_runtime.vision_session import _input_check_evidence
+    cause=_input_check_evidence(options[-1],"field",rejected,bound,1.,1.1,"hold")
+    assert cause["reason"]=="unconfirmed_field"
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:(.8,2.,4.,4.,4.,2.))
+    assert guided_options(view(4),bound)==[Option("wait")]
+    monkeypatch.setattr(access,"screen_scores",lambda x:(5.,5.,5.))
+    assert sc.world_scope(view(5))[0]=="normal"
+    monkeypatch.setattr(access,"screen_scores",lambda x:(1.,.5,2.))
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:(.8,2.,4.,4.,4.,4.))
+    assert sc.world_scope(view(6))[0]=="none"
+    assert sc.world_scope(view(7))[0]=="keyboard_motion"
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

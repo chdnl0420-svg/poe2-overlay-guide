@@ -68,6 +68,7 @@ class FieldEvidence:
     consistent: bool
     geometry: str
     details: tuple
+    motion: bool = False
 
     def matches(self,scene):
         return (scene.frame is not None and scene.surface is not None
@@ -180,6 +181,9 @@ class FieldObserver:
                 or scene.frame is None or scene.surface is None or scene.surface.shape!=(576,960,3)
                 or scene.frame.shape!=scene.surface.shape):
             return scene
+        if previous is not None and previous[0]==zone and previous[1]==stamp and previous[5].matches(scene):
+            self.previous=previous
+            return replace(scene,field_evidence=previous[5])
         details={}
         reason=world_input_block(scene,details)
         if _confirmation_visible(scene.frame) or (reason and reason not in WEAK_GEOMETRY):
@@ -198,24 +202,32 @@ class FieldObserver:
         score=min(score,risk)
         agreement=unanimous and clear
         confirmed=False
+        motion=False
         if not agreement and all(x is not None and np.isfinite(x) for x in (*scores,*full)):
             votes=joint_evidence(normalized,world)
             if len(votes)==6 and np.isfinite(votes).all():
                 confirmed=min(votes)>=MIN_FIELD_LOGIT
+                motion=(min(votes[:3])>0. and min((*scores,*votes[3:]))>=MIN_FIELD_LOGIT)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
                 score=max(score,min(votes))
         signature=_signature(scene)
         consistent=False
         paired=False
-        if score>=MIN_FIELD_LOGIT:
+        eligible=score>=MIN_FIELD_LOGIT or motion
+        if eligible:
             interior=hashlib.sha256(scene.surface[:480,:876].tobytes()).digest()
             if previous is not None:
-                area,when,prior,inputs,other=previous
-                consistent=(area==zone and 0.<stamp-when<=1.5 and interior!=prior
+                area,when,prior,inputs,other,last=previous
+                common=((score>=MIN_FIELD_LOGIT and last.confidence>=MIN_FIELD_LOGIT)
+                        or (motion and last.motion))
+                consistent=(common and area==zone and 0.<stamp-when<=1.5 and interior!=prior
                             and not np.array_equal(world,inputs))
                 paired=consistent and confirmed and other
-            self.previous=(zone,stamp,interior,world,confirmed)
-        if not (agreement or paired) and score>=MIN_FIELD_LOGIT:
+        if not (agreement or paired) and eligible:
             reason=reason or "context_uncertain"
         details["paired"]=paired
-        return replace(scene,field_evidence=FieldEvidence(signature,score,consistent,reason,tuple(details.items())))
+        details["motion_confirmed"]=motion
+        evidence=FieldEvidence(signature,score,consistent,reason,tuple(details.items()),motion)
+        if eligible and (previous is None or previous[0]!=zone or previous[1]<stamp):
+            self.previous=(zone,stamp,interior,world,confirmed,evidence)
+        return replace(scene,field_evidence=evidence)

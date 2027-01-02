@@ -886,7 +886,7 @@ def world_scope(scene,details=None):
         if details is not None:
             details.update(evidence.details)
             details.update(field_logit=round(evidence.confidence,3),confirmed=evidence.consistent)
-        if not evidence.confidence>=MIN_FIELD_LOGIT:
+        if not evidence.confidence>=MIN_FIELD_LOGIT and not (evidence.motion and reason in WEAK_GEOMETRY):
             return "none",reason or "unconfirmed_field"
     if not reason:
         return "normal",""
