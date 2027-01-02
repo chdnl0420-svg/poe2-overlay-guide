@@ -183,7 +183,8 @@ def movement_reading(full,regional,joint,details=None):
     if min(weakest)<=0. or sum(means)<=0.:
         return 0.,0
     support=min(*weakest,MIN_FIELD_LOGIT)
-    if min((*full,*joint[:3]))>0.:
+    unanimous=min((*full,*joint[:3]))>0.
+    if unanimous and support>=MIN_FIELD_LOGIT:
         return support,2
     model=_motion_head()
     if model is None or model.shape!=(3,) or not np.isfinite(model).all():
@@ -193,6 +194,8 @@ def movement_reading(full,regional,joint,details=None):
         details["movement_logit"]=round(score,3)
     if not score>=MIN_FIELD_LOGIT:
         return 0.,0
+    if unanimous:
+        return support,2
     return support,3 if all(sorted(values)[1]>0. for values in screens) else 4
 
 
@@ -205,8 +208,8 @@ def update_motion_history(previous,stamp,interior,visual,strength,required,chang
         history=tuple(item for item in previous if 0.<stamp-item[0]<=3.)
     if not changed or any(interior==item[1] or visual==item[2] for item in history):
         return history,False
-    history=(*history[-3:],(stamp,interior,visual,strength,tier))
-    return history,len(history)>=required and sum(item[3] for item in history)>=2*MIN_FIELD_LOGIT
+    history=(*history,(stamp,interior,visual,strength,tier))
+    return history,len(history)>=required
 
 
 class FieldObserver:
@@ -256,6 +259,8 @@ class FieldObserver:
             if len(votes)==6 and np.isfinite(votes).all():
                 confirmed=not agreement and min(votes)>=MIN_FIELD_LOGIT
                 strength,required=movement_reading(full,scores,votes,details)
+                if required and strength<MIN_FIELD_LOGIT:
+                    required+=1
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
                 score=max(score,min(votes))
         signature=_signature(scene)

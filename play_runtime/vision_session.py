@@ -4277,6 +4277,16 @@ def _score_frame_barrier(previous,now,completed):
     return max(previous,completed,now-.016)
 
 
+def _next_score_capture(previous,completed,acknowledged):
+    return max(previous,completed,acknowledged)
+
+
+def _renewal_frame_matches(command,action,held,acknowledged,captured,completed,now):
+    return (command=="vision_hold" and action.kind=="play" and bool(held)
+            and held==frozenset(action.keys) and captured==completed
+            and 0.<captured-acknowledged<action.duration and 0.<=now-captured<=.35)
+
+
 def _score_frame_safety(frame, *, inspected_panel=None):
     from ui_header_detector import detect_ui_headers
     from . import panels as _panels
@@ -6001,7 +6011,18 @@ def _play(
                             rejection = "command_outside_choice"
                             return {"ok": False, "vetoed": rejection}
                         if command != "vision_release":
-                            current_scene = _command_observation(command,choice,checked_scene,view)
+                            if (renewing and decision is None and selected is score_run.pending
+                                    and _renewal_frame_matches(command,choice,_actions_held_keys(actions),
+                                                               score_run.ack_time,start,completed_command,time.monotonic())):
+                                current_kind,changed=zone_tracker.poll(force=True)
+                                if (changed or current_kind!=resolved_kind or zone_tracker.instance_key!=zone_id
+                                        or zone_tracker.log_loading):
+                                    rejection="selection_zone_changed"
+                                    return {"ok":False,"vetoed":rejection}
+                                stages["renewal_frame"]=1
+                                current_scene=observation(True)
+                            else:
+                                current_scene = _command_observation(command,choice,checked_scene,view)
                             current_controls = available_controls(choice.keys) if choice.kind=="play" else (
                                 available_controls() if choice.kind=="panel" else ())
                             if (choice.kind == "play" and choice.keys and selected.skill_name
@@ -6135,6 +6156,8 @@ def _play(
                     finally:
                         if decision is not None:
                             score_run.ack(decision, acked, time.monotonic(), reason=rejection, stages_ms=stages,checks=checks)
+                        elif acked and sent and actions.last_hold_was_keep:
+                            score_run.note_renewal(selected,after,completed_command,stages)
                         if not acked:
                             release_held_inputs()
                             if not decision:
@@ -6142,6 +6165,7 @@ def _play(
                             elif rejection == "unsafe_screen":
                                 score_run.unverified(after, zone_id, 0)
                             diag.record_drop(rejection)
+                        after=_next_score_capture(after,completed_command,score_run.ack_time)
 
                 ensure_session_and_overlay(hwnd, pid, guard)
                 if cleanup:

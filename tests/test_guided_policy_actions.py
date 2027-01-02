@@ -1928,6 +1928,53 @@ def test_movement_scores_reject_missing_or_invalid_weights(monkeypatch):
         assert access.movement_reading((2.,-1.,3.),(8.,5.,6.),(5.,1.,3.,6.,4.,5.))==(0.,0)
 
 
+def test_each_score_observation_is_newer_than_the_ack_and_last_input():
+    from play_runtime.vision_session import _next_score_capture
+    assert _next_score_capture(1.,1.2,1.35)==1.35
+    assert _next_score_capture(1.3,1.37,1.2)==1.37
+    assert _next_score_capture(1.52,1.4,1.2)==1.52
+
+
+def test_positive_regional_views_and_strong_calibrated_screen_can_accumulate(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    obs=access.FieldObserver()
+    monkeypatch.setattr(obs,"score",lambda a:6.)
+    monkeypatch.setattr(access,"context_score",lambda a:5.)
+    monkeypatch.setattr(access,"stability_score",lambda a:7.)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(1.,2.,3.))
+    strength=[.35]
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(3.,2.,4.,6.,strength[0],5.))
+    def read(i):
+        f=np.full((576,960,3),69,np.uint8)
+        f[119:168,146:210]=i*10
+        view=Scene("field",frame=f,surface=f,inventory_closed=True,life=.92,signals=("life_confirmed","tab_map_visible"))
+        return sc.world_scope(obs.read(view,"field",.28*i,atlas=True))[0]
+    assert read(1)==read(2)=="none"
+    read(3)
+    assert read(4)=="keyboard_motion"
+    strength[0]=-.01
+    assert read(5)=="none"
+    strength[0]=.35
+    assert read(6)=="none"
+
+
+def test_renewal_requires_current_post_ack_frame_and_exact_held_input():
+    from play_runtime.vision_session import _renewal_frame_matches as matches
+    move=Option("play",("move_down","move_left"),duration=1.6)
+    attack=Option("play",("move_up","mouse_right"),(409,260))
+    for choice in (move,attack):
+        keys=frozenset(choice.keys)
+        assert matches("vision_hold",choice,keys,1.,1.02,1.02,1.2)
+        assert not matches("vision_hold",choice,keys,1.,1.,1.,1.2)
+        assert not matches("vision_hold",choice,keys,1.,1.02,1.08,1.2)
+        assert not matches("vision_hold",choice,keys,1.,1.02,1.02,1.38)
+        assert not matches("vision_hold",choice,keys,1.,1.02,1.02,.99)
+        assert not matches("vision_hold",choice,keys,1.,3.,3.,3.01)
+        assert not matches("vision_hold",choice,frozenset(choice.keys[:1]),1.,1.02,1.02,1.2)
+        assert not matches("mouse_curve",choice,keys,1.,1.02,1.02,1.2)
+        assert not matches("click",choice,keys,1.,1.02,1.02,1.2)
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

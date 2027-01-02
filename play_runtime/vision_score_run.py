@@ -934,6 +934,13 @@ class ScoreRun:
         if zone and zone == self.book.unfinished and zone not in self.book.cleared:
             self.book.portals.add(zone)
 
+    def note_renewal(self,offer,captured,at,stages):
+        if offer is self.pending and offer is not None and self.ack_time<captured<=at:
+            self.journal.append(dict(event="renewal",session=self.session,t=time.time(),ack=True,
+                                     captured=offer.captured,observed_at=captured,completed_at=at,
+                                     instance=offer.zone,action=self._name(offer.action),
+                                     skill=offer.skill_name,stages_ms=dict(stages)))
+
     def hold_failed(self, captured, zone, reason, *, checks=None):
         self._stock_reference=None
         self._empty_bag_view=None
@@ -1333,10 +1340,18 @@ class ScoreRun:
         self._travel_result=""
         self._travel_cost=0.
         walls=None
-        if (scene.screen=="field" and zone and atlas and len(choices)>1 and not scene.bars
-                and not scene.boss_point and scene.inventory_closed and "life_confirmed" in scene.signals
+        observed_walls=None
+        if (scene.screen=="field" and zone and atlas and not scene.bars and not scene.boss_point
+                and scene.inventory_closed and "life_confirmed" in scene.signals
                 and "tab_map_visible" in scene.signals and not _in_forbidden_ui(scene.signals)):
-            walls=coverage_view(native_frame)
+            from .vision_field_access import FieldEvidence
+            evidence=scene.field_evidence
+            if len(choices)>1:
+                walls=observed_walls=coverage_view(native_frame)
+            elif (previous is not None and previous.zone==zone and previous.walls is not None
+                    and isinstance(evidence,FieldEvidence) and not evidence.geometry and evidence.support
+                    and evidence.support[-1][0]==captured and evidence.matches(scene)):
+                observed_walls=coverage_view(native_frame)
         panel_checks=None
         if (scene.screen in ("field","hideout","town") and scene.frame is not None
                 and (scene.field_evidence is not None or len(choices)==1 and choices[0].kind=="wait")):
@@ -1454,7 +1469,7 @@ class ScoreRun:
                 if deaths_n:
                     rn_score=min(DEATH_PENALTY,rn_score)
                 elif scene.screen=="field":
-                    rn_score=self._field_score(previous,scene,rn_score,before_frame,frame,captured,walls)
+                    rn_score=self._field_score(previous,scene,rn_score,before_frame,frame,captured,observed_walls)
             if valid_score and recovery:
                 rn_score,panel_evidence=scene.life,"life_restored"
             elif valid_score and not terminal and previous.zone==zone:

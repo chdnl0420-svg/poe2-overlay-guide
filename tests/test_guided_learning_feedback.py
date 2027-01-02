@@ -812,6 +812,61 @@ def test_experience_does_not_cross_a_wall_even_when_displacement_was_zero():
     assert delta[0,0]<22.
 
 
+@pytest.mark.parametrize("stamp,geometry,credit",[(1.6,"",True),(1.4,"",False),(1.6,"panel_rims",False)])
+def test_confirmed_move_is_measured_even_when_next_view_cannot_offer_an_input(tmp_path,monkeypatch,stamp,geometry,credit):
+    from play_runtime import vision_score_run as sr,vision_field_access as access
+    from play_runtime.vision_score_scene import Scene
+    from types import SimpleNamespace
+    from dataclasses import replace
+    run=sr.ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(-1.,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda x,m:1 if len(m)>1 else 0
+    f=np.full((576,960,3),50,np.uint8)
+    m=(np.random.default_rng(80).random((218,320))>.97).astype(np.uint8)
+    scene=Scene("field",life=1.,inventory_closed=True,signals=("life_confirmed","tab_map_visible"),frame=f,surface=f.copy())
+    proof=access.FieldEvidence(access._signature(scene),1.,False,geometry,(),support=((stamp,b"a",b"b",2.,(3,False)),))
+    try:
+        monkeypatch.setattr(sr,"coverage_view",lambda raw:m)
+        first=run.offer(f,scene=scene,captured=1.,kind="field",zone="MapA:5",bound=("move_left",),atlas=True)
+        run.ack(first,True,1.25)
+        run.hold_failed(1.41,"MapA:5","choice_no_longer_available")
+        monkeypatch.setattr(sr,"coverage_view",lambda raw:np.roll(m,12,axis=1))
+        next_offer=run.offer(f,scene=replace(scene,field_evidence=proof),captured=1.6,kind="field",
+                             zone="MapA:5",bound=("move_left",),atlas=True)
+        assert next_offer.offered==1 and next_offer.action.kind=="wait"
+        assert (run._travel_result=="new_position")==credit
+        assert (run.last_rewards["reward_net"]>0)==credit
+        assert len(run.policy.replay)==1 and next_offer.walls is None
+    finally:
+        run.close()
+
+
+def test_repeated_lease_receipt_is_telemetry_without_a_second_decision_or_score(tmp_path,monkeypatch):
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_score_scene import Scene
+    run=ScoreRun(tmp_path)
+    run._maybe_hot_reload_reward_net=lambda:None
+    run.policy.choose=lambda x,m:1
+    f=np.full((576,960,3),45,np.uint8)
+    scene=Scene("field",life=1.,inventory_closed=True,signals=("life_confirmed","tab_map_visible"))
+    try:
+        selected=run.offer(f,scene=scene,captured=1.,zone="MapB:1",kind="field",bound=("move_down",),atlas=True)
+        run.ack(selected,True,1.2)
+        seen=[]
+        monkeypatch.setattr(run.journal,"append",seen.append)
+        run.note_renewal(selected,1.24,1.44,{"input":190})
+        assert len(seen)==1 and seen[0]["event"]=="renewal" and seen[0]["captured"]==1.
+        assert seen[0]["observed_at"]==1.24 and seen[0]["stages_ms"]["input"]==190
+        assert run.ack_time==1.2 and run.pending is selected and not run.policy.replay
+        run.hold_failed(1.61,"MapB:1","choice_no_longer_available")
+        run.note_renewal(selected,1.83,1.9,{})
+        assert [v["event"] for v in seen]==["renewal","dropped"]
+    finally:
+        run.close()
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun
