@@ -1484,6 +1484,51 @@ def test_input_scope_is_derived_from_visual_evidence_not_the_requested_action(mo
         assert choices(observe(scene,9.4+index))==[Option("wait")]
 
 
+def test_one_safety_evaluation_per_observation_and_no_cross_frame_cache(monkeypatch):
+    from dataclasses import replace
+    from play_runtime import vision_score_scene as sc
+    from play_runtime.vision_field_access import FieldObserver
+    detector=FieldObserver()
+    view=np.full((576,960,3),70,np.uint8)
+    scene=Scene("field",frame=view,surface=view.copy(),life=1.,inventory_closed=True,
+                signals=("life_confirmed","tab_map_visible"))
+    calls=[]
+    def measured(frame,terrain,details):
+        calls.append(id(frame))
+        return ""
+    monkeypatch.setattr(sc,"_cover_reason",measured)
+    monkeypatch.setattr(detector,"score",lambda a:4.)
+    current=detector.read(scene,"field:1",1.,atlas=True)
+    choices=guided_options(current,{"move_up":""})
+    assert len(choices)>1
+    assert sc.guided_action_present(choices[-1],"field",current,{"move_up":""})
+    assert sc.world_scope(current,{})==("normal","")
+    assert len(calls)==2
+    for newer in (replace(current,inventory_closed=False),replace(current,life=0.),
+                  replace(current,signals=("unknown_panel",)),replace(current,surface=view+1)):
+        assert not sc.guided_action_present(choices[-1],"field",newer,{"move_up":""})
+    new=detector.read(scene,"field:1",1.4,atlas=True)
+    assert sc.world_scope(new)==("normal","")
+    assert len(calls)==4
+    view[18,121]=137
+    assert sc.world_scope(new)[0]=="none"
+
+
+def test_field_score_requires_a_consistent_class_across_training_views(monkeypatch):
+    from play_runtime import vision_field_access as access
+    features=np.zeros((80,146,7),np.uint8)
+    features[:,0]=13
+    expected=features.copy()
+    monkeypatch.setattr(access,"_weights",lambda:())
+    monkeypatch.setattr(access,"scene_score",lambda view,weights:5. if view[0,0,0]==13 else 1.)
+    field=access.FieldObserver()
+    assert field.score(features)<access.MIN_FIELD_LOGIT
+    assert field.score(features[:,::-1])<access.MIN_FIELD_LOGIT
+    assert np.array_equal(expected,features)
+    monkeypatch.setattr(access,"scene_score",lambda view,weights:5.)
+    assert field.score(features)>=access.MIN_FIELD_LOGIT
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

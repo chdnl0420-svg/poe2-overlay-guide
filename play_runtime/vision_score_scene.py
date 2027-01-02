@@ -876,12 +876,15 @@ def world_input_block(scene,details=None):
 
 def world_scope(scene,details=None):
     from .vision_field_access import FieldEvidence,MIN_FIELD_LOGIT,WEAK_GEOMETRY
-    reason=world_input_block(scene,details)
     evidence=scene.field_evidence
-    if evidence is not None:
+    if evidence is None:
+        reason=world_input_block(scene,details)
+    else:
         if not isinstance(evidence,FieldEvidence) or not evidence.matches(scene):
             return "none","stale_evidence"
+        reason=evidence.geometry
         if details is not None:
+            details.update(evidence.details)
             details.update(field_logit=round(evidence.confidence,3),confirmed=evidence.consistent)
         if not evidence.confidence>=MIN_FIELD_LOGIT:
             return "none",reason or "unconfirmed_field"

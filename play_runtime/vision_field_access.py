@@ -16,7 +16,7 @@ WEAK_GEOMETRY=frozenset(("panel_bounds","panel_rims"))
 def _weights():
     try:
         data=Path(__file__).with_name("field_access.npz").read_bytes()
-        if hashlib.sha256(data).hexdigest()!="08f21832920e9f3a86f79e8286e71cd0ad50777c0c5309a6a8d19aff1222ae72":
+        if hashlib.sha256(data).hexdigest()!="af1d9497b70984069d5ef7301c351a24d30bc6b22c50c03f052b29cc45ca7072":
             return None
         with np.load(io.BytesIO(data),allow_pickle=False) as model:
             return tuple((model[f"w{i}"],model[f"b{i}"]) for i in range(5))
@@ -53,8 +53,10 @@ def scene_score(inputs,weights):
 
 
 def _signature(scene):
-    digest=hashlib.blake2b(digest_size=16)
+    digest=hashlib.sha256()
+    digest.update(repr((scene.screen,scene.inventory_closed,scene.life,scene.signals)).encode())
     for a in (scene.frame,scene.surface):
+        digest.update(repr((a.shape,a.dtype.str)).encode())
         digest.update(np.ascontiguousarray(a))
     return digest.digest()
 
@@ -64,6 +66,8 @@ class FieldEvidence:
     signature: bytes
     confidence: float
     consistent: bool
+    geometry: str
+    details: tuple
 
     def matches(self,scene):
         return (scene.frame is not None and scene.surface is not None
@@ -78,7 +82,8 @@ class FieldObserver:
         weights=_weights()
         if weights is None:
             return None
-        return scene_score(features,weights)
+        scores=(scene_score(features,weights),scene_score(features[:,::-1],weights))
+        return min(scores) if np.isfinite(scores).all() else None
 
     def read(self,scene,zone,stamp,*,atlas):
         from .vision_score_scene import _BLOCKED_SIGNALS,_confirmation_visible,world_input_block
@@ -92,7 +97,8 @@ class FieldObserver:
                 or scene.frame is None or scene.surface is None or scene.surface.shape!=(576,960,3)
                 or scene.frame.shape!=scene.surface.shape):
             return scene
-        reason=world_input_block(scene)
+        details={}
+        reason=world_input_block(scene,details)
         if _confirmation_visible(scene.frame) or (reason and reason not in WEAK_GEOMETRY):
             return scene
         features=observe_image(scene.surface)
@@ -106,4 +112,4 @@ class FieldObserver:
                 area,when,pixels=previous
                 consistent=area==zone and 0.<stamp-when<=1.5 and not np.array_equal(features,pixels)
             self.previous=(zone,stamp,features)
-        return replace(scene,field_evidence=FieldEvidence(signature,score,consistent))
+        return replace(scene,field_evidence=FieldEvidence(signature,score,consistent,reason,tuple(details.items())))
