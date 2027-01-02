@@ -46,7 +46,7 @@ from .vision_score_scene import (
     verified_panel_score,
     reward_net_action_vec,
 )
-from .vision_survey import remaining_surface
+from .vision_survey import remaining_surface,MapCoverage,coverage_view
 
 
 def health_bar(frame):
@@ -170,6 +170,7 @@ class Offer:
     panel_checks: dict | None = None
     stock_reference: object = None
     tier_choice: int | None = None
+    walls: object = None
 
 
 def _fallback_encode_96(frame):
@@ -308,6 +309,7 @@ class ScoreRun:
         self._panel_idle=None
         self._walk_context=None
         self._walk_views=deque(maxlen=128)
+        self._coverage=MapCoverage()
         self._prev_zone_tick_at = 0.0
         self._last_boss_seen = -100.0
         self._next_banner_check = 0.0
@@ -1107,7 +1109,7 @@ class ScoreRun:
         self._log(before,"correction",True,self.last_rewards,reason="confirmed_death",observed_at=captured)
         self.policy.learn_terminal()
 
-    def _field_score(self,previous,scene,score,before,after,captured):
+    def _field_score(self,previous,scene,score,before,after,captured,walls=None):
         recent,self._revisiting=self._revisiting,False
         if ("life_confirmed" not in previous.signals or "life_confirmed" not in scene.signals
                 or not 0.<previous.life<=1. or not 0.<scene.life<=1.):
@@ -1126,6 +1128,16 @@ class ScoreRun:
             return score
         if (previous.xp is not None and self.xp is not None and self.xp>previous.xp+.002):
             return score
+        if (0.<captured-self.ack_time<=2.8 and previous.walls is not None and walls is not None
+                and previous.action.kind=="play" and any(k.startswith("move_") for k in previous.action.keys)):
+            self._coverage_gain=self._coverage.measure(previous.zone,previous.walls,walls)
+            if self._coverage_gain is not None and self._coverage_gain>0:
+                self.book.note_result(previous.zone,{"explore":self._coverage_gain})
+                return self._coverage_gain
+            if self._coverage.displaced:
+                self._revisiting=self._coverage.oscillation
+                return -min(2.8,captured-previous.captured) if self._revisiting else 0.
+            score=min(0.,score)
         if self._walk_repeated(previous.zone,before,after):
             self._revisiting=True
             cost=min(2.8,max(0.,captured-previous.captured)) if recent else 0.
@@ -1270,6 +1282,12 @@ class ScoreRun:
         self.xp=experience_edge(native_frame) if scene.screen=="field" else None
         self._awaiting_result = None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
+        self._coverage_gain=None
+        walls=None
+        if (scene.screen=="field" and zone and atlas and len(choices)>1 and not scene.bars
+                and not scene.boss_point and scene.inventory_closed and "life_confirmed" in scene.signals
+                and "tab_map_visible" in scene.signals and not _in_forbidden_ui(scene.signals)):
+            walls=coverage_view(native_frame)
         panel_checks=None
         if (scene.screen in ("field","hideout","town") and len(choices)==1
                 and choices[0].kind=="wait" and scene.frame is not None):
@@ -1383,7 +1401,7 @@ class ScoreRun:
                 if deaths_n:
                     rn_score=min(DEATH_PENALTY,rn_score)
                 elif scene.screen=="field":
-                    rn_score=self._field_score(previous,scene,rn_score,before_frame,frame,captured)
+                    rn_score=self._field_score(previous,scene,rn_score,before_frame,frame,captured,walls)
             if valid_score and recovery:
                 rn_score,panel_evidence=scene.life,"life_restored"
             elif valid_score and not terminal and previous.zone==zone:
@@ -1470,6 +1488,7 @@ class ScoreRun:
                 life_after=round(scene.life,4),
                 bars_after=scene.bars,
                 revisiting=self._revisiting,
+                coverage_gain=self._coverage_gain,
                 deaths_delta=deaths_n,
                 panel_evidence=panel_evidence,
                 approach_deferred=deferred,
@@ -1546,6 +1565,7 @@ class ScoreRun:
                   if target.point == action.point and target.name == action.label), None),
             landmarks,
             transfer_points=tuple(scene.transfer_points),
+            walls=walls,
             panel_checks=panel_checks,
             stock_reference=StockIdentity.observe(scene,native_frame,action,zone,captured,self.book.desired_tier,self.reader),
             tier_choice=next((t for p,t in scene.tier_tabs if p==action.point and action.kind=="click"

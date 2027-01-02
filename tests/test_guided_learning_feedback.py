@@ -418,6 +418,79 @@ def test_ended_hold_preserves_executed_result_only_for_same_fresh_field(tmp_path
         run.close()
 
 
+def test_map_coverage_only_rewards_registered_new_ground():
+    from play_runtime.vision_survey import MapCoverage
+    survey=MapCoverage()
+    rng=np.random.default_rng(519)
+    view=(rng.random((218,320))>.97).astype(np.uint8)
+    def pose(dx,dy=0):
+        return np.roll(view,(dy,dx),axis=(0,1))
+    a,b,c=pose(0),pose(11),pose(17,9)
+    assert survey.measure("A",a,a.copy())==0
+    assert survey.measure("A",a,pose(2))==0 and not survey.maps
+    assert survey.measure("A",a,b)>0
+    assert survey.measure("A",b,c)>0
+    assert survey.measure("A",c,b)==0
+    assert survey.measure("A",b,a)==0
+    assert survey.measure("A",a,c)==0
+    assert survey.measure("A",c,pose(18,9))==0
+    assert survey.measure("B",a,b)>0
+    assert survey.measure("A",a,b)==0
+    assert survey.measure("A",b,np.zeros_like(b)) is None
+    assert survey.measure("A",b,pose(12,92)) is None
+    assert survey.measure("A",b,(rng.random(b.shape)>.95).astype(np.uint8)) is None
+    assert survey.measure("A",b,None) is None
+
+
+def test_coverage_distinguishes_a_first_return_from_an_actual_oscillation():
+    from play_runtime.vision_survey import MapCoverage
+    survey=MapCoverage()
+    a=(np.random.default_rng(16).random((218,320))>.97).astype(np.uint8)
+    b=np.roll(a,10,axis=1)
+    assert survey.measure("A",a,b)>0
+    assert survey.measure("A",b,a)==0 and not survey.oscillation
+    assert survey.measure("A",a,b)==0 and survey.oscillation
+    assert survey.measure("A",None,a) is None and not survey.oscillation
+    assert survey.measure("A",b,a)==0 and not survey.oscillation
+
+
+def test_real_displacement_changes_credit_not_the_offered_directions(tmp_path,monkeypatch):
+    from play_runtime import vision_score_run as sr
+    from play_runtime.vision_score_scene import Scene
+    from types import SimpleNamespace
+    run=sr.ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(-1.,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda x,m:1
+    f=np.full((576,960,3),50,np.uint8)
+    m=(np.random.default_rng(100).random((218,320))>.97).astype(np.uint8)
+    zone="MapA:1"
+    view=Scene("field",life=1.,inventory_closed=True,signals=("life_confirmed","tab_map_visible"))
+    def step(t,dx,ok=True):
+        monkeypatch.setattr(sr,"coverage_view",lambda raw:np.roll(m,dx,axis=1))
+        proposal=run.offer(f,captured=t,zone=zone,kind="field",bound=("move_left","move_right"),scene=view,atlas=True)
+        run.ack(proposal,ok,t+.01)
+        return proposal
+    try:
+        a=step(1.,0)
+        b=step(3.,10)
+        assert a.offered==b.offered
+        assert run.last_rewards["reward_net"]>0 and zone in run.book.explored_maps
+        assert run.policy.replay[-1][2]>0
+        run.reward_net.predict=lambda *args:(3.,.1,np.zeros(64,np.float32))
+        from play_runtime import vision_io_core
+        monkeypatch.setattr(vision_io_core,"estimate_background_shift_vec",lambda *args:(30.,20.,36.))
+        monkeypatch.setattr(run,"_walk_repeated",lambda *args:False)
+        step(5.,0,False)
+        assert run.last_rewards["reward_net"]<=0
+        total=run.totals.copy()
+        step(7.,35,False)
+        assert run.totals==total
+    finally:
+        run.close()
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun

@@ -55,6 +55,63 @@ def registration(before,after,*,extended=False,partial_reference=False):
     return (x-dx)*4,(y-dy)*4
 
 
+def coverage_view(raw):
+    if raw is None or raw.ndim!=3 or min(raw.shape[:2])<576:
+        return None
+    walls=wall_observation(raw)
+    if walls is None:
+        return None
+    return walls[60:279,160:480].copy()
+
+
+class MapCoverage:
+    def __init__(self):
+        self.maps={}
+        self._last=None
+        self.oscillation=False
+        self.displaced=False
+
+    def measure(self,zone,before,after):
+        last,self._last=self._last,None
+        self.oscillation=self.displaced=False
+        if not zone or before is None or after is None or before.shape!=after.shape:
+            return None
+        delta=registration(before,after)
+        if delta is None or math.hypot(*delta)>min(before.shape):
+            return None
+        if math.hypot(*delta)<16:
+            return 0.
+        if zone not in self.maps:
+            self.maps[zone]=([(before,(0,0))],{(0,0)})
+        references,seen=self.maps[zone]
+        for mask,origin in reversed(references[-4:]):
+            if mask.shape!=before.shape:
+                continue
+            start=(0,0) if mask is before else registration(mask,before)
+            if start is None:
+                continue
+            end=delta if mask is before else registration(mask,after)
+            if end is None or math.dist((end[0]-start[0],end[1]-start[1]),delta)>6.:
+                continue
+            here=(origin[0]+start[0],origin[1]+start[1])
+            there=(origin[0]+end[0],origin[1]+end[1])
+            seen.add(here)
+            distance=min(math.dist(there,p) for p in seen)
+            seen.add(there)
+            self.displaced=True
+            reversed_step=bool(last and last[0]==zone and last[1] is before
+                               and math.dist(last[2],there)<16 and math.dist(last[3],here)<16)
+            self.oscillation=reversed_step and last[4]
+            self._last=zone,after,here,there,reversed_step
+            if distance<16.:
+                return 0.
+            if min(math.dist(there,p) for _,p in references)>=min(before.shape)/2:
+                references.append((after,there))
+                del references[:-4]
+            return min(distance,math.hypot(*delta))/min(before.shape)
+        return None
+
+
 def death_map_walls(frame):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     lines = cv2.inRange(hsv, (104, 14, 65), (148, 124, 235))
