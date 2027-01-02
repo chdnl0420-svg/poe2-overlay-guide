@@ -1346,6 +1346,32 @@ def test_input_recheck_evidence_separates_elapsed_time_and_lost_aim():
     assert check(v,1.1)["age_ms"]==100
 
 
+def test_field_geometry_uses_area_sampling_without_ignoring_real_overlays():
+    from play_runtime import vision_score_scene as sc
+    import cv2
+    from dataclasses import replace
+    raw=np.full((1728,2880,3),30,np.uint8)
+    for row in (160,261):
+        raw[row*3+1,240*3:560*3]=70
+    def scene():
+        small=cv2.resize(raw,(960,576))
+        return Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",),frame=small,
+                     surface=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA))
+    view=scene()
+    assert sc.world_input_block(replace(view,surface=None))
+    assert sc.world_input_block(view)
+    for row in (160,261):
+        raw[row*3,240*3:560*3]=10
+        raw[row*3+2,240*3:560*3]=10
+    view=scene()
+    assert sc.world_input_block(replace(view,surface=None))
+    assert not sc.world_input_block(view)
+    assert sc.world_input_block(replace(view,screen="hideout"))
+    raw[160*3:261*3,240*3:560*3]=5
+    raw[160*3:163*3,240*3:560*3]=120
+    assert sc.world_input_block(scene())
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

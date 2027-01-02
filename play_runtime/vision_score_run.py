@@ -1095,7 +1095,11 @@ class ScoreRun:
         if observed is None or (observed.screen in ("field", "town", "hideout") and not demo._panel_hud(frame)):
             return Scene("unknown")
         from dataclasses import replace
-        return replace(observed, frame=frame, cursor=cursor if observed.screen=="hideout" else observed.cursor,
+        surface=None
+        if (observed.screen=="field" and observed.inventory_closed and "life_confirmed" in observed.signals
+                and raw.shape[0]>576 and raw.shape[1]>960):
+            surface=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
+        return replace(observed, frame=frame, surface=surface, cursor=cursor if observed.screen=="hideout" else observed.cursor,
                        inventory_left=inventory_boundary(raw.shape[1], raw.shape[0]),
                        transfer_points=self.reader.transfer_permits(observed, cursor))
 

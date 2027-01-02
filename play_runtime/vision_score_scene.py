@@ -54,6 +54,7 @@ class Scene:
     aim_marks: tuple = ()
     tier_tabs: tuple = ()
     carried_tier: int | None = None
+    surface: object = field(default=None,repr=False,compare=False)
 
 
 @dataclass(frozen=True)
@@ -810,7 +811,13 @@ def world_input_block(scene):
     if scene.frame is None:
         return ""
     terrain=scene.screen=="field" and "life_confirmed" in scene.signals and 0.<scene.life<=1.
-    return _cover_reason(scene.frame,terrain)
+    reason=_cover_reason(scene.frame,terrain)
+    if (not terrain or scene.surface is None or reason not in ("panel_bounds","panel_rims")
+            or scene.surface.shape!=scene.frame.shape):
+        return reason
+    if _confirmation_visible(scene.surface) or _is_inventory_panel_open(scene.surface):
+        return reason
+    return _cover_reason(scene.surface,True)
 
 
 def guided_options(scene, bound, *, atlas_bound=False):
