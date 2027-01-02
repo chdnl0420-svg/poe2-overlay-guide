@@ -1,6 +1,7 @@
 import ctypes
 from ctypes import wintypes
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,84 @@ def _input_checksum(manifest_text, state, action):
     digest.update(state.tobytes())
     digest.update(action.tobytes())
     return digest.hexdigest()
+
+
+class TravelMemory:
+    def __init__(self,folder,model,journal):
+        self.path=Path(folder)/"field_experience.npz"
+        self.model=model
+        self.samples={}
+        self.confirmed={}
+        if not self.path.is_file():
+            return
+        try:
+            with open_shared(self.path) as stream:
+                raw=stream.read((4<<20)+1)
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                if sum(p.file_size for p in archive.infolist())>4<<20:
+                    return
+            with np.load(io.BytesIO(raw),allow_pickle=False) as data:
+                if str(data["model"])!=model:
+                    return
+                ids,x,a=data["identities"],data["states"],data["actions"]
+                if (ids.ndim!=1 or not 0<len(ids)<=512 or x.shape!=(len(ids),1440)
+                        or a.shape!=(len(ids),256) or len(set(ids))!=len(ids)):
+                    return
+                pairs={str(i):(s,b) for i,s,b in zip(ids,x,a)}
+            self._verify(journal,pairs)
+        except (OSError,EOFError,KeyError,TypeError,ValueError,zipfile.BadZipFile):
+            self.samples.clear()
+            self.confirmed.clear()
+
+    def _id(self,row,x,a):
+        data={k:v for k,v in row.items() if k not in ("travel_sample","journal_row_id")}
+        return _input_checksum(self.model+json.dumps(data,sort_keys=True,allow_nan=False),x,a)
+
+    def _verify(self,journal,pairs):
+        pending={}
+        invalid=set()
+        for row in journal.newest_first(journal.history_version()):
+            key=row.get("session"),row.get("captured")
+            event=row.get("event")
+            if event in ("correction","unverified") or (event=="result" and key in pending):
+                invalid.add(key)
+            if (key in invalid or row.get("screen")!="field" or row.get("ack") is not True
+                    or row.get("reason") or row.get("source")!="score_policy"
+                    or row.get("selection_mode")!="observed_choices"):
+                continue
+            if event=="result" and row.get("travel_sample") in pairs:
+                pending[key]=row
+            if event!="decision" or key not in pending:
+                continue
+            result=pending.pop(key)
+            ident=result["travel_sample"]
+            x,a=pairs[ident]
+            _check_policy_vectors(x,a)
+            if (any(row.get(k)!=result.get(k) for k in ("instance","action","duration","point","visual"))
+                    or ident!=self._id(result,x,a) or result.get("deaths_delta")!=0):
+                continue
+            reward=result["scores"]["reward_net"]
+            self.samples[ident]=x,a
+            self.confirmed[ident]=result["instance"],reward
+        self.samples=dict(reversed(self.samples.items()))
+
+    def append(self,row,x,a):
+        _check_policy_vectors(x,a)
+        ident=self._id(row,x,a)
+        row["travel_sample"]=ident
+        self.samples[ident]=x.copy(),a.copy()
+        if len(self.samples)>512:
+            self.samples.pop(next(iter(self.samples)))
+
+    def recall(self,zone):
+        return [(x,a,"",self.confirmed[i][1],False) for i,(x,a) in self.samples.items()
+                if i in self.confirmed and self.confirmed[i][0]==zone]
+
+    def save(self):
+        if self.samples:
+            states,actions=zip(*self.samples.values())
+            _atomic_npz(self.path,dict(model=self.model,identities=list(self.samples),
+                                      states=np.stack(states),actions=np.stack(actions)))
 
 
 def store_policy_input(root, sample, state, action, *, before_frame, after_frame, previous_frame, vec64, session_id):

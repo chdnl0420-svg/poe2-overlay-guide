@@ -535,6 +535,43 @@ def test_detour_needs_a_persistent_wall_across_the_shortcut_not_the_walked_legs(
     assert not seen()
 
 
+def test_field_memory_requires_matching_policy_and_action_result(tmp_path):
+    from play_runtime.vision_policy_evidence import TravelMemory
+    from play_runtime.vision_decision_journal import DecisionJournal
+    from play_runtime.vision_score_scene import Option,encode_visual_state,pure_features
+    journal=DecisionJournal(tmp_path/"decisions.jsonl")
+    f=np.full((576,960,3),58,np.uint8)
+    x=encode_visual_state(f,zone_kind="field")
+    a=pure_features(f,[Option("play",("move_up",))])[0]
+    zone="MapTrial:2"
+    version="a"*64
+    def open_memory(model=version):
+        return TravelMemory(tmp_path,model,journal)
+    learn=open_memory()
+    base=dict(session="s",instance=zone,screen="field",source="score_policy",
+              selection_mode="observed_choices",captured=100.,action="move_up",ack=True,reason="")
+    result=dict(base,event="result",travel_result="revisit",scores={"reward_net":-.58},deaths_delta=0)
+    learn.append(result,x,a)
+    learn.save()
+    assert not open_memory().recall(zone)
+    journal.append(dict(base,event="decision"))
+    journal.append(result)
+    stored=open_memory().recall(zone)
+    assert len(stored)==1 and stored[0][3]==pytest.approx(-.58)
+    np.testing.assert_array_equal(stored[0][1],a)
+    assert not open_memory("b"*64).recall(zone)
+    assert not open_memory().recall("MapTrial:3")
+    journal.append(dict(base,event="correction",scores={"reward_net":-12.}))
+    assert not open_memory().recall(zone)
+    result=dict(base,captured=110.,event="result",travel_result="new_position",
+                scores={"reward_net":.1},deaths_delta=0)
+    learn.append(result,x,a)
+    journal.append(dict(base,captured=110.,event="decision"))
+    journal.append(dict(result,scores={"reward_net":.7}))
+    learn.save()
+    assert not open_memory().recall(zone)
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun

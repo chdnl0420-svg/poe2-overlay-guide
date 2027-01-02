@@ -24,7 +24,7 @@ from .vision_expedition import Expedition, Vitality, DEATH_PENALTY
 from .vision_approach import Approach, PANELS
 from .vision_score_policy import ScorePolicy
 from .vision_reward_net import VisionRewardNet, build_vec_in
-from .vision_policy_evidence import open_shared, private_observation, store_policy_input
+from .vision_policy_evidence import TravelMemory, open_shared, private_observation, store_policy_input
 from .github_sync import _validate_policy_npz, enqueue_audit_sample, upload_pending_audits
 from .vision_score_scene import (
     ACTION_DIM,
@@ -260,6 +260,8 @@ class ScoreRun:
         self.approach = Approach(self.book)
         self.log_path = folder / "decisions.jsonl"
         self.journal = DecisionJournal(self.log_path)
+        self._travel_memory=(TravelMemory(folder,reviewed[1],self.journal)
+                             if reviewed and getattr(self.policy.choice_head,"version",0)==3 else None)
         self.zone = ""
         self._feedback_zone = ""
         self._death_zone=""
@@ -985,6 +987,8 @@ class ScoreRun:
         if self.book.play_seconds or self.book.need_supply or self.book.supplied:
             self.book.save()
         self.journal.flush(force=True)
+        if self._travel_memory:
+            self._travel_memory.save()
 
     def wait_audits(self):
         with self._audit_condition:
@@ -1530,9 +1534,14 @@ class ScoreRun:
             self.last_frame=captured
             return None
         if getattr(self.policy,"choice_head",None) is not None:
-            if self._feedback_zone and zone and self._feedback_zone!=zone:
-                self.policy.begin_area()
-            if zone:
+            if zone and self._feedback_zone!=zone:
+                if self._feedback_zone:
+                    self.policy.begin_area()
+                if self._travel_memory:
+                    history=self._travel_memory.recall(zone)
+                    self.policy.observations.extend(history)
+                    self.journal.append(dict(event="travel_memory",session=self.session,
+                                             instance=zone,restored=len(history),t=time.time()))
                 self._feedback_zone=zone
             index = self.policy.choose(state, vectors, labels=[item.label for item in choices])
         else:
@@ -1677,6 +1686,11 @@ class ScoreRun:
             updates=self.policy.updates,
             reason=reason[:60] if reason.isascii() and reason.replace("_", "").isalnum() else "",
         )
+        if (self._travel_memory and event=="result" and ack and not reason
+                and offer.screen=="field" and not offer.action.point and not timing.get("deaths_delta")
+                and timing.get("travel_result")in ("new_position","revisit","oscillation","stationary","detour")
+                and offer.action.keys and all(k.startswith("move_") for k in offer.action.keys)):
+            self._travel_memory.append(record,offer.state,offer.vector)
         self.journal.append(record)
 
     def snapshot(self):
