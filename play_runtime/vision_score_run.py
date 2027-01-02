@@ -2,6 +2,7 @@ from collections import Counter,deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import Future
 from dataclasses import dataclass
+import copy
 import hashlib
 import math
 import os
@@ -47,6 +48,27 @@ from .vision_score_scene import (
     reward_net_action_vec,
 )
 from .vision_survey import remaining_surface,MapCoverage,coverage_view
+
+
+def _matching_body(before,after,source,current,*,stationary=False):
+    x,y=source[:2]
+    u,v=current[:2]
+    if (before is None or before.shape!=after.shape or math.hypot(x-u,y-v)>64 or (not stationary and (x,y)==(u,v))
+            or min(x,u)<20 or min(y,v)<8 or max(x,u)>=after.shape[1]-20
+            or max(y,v)>=after.shape[0]-44):
+        return False
+    patch=before[y+12:y+36,x-11:x+12]
+    current=after[v+12:v+36,u-11:u+12]
+    if min(patch.std(axis=(0,1)).max(),current.std(axis=(0,1)).max())<12:
+        return False
+    left,top=max(0,min(x,u)-75),max(0,min(y,v)-52)
+    bottom,right=max(y,v)+100,max(x,u)+76
+    for frame,template,px,py in ((after,patch,u,v),(before,current,x,y)):
+        scores=cv2.matchTemplate(frame[top:bottom,left:right],template,cv2.TM_CCOEFF_NORMED)
+        if (not np.isfinite(scores).all() or np.count_nonzero(scores>=.8)!=1
+                or scores[py+12-top,px-11-left]<.8):
+            return False
+    return True
 
 
 def health_bar(frame):
@@ -171,6 +193,7 @@ class Offer:
     stock_reference: object = None
     tier_choice: int | None = None
     walls: object = None
+    rejudged: bool = False
 
 
 def _fallback_encode_96(frame):
@@ -1542,6 +1565,8 @@ class ScoreRun:
         if changed_tier or (deaths_n and scene.screen!="death" and not telemetry_only):
             self.last_frame=captured
             return None
+        self._aim_draw=(copy.deepcopy(self.policy.rng) if scene.screen=="field" and len(scene.bars)==1
+                        and hasattr(self.policy,"rng") else None)
         if getattr(self.policy,"choice_head",None) is not None:
             if zone and self._feedback_zone!=zone:
                 if self._feedback_zone:
@@ -1604,6 +1629,63 @@ class ScoreRun:
                               and action.label=="tab" and scene.screen=="stash" and 1<=t<=16),None),
         )
         return self.proposal
+
+    def rejudge(self,prior,view,controls,stamp,zone,raw):
+        from dataclasses import replace
+        from .vision_score_scene import aim_point
+        if (prior is None or prior is not self.proposal or self.pending is not None or not self._pending_ctx
+                or not zone or zone!=prior.zone or prior.screen!="field" or len(prior.bars)!=1
+                or not 0.<stamp-prior.captured<=.35 or view is None or view.screen!="field"
+                or len(view.bars)!=1 or not view.inventory_closed or view.frame is None or view.boss_point
+                or prior.action.kind!="play" or not prior.action.keys or not prior.action.point
+                or not prior.skill_name or controls.get(prior.action.keys[-1])!=prior.skill_name
+                or self._aim_draw is None or _in_forbidden_ui(view.signals)):
+            return None
+        sampler=copy.copy(self.policy)
+        sampler.rng,self._aim_draw=self._aim_draw,None
+        before,_,_,flags,previous=self._pending_ctx
+        choices=guided_options(view,controls)
+        if prior.action in choices or len(choices)<2:
+            return None
+        new=private_observation(view.frame)
+        if not _matching_body(before,new,prior.bars[0],view.bars[0]):
+            return None
+        state=encode_visual_state(new,self._prev_frame,zone_kind="field",prev_cursor=self._prev_cursor,
+                                  prev_action_vec=self._prev_action_vec,dead_hideout_portal=flags[0],
+                                  map_cleared=flags[1],map_overtime=flags[2],need_waystone_supply=flags[3])
+        vectors=pure_features(new,choices,prev_frame=self._prev_frame)
+        if not stamp<=time.monotonic()<=prior.captured+.35:
+            return None
+        index=sampler.choose(state,vectors,labels=[v.label for v in choices])
+        if not stamp<=time.monotonic()<=prior.captured+.35:
+            return None
+        action=choices[index]
+        if not action.point or action!=replace(prior.action,point=action.point):
+            return None
+        x,y,_=view.bars[0]
+        if action.point!=aim_point(x,y+24,right_edge=view.inventory_left):
+            return None
+        self.proposal=replace(prior,captured=stamp,state=state,action=action,vector=vectors[index],rejudged=True,
+                              probability=sampler.chosen_probability,offered=len(choices),
+                              targets=tuple(t.name for t in view.targets),signals=view.signals,life=view.life,
+                              mana=view.mana,bars=view.bars,xp=experience_edge(raw),observed_target=None)
+        self._pending_ctx=(new.copy(),action.point,vectors[index].copy(),flags,previous)
+        self.last_frame=stamp
+        return self.proposal
+
+    def same_selection(self,offer,scene):
+        if not offer.rejudged:
+            return True
+        if (not scene or scene.screen!="field" or scene.frame is None or len(scene.bars)!=1
+                or not scene.inventory_closed or scene.boss_point or _in_forbidden_ui(scene.signals)):
+            return False
+        if offer is self.proposal and self._pending_ctx:
+            reference=self._pending_ctx[0]
+        elif offer is self.pending:
+            reference=self._reward_net_before
+        else:
+            return False
+        return _matching_body(reference,private_observation(scene.frame),offer.bars[0],scene.bars[0],stationary=True)
 
     def _observe_receipt(self,proposal,approved,at):
         if approved and proposal.action.kind=="transfer":

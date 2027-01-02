@@ -609,6 +609,68 @@ def test_frontier_is_credited_once_only_when_both_views_match():
     assert other.measure("area",before,(after[0],fog))>0 and other.frontier==0
 
 
+def test_current_target_is_rejudged_before_any_pointer_input(tmp_path,monkeypatch):
+    from play_runtime import vision_score_run as sr
+    from play_runtime.vision_score_scene import Scene,guided_options
+    run=sr.ScoreRun(tmp_path)
+    sprite=np.random.default_rng(418).integers(25,207,(24,23,3),dtype=np.uint8)
+    controls={"move_left":"w","mouse_right":"Ice_Shot"}
+    def scene(x):
+        frame=np.full((576,960,3),60,np.uint8)
+        frame[210:234,x-11:x+12]=sprite
+        return Scene("field",bars=((x,198,57),),inventory_closed=True,life=1.,
+                     signals=("life_confirmed",),frame=frame)
+    a,b=scene(520),scene(545)
+    def select(x,vectors,**kwargs):
+        items=np.flatnonzero((vectors[:,10]>.5)&(vectors[:,14]<.5))
+        run.policy.chosen_probability=1.
+        return items[0]
+    monkeypatch.setattr(run.policy,"choose",select)
+    try:
+        initial=run.offer(a.frame,zone="MapTest:3",kind="field",bound=controls,captured=1.,scene=a)
+        assert initial.action.point==(520,222)
+        assert run.rejudge(initial,b,controls,1.5,"MapTest:3",None) is None
+        assert run.rejudge(initial,b,controls,1.1,"MapTest:4",None) is None
+        assert run.rejudge(initial,b,{**controls,"mouse_right":"Snipe"},1.1,"MapTest:3",None) is None
+        from dataclasses import replace
+        assert run.rejudge(initial,replace(b,bars=b.bars*2),controls,1.1,"MapTest:3",None) is None
+        assert run.rejudge(initial,replace(b,inventory_closed=False),controls,1.1,"MapTest:3",None) is None
+        assert not sr._matching_body(a.frame,np.zeros_like(a.frame),a.bars[0],b.bars[0])
+        assert not sr._matching_body(a.frame,a.frame,a.bars[0],(525,198,57))
+        duplicates=b.frame.copy()
+        duplicates[210:234,509:532]=sprite
+        assert not sr._matching_body(a.frame,duplicates,a.bars[0],b.bars[0])
+        assert not sr._matching_body(duplicates,b.frame,a.bars[0],b.bars[0])
+        from types import SimpleNamespace
+        draw,clock=run._aim_draw,sr.time
+        monkeypatch.setattr(sr,"time",SimpleNamespace(monotonic=lambda:1.52))
+        assert run.rejudge(initial,b,controls,1.16,"MapTest:3",None) is None
+        assert run.proposal is initial
+        run._aim_draw=draw
+        elapsed=iter((1.19,1.36))
+        monkeypatch.setattr(sr,"time",SimpleNamespace(monotonic=lambda:next(elapsed)))
+        assert run.rejudge(initial,b,controls,1.16,"MapTest:3",None) is None
+        assert run.proposal is initial
+        run._aim_draw=draw
+        monkeypatch.setattr(sr,"time",SimpleNamespace(monotonic=lambda:1.20))
+        new=run.rejudge(initial,b,controls,1.16,"MapTest:3",None)
+        monkeypatch.setattr(sr,"time",clock)
+        assert new is run.proposal and new.action.point==(545,222)
+        assert new.action in guided_options(b,controls)
+        assert new.action.keys==initial.action.keys and new.captured==1.16
+        assert run.same_selection(new,b)
+        assert not run.same_selection(new,replace(b,frame=np.zeros_like(b.frame)))
+        assert not run.same_selection(new,replace(b,bars=b.bars*2))
+        assert new.bars==b.bars and new.vector[21]!=initial.vector[21]
+        assert run.policy.updates==0 and run.pending is None
+        run.ack(new,True,1.21)
+        assert run.same_selection(new,b)
+        assert not run.same_selection(new,replace(b,frame=np.flip(b.frame,axis=0)))
+        assert run.rejudge(new,a,controls,1.24,"MapTest:3",None) is None
+    finally:
+        run.close()
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun

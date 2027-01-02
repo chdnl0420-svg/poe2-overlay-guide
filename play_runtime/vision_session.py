@@ -5864,7 +5864,8 @@ def _play(
                         from .vision_score_scene import guided_action_present
                         current_scene = observe(frame, raw, cursor, after, recheck=True)
                         controls=available_controls(choice.keys)
-                        if not guided_action_present(choice, selected.screen, current_scene, controls):
+                        if (not guided_action_present(choice, selected.screen, current_scene, controls)
+                                or not score_run.same_selection(selected,current_scene)):
                             release_held_inputs()
                             if selected.bars and choice.point:
                                 checks=_input_check_evidence(choice,selected.screen,current_scene,controls,after,
@@ -5981,6 +5982,10 @@ def _play(
                                 checks.update(stage=command,reason=rejection,age_ms=round((time.monotonic()-after)*1000))
                                 return {"ok": False, "vetoed": rejection}
                             checked_at=time.monotonic()
+                            if not score_run.same_selection(selected,current_scene):
+                                rejection="target_changed"
+                                checks.update(stage=command,reason=rejection,age_ms=round((checked_at-after)*1000))
+                                return {"ok":False,"vetoed":rejection}
                             if not _guided_recheck(choice, selected.screen, current_scene, current_controls,
                                                     after, checked_at):
                                 if selected.bars and choice.kind=="play" and choice.point:
@@ -6047,20 +6052,41 @@ def _play(
                             if allow():
                                 acked = send("press_key", dict(keys=_guided_key(choice, bindings), holdMs=45)).get("ok") is True
                         else:
-                            if wire is not None:
-                                wire.begin(
-                                    frame,
-                                    _score_walk_zone_key(_perf_z_name, zone_id),
-                                    pre_kind,
-                                    start,
-                                    prediction,
-                                    source="score_policy",
+                            decision_frame=frame
+                            for attempt in range(2):
+                                if wire is not None:
+                                    if attempt:
+                                        wire.interrupt()
+                                    wire.begin(decision_frame,_score_walk_zone_key(_perf_z_name,zone_id),
+                                               pre_kind,start,prediction,source="score_policy")
+                                roles = _resolve_role_by_key(skill_frame, prediction["keys"], slots)
+                                success = actions.step_sustained(
+                                    prediction, shot=shot, frame=decision_frame, bindings=bindings, sampled=choice,
+                                    allow=allow, worker=send, role_by_key=roles, release_worker=release_worker,
                                 )
-                            roles = _resolve_role_by_key(skill_frame, prediction["keys"], slots)
-                            success = actions.step_sustained(
-                                prediction, shot=shot, frame=frame, bindings=bindings, sampled=choice,
-                                allow=allow, worker=send, role_by_key=roles, release_worker=release_worker,
-                            )
+                                if (success or attempt or decision is None or sent or completed_command!=start
+                                        or rejection!="choice_no_longer_available" or _actions_holding(actions)
+                                        or checks.get("stage")!="mouse_curve" or checks.get("reason")!="aim_changed"
+                                        or checked_scene is None or len(checked_scene.bars)!=1
+                                        or not 0.<=time.monotonic()-after<=.35):
+                                    break
+                                observed=observe(last_frame,latest_native,checked_scene.cursor,after)
+                                refreshed=score_run.rejudge(selected,observed,available_controls(),after,zone_id,latest_native)
+                                if refreshed is None:
+                                    break
+                                initial_check=dict(checks,point=list(choice.point),captured=selected.captured,
+                                                   bars_before=selected.bars,action=score_run._name(choice))
+                                decision=selected=refreshed
+                                decision_frame=last_frame
+                                choice=selected.action
+                                aim=choice.point
+                                stages["initial_aim"]=round((after-start)*1000)
+                                start=after
+                                prediction=dict(keys=list(choice.keys),confidence=selected.probability,
+                                                cursor=[aim[0]/960,aim[1]/576])
+                                checks={"rejudged":True,"initial":initial_check}
+                                rejection="target_shifted"
+                                diag.record_prediction(prediction)
                             acked = bool(success and (set(sent) == set(choice.keys) or
                                          (actions.last_hold_was_keep and not sent)))
                             if not acked and rejection == "target_shifted":
@@ -6068,7 +6094,7 @@ def _play(
                             if wire is not None:
                                 wire.finish(actions, prediction, None, acked)
                             if acked and sent and decision and pre_kind in ("field", "combat"):
-                                feedback.offer(frame, start, time.monotonic(), sent, prediction["cursor"])
+                                feedback.offer(decision_frame, start, time.monotonic(), sent, prediction["cursor"])
                     except demo._End as exc:
                         if str(exc) != "unsafe_screen":
                             raise
