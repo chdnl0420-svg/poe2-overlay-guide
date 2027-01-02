@@ -426,7 +426,7 @@ class FieldObserver:
         if primary is not None:
             details.update(scene_prediction=primary[0],scene_margin=round(primary[1],3))
         review=reason=="panel_text" or band
-        details["verification_source"]="protected" if review else "consensus" if scene.field_review else "layout"
+        details["verification_source"]="consensus" if scene.field_review else "layout"
         if review:
             if band:
                 details["band_review"]=True
@@ -436,7 +436,7 @@ class FieldObserver:
                 margin=scene.field_review[1]
             else:
                 margin=None
-            if margin is None:
+            if margin is None or not margin>=MIN_FIELD_LOGIT:
                 return replace(scene,field_evidence=FieldEvidence(_signature(scene),0.,False,reason,tuple(details.items())))
             details["review_box"]=scene.measured_hud
             reason="context_uncertain"
@@ -460,10 +460,10 @@ class FieldObserver:
                 strength,required=movement_reading(full,scores,votes,details)
                 if required and strength<MIN_FIELD_LOGIT:
                     required+=1
-                if review:
+                if scene.field_review:
+                    trusted=(not reason or review) and motion_consensus(scene.field_review,votes,details)
+                elif review:
                     trusted=reviewed_field(geometry,scores,votes,primary,margin,details)
-                elif scene.field_review:
-                    trusted=not reason and motion_consensus(scene.field_review,votes,details)
                 else:
                     trusted=not reason and registered_view(geometry,full,scores,votes,details)
                 if trusted:

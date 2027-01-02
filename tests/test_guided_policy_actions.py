@@ -2288,6 +2288,36 @@ def test_field_approval_uses_a_single_calibrated_verdict_on_registered_views_onl
     assert sc.world_scope(at(9))[0]=="keyboard_motion"
 
 
+def test_live_verifier_uses_same_consensus_on_hud_and_uncovered_frames(monkeypatch):
+    from play_runtime import vision_field_access as va,vision_score_scene as sc
+    observer=va.FieldObserver()
+    mask=(np.random.default_rng(442).random((219,320))>.97).astype(np.uint8)
+    monkeypatch.setattr(observer,"score",lambda a:3.)
+    monkeypatch.setattr(va,"context_score",lambda a:4.)
+    monkeypatch.setattr(va,"stability_score",lambda a:2.)
+    monkeypatch.setattr(va,"screen_scores",lambda a:(1.,-2.,.2))
+    monkeypatch.setattr(va,"joint_evidence",lambda f,a:(-2.,1.6,3.,4.,3.,-2.))
+    def read(i,secondary=4.4):
+        f=np.full((576,960,3),9,np.uint8)
+        f[371:374,:186]=20
+        f[454:457,:186]=20
+        for x in (31,40,49):
+            f[431:439,x:x+2]=157
+        f[53:80,412:466]=i*11
+        monkeypatch.setattr(va,"map_signature",lambda a:np.roll(mask,i,axis=1))
+        scene=Scene("field",frame=f,surface=f.copy(),life=1.,signals=("life_confirmed","tab_map_visible"),
+                    measured_hud=(21,428,90,442),field_review=(("field",3.5),secondary),
+                    inventory_closed=True,bars=((423,200,34),))
+        return observer.read(scene,"Map:9",.45*i,atlas=True)
+    assert all(sc.world_scope(read(i))[0]=="none"for i in range(1,5))
+    valid=read(5)
+    assert sc.world_scope(valid)[0]=="keyboard_motion"
+    choices=guided_options(valid,{"move_left":"","mouse_right":"Ice_Shot"})
+    assert len(choices)>1 and not any(op.point for op in choices)
+    assert sc.world_scope(read(6,.5))[0]=="none"
+    assert sc.world_scope(read(7))[0]=="none"
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
