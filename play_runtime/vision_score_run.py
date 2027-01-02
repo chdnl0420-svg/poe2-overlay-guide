@@ -1133,13 +1133,19 @@ class ScoreRun:
                 and previous.action.kind=="play" and any(k.startswith("move_") for k in previous.action.keys)):
             self._coverage_gain=self._coverage.measure(previous.zone,previous.walls,walls)
             if self._coverage_gain is not None and self._coverage_gain>0:
+                self._travel_result="new_position"
                 self.book.note_result(previous.zone,{"explore":self._coverage_gain})
                 return self._coverage_gain
-            if self._coverage.displaced:
-                self._revisiting=True
+            if self._coverage_gain==0.:
+                self._revisiting=self._coverage.displaced
                 if self._coverage.bypass:
+                    self._travel_result="detour"
                     return 0.
-                return -min(previous.action.duration,captured-self.ack_time)
+                self._travel_result=("oscillation" if self._coverage.oscillation else
+                                     "revisit" if self._revisiting else "stationary")
+                self._travel_cost=min(previous.action.duration,captured-self.ack_time)
+                return -self._travel_cost
+            self._travel_result="unregistered"
             score=min(0.,score)
         if self._walk_repeated(previous.zone,before,after):
             self._revisiting=True
@@ -1286,6 +1292,8 @@ class ScoreRun:
         self._awaiting_result = None
         choices = guided_options(scene, controls, atlas_bound=atlas_bound)
         self._coverage_gain=None
+        self._travel_result=""
+        self._travel_cost=0.
         walls=None
         if (scene.screen=="field" and zone and atlas and len(choices)>1 and not scene.bars
                 and not scene.boss_point and scene.inventory_closed and "life_confirmed" in scene.signals
@@ -1492,6 +1500,8 @@ class ScoreRun:
                 bars_after=scene.bars,
                 revisiting=self._revisiting,
                 coverage_gain=self._coverage_gain,
+                travel_result=self._travel_result,
+                travel_cost=round(self._travel_cost,4),
                 wall_detour=self._coverage_gain==0. and self._coverage.bypass,
                 deaths_delta=deaths_n,
                 panel_evidence=panel_evidence,

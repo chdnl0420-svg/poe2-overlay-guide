@@ -477,6 +477,7 @@ def test_real_displacement_changes_credit_not_the_offered_directions(tmp_path,mo
         b=step(3.,10)
         assert a.offered==b.offered
         assert run.last_rewards["reward_net"]>0 and zone in run.book.explored_maps
+        assert run._travel_result=="new_position" and run._travel_cost==0.
         assert run.policy.replay[-1][2]>0
         run.reward_net.predict=lambda *args:(3.,.1,np.zeros(64,np.float32))
         from play_runtime import vision_io_core
@@ -484,11 +485,18 @@ def test_real_displacement_changes_credit_not_the_offered_directions(tmp_path,mo
         monkeypatch.setattr(run,"_walk_repeated",lambda *args:False)
         step(5.,0,False)
         assert run.last_rewards["reward_net"]==pytest.approx(-min(b.action.duration,1.99))
+        assert run._travel_result=="revisit"
         assert run._revisiting
         assert run.policy.replay[-1][2]==pytest.approx(run.last_rewards["reward_net"])
         total=run.totals.copy()
         step(7.,35,False)
         assert run.totals==total
+        run.reward_net.predict=lambda *args:(-2.,.1,np.zeros(64,np.float32))
+        still=step(9.,0)
+        step(11.,0,False)
+        assert not run._revisiting
+        assert run.last_rewards["reward_net"]==pytest.approx(-still.action.duration)
+        assert run._travel_result=="stationary"
     finally:
         run.close()
 
