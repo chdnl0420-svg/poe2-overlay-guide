@@ -205,10 +205,10 @@ class FieldObserver:
         agreement=unanimous and clear
         confirmed=False
         strength=0.
-        if not agreement and all(x is not None and np.isfinite(x) for x in (*scores,*full)):
+        if all(x is not None and np.isfinite(x) for x in (*scores,*full)):
             votes=joint_evidence(normalized,world)
             if len(votes)==6 and np.isfinite(votes).all():
-                confirmed=min(votes)>=MIN_FIELD_LOGIT
+                confirmed=not agreement and min(votes)>=MIN_FIELD_LOGIT
                 if min((*scores,*votes))>0.:
                     strength=min(*scores,*votes[3:],MIN_FIELD_LOGIT)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
@@ -230,8 +230,9 @@ class FieldObserver:
                 distinct=recent and changed_at==stamp
                 consistent=(distinct and score>=MIN_FIELD_LOGIT and last.confidence>=MIN_FIELD_LOGIT)
                 paired=consistent and confirmed and other
-                if (recent and strength and confirmed==other and last.support
-                        and 0.<stamp-last.support[-1][0]<=1.5):
+                if (recent and strength and last.support
+                        and 0.<stamp-last.support[-1][0]<=1.5
+                        and (strength>=MIN_FIELD_LOGIT)==(last.support[-1][3]>=MIN_FIELD_LOGIT)):
                     support=tuple(row for row in last.support if 0.<stamp-row[0]<=3.)
             if strength and changed_at==stamp and not any(interior==item[1] or visual==item[2] for item in support):
                 support+=((stamp,interior,visual,strength),)

@@ -4439,6 +4439,14 @@ def _input_check_evidence(choice,screen,scene,bound,captured,now,stage):
     return dict(stage=stage,reason=reason,age_ms=round(age*1000),bars=len(scene.bars) if scene else 0)
 
 
+def _hold_rejection(choice,screen,scene,controls,captured,checked,released,present):
+    evidence=_input_check_evidence(choice,screen,scene,controls,captured,checked,"hold")
+    evidence["release_ms"]=round(1000*(released-checked))
+    if present:
+        evidence["reason"]="target_changed"
+    return evidence
+
+
 def _guided_key(choice, bindings):
     if choice.kind == "panel" and choice.label == "open_tab_map":
         return "tab" if bindings.get(9) == choice.label else None
@@ -5883,12 +5891,13 @@ def _play(
                         from .vision_score_scene import guided_action_present
                         current_scene = observation(True)
                         controls=available_controls(choice.keys)
-                        if (not guided_action_present(choice, selected.screen, current_scene, controls)
-                                or not score_run.same_selection(selected,current_scene)):
+                        present=guided_action_present(choice,selected.screen,current_scene,controls)
+                        if not present or not score_run.same_selection(selected,current_scene):
+                            checked_at=time.monotonic()
                             release_held_inputs()
                             if selected.screen=="field":
-                                checks=_input_check_evidence(choice,selected.screen,current_scene,controls,after,
-                                                             time.monotonic(),"hold")
+                                checks=_hold_rejection(choice,selected.screen,current_scene,controls,after,
+                                                       checked_at,time.monotonic(),present)
                             score_run.hold_failed(after, zone_id, "choice_no_longer_available",checks=checks)
                             diag.record_drop("choice_no_longer_available")
                             return

@@ -1796,6 +1796,43 @@ def test_repeated_frames_do_not_extend_motion_observation_deadline(monkeypatch):
     assert at(3.9,107)=="keyboard_motion"
 
 
+def test_movement_observations_continue_through_pointer_confidence_changes(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    observer=access.FieldObserver()
+    quality=[8.]
+    monkeypatch.setattr(observer,"score",lambda a:7.)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(quality[0],)*3)
+    monkeypatch.setattr(access,"context_score",lambda a:6.)
+    monkeypatch.setattr(access,"stability_score",lambda a:7.)
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(2.,1.,2.,4.,4.,4.))
+    def view(i):
+        f=np.full((576,960,3),56,np.uint8)
+        f[91:122,340:374]=50+i*11
+        current=Scene("field",frame=f,surface=f,inventory_closed=True,life=1.,signals=("life_confirmed","tab_map_visible"))
+        return observer.read(current,"current",i*.4,atlas=True)
+    assert sc.world_scope(view(1))[0]=="normal"
+    quality[0]=1.
+    assert sc.world_scope(view(2))[0]=="keyboard_motion"
+    quality[0]=8.
+    assert sc.world_scope(view(3))[0]=="normal"
+    quality[0]=1.
+    assert sc.world_scope(view(4))[0]=="keyboard_motion"
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(2.,1.,-2.,5.,5.,5.))
+    assert sc.world_scope(view(5))[0]=="none"
+
+
+def test_hold_rejection_keeps_the_actual_cause_separate_from_release_latency():
+    from play_runtime.vision_session import _hold_rejection
+    action=Option("play",("move_left",))
+    field=Scene("field",inventory_closed=True)
+    details=_hold_rejection(action,"field",field,{"move_left":""},1.,1.22,1.46,True)
+    assert details["reason"]=="target_changed" and details["release_ms"]==240
+    assert details["age_ms"]==220
+    blocked=Scene("field",inventory_closed=False)
+    details=_hold_rejection(action,"field",blocked,{"move_left":""},1.,1.29,1.53,False)
+    assert details["reason"]=="inventory" and details["release_ms"]==240
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
