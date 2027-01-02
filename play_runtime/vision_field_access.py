@@ -288,24 +288,51 @@ def update_motion_history(previous,stamp,interior,visual,strength,required,chang
     return history,len(history)>=required
 
 
+@lru_cache(maxsize=1)
+def _review_calibration():
+    try:
+        blob=Path(__file__).with_name("scene_calibration.npz").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(blob).hexdigest()!="76a4a8bdf9781ae5d853aac9fac7ac83f409ae7cba7f6dba8afb72193a387ff5":
+        return None
+    with np.load(io.BytesIO(blob),allow_pickle=False) as params:
+        return params["weights"]
+
+
+def reviewed_field(geometry,regional,joint,primary,margin,details):
+    if (not primary or primary[0]!="field" or not primary[1]>0 or margin is None
+            or not margin>=MIN_FIELD_LOGIT or min(*regional,*joint[3:])<=0.):
+        return False
+    weights=_review_calibration()
+    layout=layout_score(geometry)
+    if weights is None or layout is None or not layout>0.:
+        return False
+    confidence=float(weights@np.array((primary[1],margin,layout,(min(regional)+min(joint[3:]))/2.,1.)))
+    if not np.isfinite(confidence):
+        return False
+    details.update(layout_logit=round(layout,3),review_confidence=round(confidence,3))
+    return confidence>=MIN_FIELD_LOGIT
+
+
 def _review_text(scene,primary,details):
     from .vision_score_scene import _cover_reason
     rect=scene.measured_hud
-    if not rect or primary is None or primary[0]!="field" or not primary[1]>=MIN_FIELD_LOGIT:
-        return False
+    if not rect or primary is None or primary[0]!="field" or not primary[1]>0.:
+        return None
     margin=scene.field_review[1] if scene.field_review else focus_margin(scene.surface,rect)
     details["region_margin"]=round(margin,3) if margin is not None else None
     if margin is None or not margin>=MIN_FIELD_LOGIT:
-        return False
+        return None
     x,y,right,bottom=rect
     def located(row):
         glyphs=row.get("glyphs")
         return bool(glyphs) and all(x<=u<right and y<=v<bottom for u,v in glyphs)
     if not located(details):
-        return False
+        return None
     second={}
     reason=_cover_reason(scene.surface,True,second)
-    return not reason or reason=="panel_text" and located(second)
+    return margin if not reason or reason=="panel_text" and located(second) else None
 
 
 class FieldObserver:
@@ -339,7 +366,8 @@ class FieldObserver:
             return scene
         review=reason=="panel_text"
         if review:
-            if not _review_text(scene,primary,details):
+            margin=_review_text(scene,primary,details)
+            if margin is None:
                 return replace(scene,field_evidence=FieldEvidence(_signature(scene),0.,False,reason,tuple(details.items())))
             details["review_box"]=scene.measured_hud
             reason="context_uncertain"
@@ -372,7 +400,9 @@ class FieldObserver:
                 strength,required=movement_reading(full,scores,votes,details)
                 if required and strength<MIN_FIELD_LOGIT:
                     required+=1
-                if (not reason or review) and registered_view(geometry,full,scores,votes,details):
+                trusted=(reviewed_field(geometry,scores,votes,primary,margin,details) if review else
+                         not reason and registered_view(geometry,full,scores,votes,details))
+                if trusted:
                     chart=map_signature(scene.surface)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
                 score=max(score,min(votes))

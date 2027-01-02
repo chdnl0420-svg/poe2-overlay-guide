@@ -2135,6 +2135,31 @@ def test_field_capture_reviews_the_scene_and_the_region_before_every_control(tmp
         run.close()
 
 
+def test_scene_review_uses_calibrated_confidence_only_after_independent_consent(monkeypatch):
+    from play_runtime import vision_field_access as va
+    frame=np.zeros((96,160,11),np.uint8)
+    outline=[1.85]
+    monkeypatch.setattr(va,"layout_score",lambda a:outline[0])
+    details={}
+    approval=lambda a,b,field,group:va.reviewed_field(frame,field,group,("field",a),b,details)
+    regional=(6.,5.,4.)
+    joint=(2.,3.,5.,3.,6.,7.)
+    assert approval(2.2,4.8,regional,joint)
+    assert details["review_confidence"]>=va.MIN_FIELD_LOGIT
+    assert not approval(2.2,.1,regional,joint)
+    assert not approval(-1.,5.,regional,joint)
+    assert not approval(5.,5.,(-.1,4.,6.),joint)
+    assert not approval(2.2,4.8,regional,(-2.,3.,6.,4.,-.5,6.))
+    assert not va.reviewed_field(frame,regional,joint,("inventory",5.),6.,details)
+    outline[0]=-.6
+    assert not approval(6.,5.,regional,joint)
+    outline[0]=.01
+    assert not approval(.04,3.,(.1,.1,.1),(.1,)*6)
+    outline[0]=6.
+    monkeypatch.setattr(va,"_review_calibration",lambda:None)
+    assert not approval(6.,5.,regional,joint)
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
