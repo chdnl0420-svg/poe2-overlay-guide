@@ -164,6 +164,29 @@ def consensus(scores):
     return min(sorted(scores)[1],sum(scores)/3.), min(scores)>=MIN_FIELD_LOGIT
 
 
+def movement_reading(full,regional,joint):
+    screens=(full,joint[:3])
+    if any(sorted(view)[1]<=0. for view in screens) or sum(map(sum,screens))<=0.:
+        return 0.,0
+    support=min((*regional,*joint[3:],MIN_FIELD_LOGIT))
+    if support<=0.:
+        return 0.,0
+    return support,2 if min((*full,*joint[:3]))>0. else 3
+
+
+def update_motion_history(previous,stamp,interior,visual,strength,required,changed):
+    if not required:
+        return (),False
+    history=()
+    tier=(required,strength>=MIN_FIELD_LOGIT)
+    if previous and previous[-1][4]==tier and 0.<stamp-previous[-1][0]<=1.5:
+        history=tuple(item for item in previous if 0.<stamp-item[0]<=3.)
+    if not changed or any(interior==item[1] or visual==item[2] for item in history):
+        return history,False
+    history=(*history[-3:],(stamp,interior,visual,strength,tier))
+    return history,len(history)>=required and sum(item[3] for item in history)>=2*MIN_FIELD_LOGIT
+
+
 class FieldObserver:
     def __init__(self):
         self.previous=None
@@ -205,17 +228,18 @@ class FieldObserver:
         agreement=unanimous and clear
         confirmed=False
         strength=0.
+        required=0
         if all(x is not None and np.isfinite(x) for x in (*scores,*full)):
             votes=joint_evidence(normalized,world)
             if len(votes)==6 and np.isfinite(votes).all():
                 confirmed=not agreement and min(votes)>=MIN_FIELD_LOGIT
-                if min((*scores,*votes))>0.:
-                    strength=min(*scores,*votes[3:],MIN_FIELD_LOGIT)
+                strength,required=movement_reading(full,scores,votes)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
                 score=max(score,min(votes))
         signature=_signature(scene)
         consistent=False
         paired=False
+        motion=False
         support=()
         changed_at=stamp
         eligible=score>=MIN_FIELD_LOGIT or strength>0.
@@ -230,19 +254,15 @@ class FieldObserver:
                 distinct=recent and changed_at==stamp
                 consistent=(distinct and score>=MIN_FIELD_LOGIT and last.confidence>=MIN_FIELD_LOGIT)
                 paired=consistent and confirmed and other
-                if (recent and strength and last.support
-                        and 0.<stamp-last.support[-1][0]<=1.5
-                        and (strength>=MIN_FIELD_LOGIT)==(last.support[-1][3]>=MIN_FIELD_LOGIT)):
-                    support=tuple(row for row in last.support if 0.<stamp-row[0]<=3.)
-            if strength and changed_at==stamp and not any(interior==item[1] or visual==item[2] for item in support):
-                support+=((stamp,interior,visual,strength),)
-                support=support[-4:]
+                if recent:
+                    support=last.support
+            support,motion=update_motion_history(support,stamp,interior,visual,strength,required,changed_at==stamp)
         weight=sum(item[3] for item in support)
-        motion=bool(support and support[-1][0]==stamp and weight>=2*MIN_FIELD_LOGIT)
+        details["required_observations"]=required
         details["motion_observations"]=len(support)
         details["motion_support"]=round(weight,3)
         consistent=consistent or motion
-        if not (agreement or paired) and eligible:
+        if not (agreement or paired) and (score>=MIN_FIELD_LOGIT or motion):
             reason=reason or "context_uncertain"
         details["paired"]=paired
         details["motion_confirmed"]=motion

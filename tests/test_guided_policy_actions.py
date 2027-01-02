@@ -1833,6 +1833,55 @@ def test_hold_rejection_keeps_the_actual_cause_separate_from_release_latency():
     assert details["reason"]=="inventory" and details["release_ms"]==240
 
 
+def test_motion_state_requires_independent_consensus_in_both_full_and_both_regional_views(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    obs=access.FieldObserver()
+    votes=[(-2.,3.,4.),(-1.,4.,3.,4.,4.,4.)]
+    monkeypatch.setattr(obs,"score",lambda a:4.)
+    monkeypatch.setattr(access,"context_score",lambda a:5.)
+    monkeypatch.setattr(access,"stability_score",lambda a:6.)
+    monkeypatch.setattr(access,"screen_scores",lambda a:votes[0])
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:votes[1])
+    def read(i):
+        f=np.full((576,960,3),63,np.uint8)
+        f[119:168,146:210]=i*11
+        view=Scene("field",frame=f,surface=f,inventory_closed=True,life=.92,signals=("life_confirmed","tab_map_visible"),
+                   bars=((354,171,32),),targets=(Target("ring",(478,300)),))
+        return obs.read(view,"field",.43*i,atlas=True)
+    assert sc.world_scope(read(1))[0]=="none"
+    assert sc.world_scope(read(2))[0]=="none"
+    field=read(3)
+    assert sc.world_scope(field)[0]=="keyboard_motion"
+    choices=guided_options(field,{"move_left":"","move_right":"","mouse_right":"Ice_Shot","flask":""})
+    assert len(choices)>1 and all(not o.point and all(k.startswith("move_")for k in o.keys) for o in choices)
+    votes[0]=(-1.,-1.,5.)
+    assert sc.world_scope(read(4))[0]=="none"
+    votes[0]=(-2.,3.,4.)
+    assert sc.world_scope(read(5))[0]=="none"
+    votes[1]=(-18.,2.,2.,8.,8.,8.)
+    assert sc.world_scope(read(6))[0]=="none"
+
+
+def test_hud_only_change_cannot_bridge_mismatched_motion_readings(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    observer=access.FieldObserver()
+    monkeypatch.setattr(observer,"score",lambda a:7.)
+    monkeypatch.setattr(access,"screen_scores",lambda x:(2.,1.,1.))
+    monkeypatch.setattr(access,"context_score",lambda a:7.)
+    monkeypatch.setattr(access,"stability_score",lambda a:7.)
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:((-1. if f[-1,-1,0]>100 else 2.),1.,2.,5.,5.,5.))
+    def scope(slot,inside,hud):
+        f=np.full((576,960,3),68,np.uint8)
+        f[80:118,105:161]=inside
+        f[-40:,-40:]=hud
+        v=Scene("field",frame=f,surface=f,life=1.,inventory_closed=True,signals=("life_confirmed","tab_map_visible"))
+        return sc.world_scope(observer.read(v,"map",.3*slot,atlas=True))[0]
+    assert scope(1,33,20)=="none"
+    assert scope(2,33,170)=="none"
+    assert scope(3,140,20)=="none"
+    assert scope(4,180,20)=="keyboard_motion"
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
