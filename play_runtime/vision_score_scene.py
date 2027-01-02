@@ -56,6 +56,8 @@ class Scene:
     carried_tier: int | None = None
     surface: object = field(default=None,repr=False,compare=False)
     field_evidence: object = field(default=None,repr=False,compare=False)
+    measured_hud: tuple = ()
+    field_review: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -679,7 +681,7 @@ def options(scene, bound, *, click_durations=(.58, 2.2), right_edge=None):
 
 _WORLD_SCREENS = frozenset(("field", "town", "hideout"))
 PANEL_SCREENS = frozenset(_ALLOWED).difference(_WORLD_SCREENS,("death",))
-_BLOCKED_SIGNALS = frozenset(("chat_open", "pause_dismiss", "esc_pause", "unknown_panel"))
+_BLOCKED_SIGNALS = frozenset(("chat_open", "pause_dismiss", "esc_pause", "unknown_panel","review_denied"))
 _INTERACTIONS = {
     "hideout": {"device", "waypoint", "ring", "stash"},
     "town": {"waypoint", "ring", "hideout"},
@@ -2722,6 +2724,7 @@ class Reader:
         self.frontier_misses = 0
         self.last_life = None
         self.life_boxes=()
+        self.measured_hud=()
         self.life_flask_hud = LifeFlaskHud()
         self.supply_sample=self.supply_baseline=None
         self.return_label = ""
@@ -2771,6 +2774,7 @@ class Reader:
 
     def life_ratio(self, frame, estimate):
         self.life_boxes=()
+        self.measured_hud=()
         box=(15,425,110,452)
         rows = self.region(frame,box,4.)
         label = "".join("".join(row["text"].split()) for row in rows)
@@ -2788,6 +2792,13 @@ class Reader:
                         x,y=box[0]+row["x"],box[1]+row["y"]
                         measured.append((x,y,x+row["w"],y+row["h"]))
                 self.life_boxes=tuple(measured)
+                if len(rows)==len(measured)==1:
+                    x,y,x2,y2=measured[0]
+                    expected={f"생명력{sep}{current}/{total}" for sep in ("",":","：")
+                              for current in (str(value),f"{value:,}") for total in (str(maximum),f"{maximum:,}")}
+                    if (label in expected and not re.search(r"(?<=[0-9,])\s+(?=[0-9,])",rows[0]["text"])
+                            and box[0]<=x<x2<=box[2] and box[1]<=y<y2<=box[3]):
+                        self.measured_hud=measured[0]
                 return value/maximum
         if self.last_life and now - self.last_life[0] < 1.25:
             return self.last_life[1]
@@ -2809,6 +2820,7 @@ class Reader:
 
     def bind(self, frame, original, captured=None):
         self.life_boxes=()
+        self.measured_hud=()
         same_sample=(captured is not None and captured==self.captured
                      and frame is self.frame and original is self.original)
         continuous=captured is not None and self.captured is not None and 0<captured-self.captured<=.35
@@ -3253,13 +3265,14 @@ class Reader:
         signals = field.signals + (flask,) if flask else field.signals
         if self.last_life is not previous_life:
             signals += ("life_confirmed",)
+        hud=self.measured_hud if self.last_life is not previous_life else ()
         if verify_movement or (bars and scan is None):
             return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
-                         inventory_closed=not inv_open, bars=bars, cursor=cursor)
+                         inventory_closed=not inv_open,bars=bars,cursor=cursor,measured_hud=hud)
         points = scan.result() if scan else frontier_offsets(self.original) if atlas and frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=signals,
                      inventory_closed=not inv_open, offset=self.track_frontier(points),
-                     bars=bars, frontiers=points, cursor=cursor)
+                     bars=bars,frontiers=points,cursor=cursor,measured_hud=hud)
 
     def waypoint(self, frame, cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header

@@ -1093,6 +1093,8 @@ class ScoreRun:
             self._stock_reference=None
             return Scene("unknown")
         raw = native_frame if native_frame is not None else frame
+        from .vision_field_access import classify_screen,focus_margin
+        primary=classify_screen(frame) if kind in ("field","combat") else None
         self.reader.bind(frame, raw, captured)
         self.reader.desired_tier = self.book.desired_tier
         ref=self._stock_reference
@@ -1134,6 +1136,13 @@ class ScoreRun:
         if (observed.screen=="field" and observed.inventory_closed and "life_confirmed" in observed.signals
                 and raw.shape[0]>576 and raw.shape[1]>960):
             surface=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
+        if observed.screen=="field":
+            area=observed.measured_hud or (15,425,110,452)
+            secondary=focus_margin(surface if surface is not None else frame,area)
+            approved=bool(primary and primary[0]=="field" and primary[1]>0.
+                          and secondary is not None and secondary>0.)
+            observed=replace(observed,field_review=(primary,secondary),
+                             signals=observed.signals if approved else observed.signals+("review_denied",))
         return replace(observed, frame=frame, surface=surface, cursor=cursor if observed.screen=="hideout" else observed.cursor,
                        inventory_left=inventory_boundary(raw.shape[1], raw.shape[0]),
                        transfer_points=self.reader.transfer_permits(observed, cursor))
@@ -1372,6 +1381,13 @@ class ScoreRun:
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)
             panel_checks["verified_item"]=bool(scene.verified_stock)
+        if scene.field_review:
+            primary,secondary=scene.field_review
+            panel_checks=dict(panel_checks or {},scene_prediction=primary[0] if primary else "unknown",
+                              scene_margin=round(primary[1],3) if primary else None,
+                              region_margin=round(secondary,3) if secondary is not None else None)
+            if "review_denied" in scene.signals:
+                panel_checks.update(scope="none",input_block="review_denied")
         if self._stock_checks:
             panel_checks=dict(panel_checks or {},**self._stock_checks)
         landmarks = tuple((o.label,*o.point) for o in choices if o.kind=="click" and o.label in PANELS)

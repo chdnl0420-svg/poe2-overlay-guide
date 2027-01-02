@@ -39,7 +39,7 @@ def observe_image(frame):
     return np.concatenate([color,signals*3],axis=2).astype(np.uint8)
 
 
-def scene_score(inputs,weights):
+def _outputs(inputs,weights):
     x=inputs.astype(np.float32)/64.-.5
     for i in range(4):
         w,b=weights[i]
@@ -50,12 +50,55 @@ def scene_score(inputs,weights):
         x=np.maximum(x+b,0).reshape(*patches.shape[:2],-1)
     z=np.concatenate((x.max((0,1)),x.mean((0,1))))
     w,b=weights[4]
-    return float((z@w+b)[0])
+    return z@w+b
+
+
+def scene_score(inputs,weights):
+    return float(_outputs(inputs,weights)[0])
+
+
+SCREEN_CLASSES=("field","inventory","stash","waypoint","skill","loading","hub","overlay")
+
+
+@lru_cache(maxsize=2)
+def _review_weights(group):
+    args={"screen":("scene_reader.npz","04cab6dd5c928cfed6814d7a2667d160369fd3f47d7992e5157133e9ed26502d"),
+          "region":("region_reviewer.npz","1766a2440c0335c9bf551de996b22410418e364681efc51877e5f0bd2768a283")}
+    return _weights(*args[group])
+
+
+def classify_screen(frame):
+    weights=_review_weights("screen")
+    if weights is None or frame is None or frame.shape!=(576,960,3):
+        return None
+    rgb=cv2.resize(frame,(160,96),interpolation=cv2.INTER_AREA)
+    light=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    edge=cv2.morphologyEx(light,cv2.MORPH_GRADIENT,np.ones((3,3),np.uint8))
+    local=cv2.resize(edge,(160,96),interpolation=cv2.INTER_AREA)
+    logits=_outputs(np.dstack((rgb,local)),weights)
+    if not np.isfinite(logits).all():
+        return None
+    index=int(logits.argmax())
+    return SCREEN_CLASSES[index],float(logits[index]-np.delete(logits,index).max())
+
+
+def focus_margin(frame,rect):
+    weights=_review_weights("region")
+    if weights is None or frame is None or frame.shape!=(576,960,3) or len(rect)!=4:
+        return None
+    x1,y1,x2,y2=rect
+    if not (0<=x1<x2<=960 and 0<=y1<y2<=576):
+        return None
+    w=x2-x1
+    u,v=(x1+x2)//2,(y1+y2)//2
+    patch=frame[max(0,v-w):min(frame.shape[0],v+w),max(0,u-2*w):min(frame.shape[1],u+2*w)]
+    logits=_outputs(cv2.resize(patch,(128,80),interpolation=cv2.INTER_AREA),weights)
+    return float(logits[1]-logits[0]) if np.isfinite(logits).all() else None
 
 
 def _signature(scene):
     digest=hashlib.sha256()
-    digest.update(repr((scene.screen,scene.inventory_closed,scene.life,scene.signals)).encode())
+    digest.update(repr((scene.screen,scene.inventory_closed,scene.life,scene.signals,scene.measured_hud,scene.field_review)).encode())
     for a in (scene.frame,scene.surface):
         digest.update(repr((a.shape,a.dtype.str)).encode())
         digest.update(np.ascontiguousarray(a))
@@ -245,6 +288,26 @@ def update_motion_history(previous,stamp,interior,visual,strength,required,chang
     return history,len(history)>=required
 
 
+def _review_text(scene,primary,details):
+    from .vision_score_scene import _cover_reason
+    rect=scene.measured_hud
+    if not rect or primary is None or primary[0]!="field" or not primary[1]>=MIN_FIELD_LOGIT:
+        return False
+    margin=scene.field_review[1] if scene.field_review else focus_margin(scene.surface,rect)
+    details["region_margin"]=round(margin,3) if margin is not None else None
+    if margin is None or not margin>=MIN_FIELD_LOGIT:
+        return False
+    x,y,right,bottom=rect
+    def located(row):
+        glyphs=row.get("glyphs")
+        return bool(glyphs) and all(x<=u<right and y<=v<bottom for u,v in glyphs)
+    if not located(details):
+        return False
+    second={}
+    reason=_cover_reason(scene.surface,True,second)
+    return not reason or reason=="panel_text" and located(second)
+
+
 class FieldObserver:
     def __init__(self):
         self.previous=None
@@ -267,9 +330,20 @@ class FieldObserver:
         if previous is not None and previous[0]==zone and previous[1]==stamp and previous[5].matches(scene):
             self.previous=previous
             return replace(scene,field_evidence=previous[5])
+        primary=scene.field_review[0] if scene.field_review else classify_screen(scene.frame)
         details={}
         reason=world_input_block(scene,details)
-        if _confirmation_visible(scene.frame) or (reason and reason not in WEAK_GEOMETRY):
+        if primary is not None:
+            details.update(scene_prediction=primary[0],scene_margin=round(primary[1],3))
+        if _confirmation_visible(scene.frame):
+            return scene
+        review=reason=="panel_text"
+        if review:
+            if not _review_text(scene,primary,details):
+                return replace(scene,field_evidence=FieldEvidence(_signature(scene),0.,False,reason,tuple(details.items())))
+            details["review_box"]=scene.measured_hud
+            reason="context_uncertain"
+        elif reason and reason not in WEAK_GEOMETRY:
             return scene
         from .vision_policy_evidence import _jpeg_bytes
         encoded=np.frombuffer(_jpeg_bytes(scene.surface),np.uint8)
@@ -289,6 +363,7 @@ class FieldObserver:
         required=0
         chart=None
         matched=()
+        registered=False
         if all(x is not None and np.isfinite(x) for x in (*scores,*full)):
             geometry=oriented(normalized)
             votes=joint_evidence(geometry,world)
@@ -297,7 +372,7 @@ class FieldObserver:
                 strength,required=movement_reading(full,scores,votes,details)
                 if required and strength<MIN_FIELD_LOGIT:
                     required+=1
-                if not reason and registered_view(geometry,full,scores,votes,details):
+                if (not reason or review) and registered_view(geometry,full,scores,votes,details):
                     chart=map_signature(scene.surface)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
                 score=max(score,min(votes))
@@ -319,7 +394,7 @@ class FieldObserver:
                 distinct=recent and changed_at==stamp
                 consistent=(distinct and score>=MIN_FIELD_LOGIT and last.confidence>=MIN_FIELD_LOGIT)
                 paired=consistent and confirmed and other
-                if recent:
+                if recent and dict(last.details).get("review_box")==details.get("review_box"):
                     support=last.support
                     if chart is not None and prior_chart is not None and registration(prior_chart,chart) is not None:
                         matched=series
@@ -337,6 +412,11 @@ class FieldObserver:
         details["motion_observations"]=len(support)
         details["motion_support"]=round(weight,3)
         consistent=consistent or motion
+        if review:
+            consistent=motion=registered
+            confirmed=paired=False
+            support=()
+            score=0.
         if not (agreement or paired) and (score>=MIN_FIELD_LOGIT or motion):
             reason=reason or "context_uncertain"
         details["paired"]=paired

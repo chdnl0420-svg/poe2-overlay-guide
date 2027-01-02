@@ -4428,6 +4428,8 @@ def _input_check_evidence(choice,screen,scene,bound,captured,now,stage,*,check_a
         reason="stale"
     elif scene is None or scene.screen!=screen:
         reason="scene"
+    elif "review_denied" in scene.signals:
+        reason="review_denied"
     elif _confirmation_visible(scene.frame):
         reason="confirmation"
     elif set(scene.signals).intersection(("chat_open","esc_pause","unknown_panel","pause_dismiss")):

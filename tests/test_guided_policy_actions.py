@@ -2052,6 +2052,89 @@ def test_life_measurement_boxes_do_not_survive_a_new_capture(monkeypatch):
         r.close()
 
 
+def test_two_model_review_is_time_bound_motion_only_and_needs_both_checks(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    from dataclasses import replace
+    obs=access.FieldObserver()
+    mask=(np.random.default_rng(12).random((219,320))>.97).astype(np.uint8)
+    monkeypatch.setattr(obs,"score",lambda a:7.)
+    monkeypatch.setattr(access,"context_score",lambda a:7.)
+    monkeypatch.setattr(access,"stability_score",lambda a:7.)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(7.,)*3)
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(7.,)*6)
+    monkeypatch.setattr(access,"layout_score",lambda a:7.)
+    first=["field",6.]
+    second=[6.]
+    monkeypatch.setattr(access,"classify_screen",lambda a:tuple(first))
+    monkeypatch.setattr(access,"focus_margin",lambda a,r:second[0])
+    def read(i,stamp=None):
+        f=np.full((576,960,3),9,np.uint8)
+        f[371:374,:186]=20
+        f[454:457,:186]=20
+        for x in (31,40,49):f[431:439,x:x+2]=157
+        f[52:96,422:471]=i*9
+        monkeypatch.setattr(access,"map_signature",lambda a:np.roll(mask,i,axis=1))
+        view=Scene("field",frame=f,surface=f.copy(),inventory_closed=True,life=1.,
+                   signals=("life_confirmed","tab_map_visible"),measured_hud=(22,426,85,444),
+                   bars=((428,233,32),),targets=(Target("ring",(200,233)),))
+        return obs.read(view,"Map:1",i*.42 if stamp is None else stamp,atlas=True)
+    assert all(sc.world_scope(read(i))[0]=="none" for i in range(1,5))
+    valid=read(5)
+    assert sc.world_scope(valid)[0]=="keyboard_motion"
+    assert sc.world_scope(replace(valid,measured_hud=()))[0]=="none"
+    choices=guided_options(valid,{"move_left":"","mouse_right":"Ice_Shot","flask":""})
+    assert len(choices)>1 and all(not o.point and all(k.startswith("move_")for k in o.keys)for o in choices)
+    second[0]=-5.
+    assert sc.world_scope(read(6))[0]=="none"
+    second[0]=7.
+    assert sc.world_scope(read(7))[0]=="none"
+    first[0]="inventory"
+    assert all(sc.world_scope(read(i))[0]=="none"for i in range(8,15))
+    first[0]="field"
+    assert all(sc.world_scope(read(i))[0]=="none"for i in range(15,19))
+    assert sc.world_scope(read(19,15.))[0]=="none"
+
+
+def test_screen_review_bundle_is_present_and_refuses_missing_or_invalid_data(monkeypatch):
+    from play_runtime import vision_field_access as access
+    view=np.zeros((576,960,3),np.uint8)
+    assert access.classify_screen(view) is not None
+    assert access.focus_margin(view,(20,430,95,444)) is not None
+    assert access.focus_margin(view,(-2,30,92,40)) is None
+    monkeypatch.setattr(access,"_review_weights",lambda group:None)
+    assert access.focus_margin(view,(20,430,95,445)) is None
+    assert access.classify_screen(view) is None
+
+
+def test_field_capture_reviews_the_scene_and_the_region_before_every_control(tmp_path,monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    from play_runtime.vision_score_run import ScoreRun
+    run=ScoreRun(tmp_path)
+    frame=np.full((576,960,3),44,np.uint8)
+    native=np.full((1152,1920,3),44,np.uint8)
+    observed=Scene('field',life=1.,inventory_closed=True,signals=("life_confirmed","tab_map_visible"),
+                   measured_hud=(20,435,97,445))
+    monkeypatch.setattr(run.reader,"read",lambda *args,**kw:observed)
+    monkeypatch.setattr("play_runtime.demo_recording._panel_hud",lambda f:True)
+    calls=[]
+    result=[("field",6.),6.]
+    monkeypatch.setattr(access,"classify_screen",lambda a:calls.append("screen") or result[0])
+    monkeypatch.setattr(access,"focus_margin",lambda a,r:calls.append("local") or result[1])
+    try:
+        def take(t):
+            return run.observe_choices(frame,"combat","MapA:3",(1,1),True,t,native,verify_movement=True)
+        assert len(guided_options(take(1.),{"move_left":""}))>1
+        result[0]=("inventory",7.)
+        assert guided_options(take(2.),{"move_left":""})==[Option("wait")]
+        result[:]=[("field",5.),-5.]
+        assert guided_options(take(3.),{"move_left":""})==[Option("wait")]
+        result[:]=[None,5.]
+        assert guided_options(take(4.),{"move_left":""})==[Option("wait")]
+        assert calls==["screen","local"]*4
+    finally:
+        run.close()
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
