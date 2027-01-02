@@ -194,6 +194,7 @@ class Offer:
     tier_choice: int | None = None
     walls: object = None
     rejudged: bool = False
+    travel_estimate: dict | None = None
 
 
 def _fallback_encode_96(frame):
@@ -335,6 +336,8 @@ class ScoreRun:
         self._walk_context=None
         self._walk_views=deque(maxlen=128)
         self._coverage=MapCoverage(folder)
+        from .vision_spatial import TravelCritic
+        self._travel_critic=TravelCritic.calibrated() if self._travel_memory else None
         from .vision_field_access import FieldObserver
         self.field_observer=FieldObserver()
         self._prev_zone_tick_at = 0.0
@@ -1541,6 +1544,7 @@ class ScoreRun:
                 coverage_gain=self._coverage_gain,
                 frontier_progress=self._coverage.frontier if self._coverage_gain is not None else None,
                 travel_result=self._travel_result,
+                map_displacement=self._coverage.displacement if self._coverage_gain is not None else None,
                 travel_cost=round(self._travel_cost,4),
                 wall_detour=self._coverage_gain==0. and self._coverage.bypass,
                 deaths_delta=deaths_n,
@@ -1571,20 +1575,31 @@ class ScoreRun:
             return None
         self._aim_draw=(copy.deepcopy(self.policy.rng) if scene.screen=="field" and len(scene.bars)==1
                         and hasattr(self.policy,"rng") else None)
+        travel=None
         if getattr(self.policy,"choice_head",None) is not None:
             if zone and self._feedback_zone!=zone:
                 if self._feedback_zone:
                     self.policy.begin_area()
                 if self._travel_memory:
                     history=self._travel_memory.recall(zone)
+                    self._travel_memory.restore_motion(zone,self._travel_critic)
                     self.policy.observations.extend(history)
                     self.journal.append(dict(event="travel_memory",session=self.session,
                                              instance=zone,restored=len(history),t=time.time()))
                 self._feedback_zone=zone
-            index = self.policy.choose(state, vectors, labels=[item.label for item in choices])
+            if self._travel_critic and walls is not None:
+                travel=self._travel_critic.evaluate(self._coverage,zone,walls,choices)
+            index = self.policy.choose(state,vectors,labels=[item.label for item in choices],
+                                       **({"travel":travel} if travel is not None else {}))
         else:
             index = self.policy.choose(state, vectors)
         action = choices[index]
+        estimate=None
+        if travel is not None and index in travel.indices:
+            i=travel.indices.index(index)
+            estimate=dict(samples=travel.samples,delta=travel.displacements[i].round(2).tolist(),
+                          value=round(float(travel.values[i]),4),alternatives=len(travel.indices),
+                          best=round(float(travel.values.max()),4))
         skill = controls.get(action.keys[-1], "") if isinstance(controls, dict) and action.keys else ""
         frame_copy = frame.copy() if (isinstance(frame, np.ndarray) and frame.ndim == 3) else None
         predecessor = self._prev_frame
@@ -1627,6 +1642,7 @@ class ScoreRun:
             landmarks,
             transfer_points=tuple(scene.transfer_points),
             walls=walls,
+            travel_estimate=estimate,
             panel_checks=panel_checks,
             stock_reference=StockIdentity.observe(scene,native_frame,action,zone,captured,self.book.desired_tier,self.reader),
             tier_choice=next((t for p,t in scene.tier_tabs if p==action.point and action.kind=="click"
@@ -1771,6 +1787,7 @@ class ScoreRun:
             labels=offer.targets,
             signals=offer.signals,
             panel_checks=offer.panel_checks,
+            travel_estimate=offer.travel_estimate,
             probability=round(offer.probability, 6),
             life=round(offer.life, 4),
             mana=round(offer.mana, 4),
@@ -1787,6 +1804,9 @@ class ScoreRun:
                 and timing.get("travel_result")in ("new_position","frontier_progress","revisit","oscillation","stationary","detour")
                 and offer.action.keys and all(k.startswith("move_") for k in offer.action.keys)):
             self._travel_memory.append(record,offer.state,offer.vector)
+            if timing.get("map_displacement") is not None:
+                self._travel_critic.record(offer.zone,offer.action,timing["map_displacement"],
+                                           timing["travel_result"],rewards["reward_net"])
         self.journal.append(record)
 
     def snapshot(self):

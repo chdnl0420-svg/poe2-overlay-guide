@@ -566,7 +566,7 @@ class ScorePolicy:
         self.choice_anchor = self.weights.copy()
         self._saved_updates = -1
 
-    def choice_distribution(self, state, actions, labels):
+    def choice_distribution(self, state, actions, labels, *, travel=None):
         if self.choice_head is None or not self.choice_head.tracks(state):
             return self.probabilities(state, actions)
         m = _matrix(actions, self.action_dim)
@@ -579,7 +579,7 @@ class ScorePolicy:
             scale=self.choice_head.scale
         else:
             base=self.probabilities(state,actions)
-            if not self.observations:
+            if not self.observations and travel is None:
                 return base
             if len(labels)!=len(m):
                 raise ValueError("missing online labels")
@@ -590,6 +590,8 @@ class ScorePolicy:
             score+=scale*(q.max()-origin)-score.max()
         if self.observations:
             self.choice_head.condition(score,state,m,labels,self.observations,scale)
+        if travel is not None:
+            travel.condition(score,1./.24)
         probabilities = np.exp(score - score.max())
         return probabilities / probabilities.sum()
 
@@ -629,10 +631,10 @@ class ScorePolicy:
             probabilities = .96 * learned + .04 * explore_w / explore_w.sum()
         return probabilities / probabilities.sum(dtype=np.float64)
 
-    def choose(self, state, actions, advantage=None, context_weight=0., *, labels=None):
+    def choose(self, state, actions, advantage=None, context_weight=0., *, labels=None, travel=None):
         if labels is None and self.choice_head is not None and self.choice_head.tracks(state):
             raise ValueError("observed choice labels required")
-        p = (self.choice_distribution(state, actions, labels) if labels is not None else
+        p = (self.choice_distribution(state, actions, labels, travel=travel) if labels is not None else
              self.probabilities(state, actions, advantage, context_weight))
         index=int(self.rng.choice(len(p),p=p))
         self.chosen_probability=float(p[index])

@@ -123,6 +123,7 @@ class MapCoverage:
         self.displaced=False
         self.bypass=False
         self.frontier=0.
+        self.displacement=None
 
     @staticmethod
     def detour(before,after,approach,delta):
@@ -181,6 +182,7 @@ class MapCoverage:
 
     def measure(self,zone,before,after):
         last,self._last=self._last,None
+        self.displacement=None
         self.oscillation=self.displaced=self.bypass=False
         self.frontier=0.
         fog=current=None
@@ -194,6 +196,7 @@ class MapCoverage:
         if delta is None or math.hypot(*delta)>min(before.shape):
             return None
         if math.hypot(*delta)<16:
+            self.displacement=delta
             return 0.
         if self.folder is not None and zone not in self.maps and zone not in self.invalid:
             self._restore(zone)
@@ -219,6 +222,7 @@ class MapCoverage:
                 self.frontier=frontier_gain(before,fog,after,current,here,there,seen)
             seen.add(there)
             self.displaced=True
+            self.displacement=delta
             reversed_step=bool(last and last[0]==zone and last[1] is before
                                and math.dist(last[2],there)<16 and math.dist(last[3],here)<16)
             self.oscillation=reversed_step and last[4]

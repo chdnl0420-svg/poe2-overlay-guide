@@ -93,6 +93,7 @@ class TravelMemory:
         self.model=model
         self.samples={}
         self.confirmed={}
+        self.motion={}
         if not self.path.is_file():
             return
         try:
@@ -113,6 +114,7 @@ class TravelMemory:
         except (OSError,EOFError,KeyError,TypeError,ValueError,zipfile.BadZipFile):
             self.samples.clear()
             self.confirmed.clear()
+            self.motion.clear()
 
     def _id(self,row,x,a):
         data={k:v for k,v in row.items() if k not in ("travel_sample","journal_row_id")}
@@ -144,6 +146,10 @@ class TravelMemory:
             reward=result["scores"]["reward_net"]
             self.samples[ident]=x,a
             self.confirmed[ident]=result["instance"],reward
+            displacement=result.get("map_displacement")
+            if (isinstance(displacement,list) and len(displacement)==2
+                    and all(type(v) is int and -219<=v<=219 for v in displacement)):
+                self.motion[ident]=result["action"],result["duration"],displacement,result["travel_result"]
         self.samples=dict(reversed(self.samples.items()))
 
     def append(self,row,x,a):
@@ -157,6 +163,14 @@ class TravelMemory:
     def recall(self,zone):
         return [(x,a,"",self.confirmed[i][1],False) for i,(x,a) in self.samples.items()
                 if i in self.confirmed and self.confirmed[i][0]==zone]
+
+    def restore_motion(self,zone,model):
+        from .vision_score_scene import Option
+        model.begin(zone)
+        for i in self.samples:
+            if i in self.motion and self.confirmed[i][0]==zone:
+                action,t,delta,outcome=self.motion[i]
+                model.record(zone,Option("play",tuple(action.split("+")),duration=t),delta,outcome,self.confirmed[i][1])
 
     def save(self):
         if self.samples:

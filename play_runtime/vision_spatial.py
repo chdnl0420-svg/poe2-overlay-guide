@@ -1,0 +1,174 @@
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import io
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .vision_survey import registration
+
+
+@dataclass(frozen=True)
+class TravelValues:
+    indices: tuple
+    values: np.ndarray
+    displacements: np.ndarray
+    samples: int
+
+    def condition(self,scores,scale):
+        idx=list(self.indices)
+        old=scores[idx]
+        def partition(a):
+            peak=a.max()
+            return peak+np.log(np.exp(a-peak).sum())
+        logits=self.values*scale
+        scores[idx]=logits-partition(logits)+partition(old)
+
+
+def _registration(views,current):
+    origins=[]
+    stable=np.zeros_like(current)
+    for mask,origin in views:
+        if mask.shape!=current.shape:
+            continue
+        offset=registration(mask,current)
+        if offset is None:
+            continue
+        h,w=mask.shape
+        shift=np.float32([[1,0,offset[0]/4],[0,1,offset[1]/4]])
+        aligned=cv2.warpAffine(mask,shift,(w,h),flags=cv2.INTER_NEAREST)
+        stable|=current&cv2.dilate(aligned,np.ones((3,3),np.uint8))
+        point=np.add(origin,offset)
+        if any(np.linalg.norm(point-p)>6 for p in origins):
+            return None
+        origins.append(point)
+    return (origins[0],stable) if origins else None
+
+
+def _motion(keys,duration,names):
+    return np.array([k in keys for k in names],np.float64)*duration/math.sqrt(len(keys))
+
+
+class TravelCritic:
+    def __init__(self):
+        self.zone=""
+        self.transitions=deque(maxlen=512)
+        self.returns=deque(maxlen=512)
+        self.calibration=None
+
+    @property
+    def samples(self):
+        return len(self.transitions)+(int(self.calibration['count']) if self.calibration else 0)
+
+    @classmethod
+    def calibrated(cls):
+        model=cls()
+        try:
+            raw=Path(__file__).with_name("field_dynamics.npz").read_bytes()
+        except OSError:
+            return model
+        if hashlib.sha256(raw).hexdigest()=="9489d250516b5dcbfafb5c61206f2536aee9b96d288271945a1a509a5e045731":
+            with np.load(io.BytesIO(raw),allow_pickle=False) as data:
+                model.calibration=dict(data)
+        return model
+
+    def begin(self,zone):
+        self.transitions.clear()
+        self.returns.clear()
+        self.zone=zone
+
+    def record(self,zone,action,displacement,outcome,reward):
+        if not zone or action.point or not action.keys or not all(k.startswith("move_") for k in action.keys):
+            return
+        if self.zone!=zone:
+            self.begin(zone)
+        if outcome in ("revisit","oscillation","stationary","new_position","frontier_progress"):
+            self.returns.append((action.duration,outcome,reward))
+        if (displacement is not None and len(displacement)==2 and np.isfinite(displacement).all()
+                and np.linalg.norm(displacement)<=219):
+            self.transitions.append((action.keys,action.duration,displacement))
+
+    def evaluate(self,survey,zone,view,options):
+        if self.zone!=zone or not zone or not self.samples or view is None or zone not in survey.maps:
+            return None
+        indices=tuple(i for i,a in enumerate(options) if a.kind=="play" and not a.point and a.keys
+                      and all(k.startswith("move_") for k in a.keys))
+        if len(indices)<2:
+            return None
+        names=sorted({k for i in indices for k in options[i].keys})
+        if self.calibration:
+            if not set(names).issubset(self.calibration["keys"]):
+                return None
+            names=self.calibration["keys"]
+        samples=[(_motion(k,t,names),delta) for k,t,delta in self.transitions if set(k).issubset(names)]
+        x=np.asarray([r[0] for r in samples]).reshape(-1,len(names))
+        y=np.asarray([r[1] for r in samples]).reshape(-1,2)
+        xx,xy=x.T@x,x.T@y
+        if self.calibration:
+            xx+=self.calibration["xx"]
+            xy+=self.calibration["xy"]
+        fit,_,rank,_=np.linalg.lstsq(xx,xy,rcond=None)
+        if rank!=len(names) or not np.isfinite(fit).all():
+            return None
+        rates=[r/t for t,c,r in self.returns if c in ("revisit","oscillation","stationary") and t>0]
+        gains=[r for _,c,r in self.returns if c in ("new_position","frontier_progress")]
+        costs=np.array([sum(rates),len(rates)],float)
+        benefits=np.array([sum(gains),len(gains)],float)
+        if self.calibration:
+            costs+=self.calibration["costs"]
+            benefits+=self.calibration["gains"]
+        if not costs[1] or not benefits[1]:
+            return None
+        views,visited=survey.maps[zone]
+        walls,fog=view
+        aligned=_registration(views,walls)
+        if aligned is None:
+            return None
+        origin,stable=aligned
+        controls=np.stack([_motion(options[i].keys,options[i].duration,names) for i in indices])
+        delta=controls@fit
+        cost=costs[0]/costs[1]*np.array([options[i].duration for i in indices])
+        values=_returns(origin,visited,stable&~fog,delta,cost,benefits[0]/benefits[1])
+        if values is None or not np.isfinite(values).all():
+            return None
+        return TravelValues(indices,values,delta,self.samples)
+
+def _returns(origin,visited,barriers,deltas,cost,gain):
+    h,w=barriers.shape
+    center=np.array([w//2,round(338*.485)-60])
+    if not visited or not np.isfinite(deltas).all() or np.abs(deltas).max()>min(w,h):
+        return None
+    points=center+np.rint((origin-np.array(list(visited)))/4).astype(int)
+    u,v=points.T
+    valid=(u>=0)&(u<w)&(v>=0)&(v<h)
+    prior=np.zeros_like(barriers)
+    prior[v[valid],u[valid]]=1
+    prior[center[1],center[0]]=1
+    y,x=np.ogrid[-3:4,-3:4]
+    known=cv2.dilate(prior,((x*x+y*y)<16).astype(np.uint8))
+    ys,xs=np.nonzero(known)
+    index=np.full_like(known,len(xs),dtype=np.int32)
+    index[ys,xs]=np.arange(len(xs))
+    start=index[center[1],center[0]]
+    reach=[]
+    for dx,dy in np.rint(-deltas/4).astype(int):
+        a,b=abs(dx),abs(dy)
+        shape=np.zeros((2*b+1,2*a+1),np.uint8)
+        cv2.line(shape,(a,b),(a+dx,b+dy),1)
+        contact=cv2.dilate(barriers,shape)[ys,xs]!=0
+        u,v=xs+dx,ys+dy
+        valid=(~contact)&(u>=0)&(u<w)&(v>=0)&(v<h)
+        dest=np.arange(len(xs),dtype=np.int32)
+        dest[valid]=index[v[valid],u[valid]]
+        reach.append(dest)
+    targets=np.stack(reach)
+    rewards=np.where(targets==len(xs),gain,cost[:,None])
+    future=np.zeros(len(xs)+1)
+    discount=.94
+    for _ in range(math.ceil(1/(1-discount))):
+        q=rewards+discount*future[targets]
+        future[:-1]=q.max(axis=0)
+    return q[:,start].copy()

@@ -550,19 +550,29 @@ def test_field_memory_requires_matching_policy_and_action_result(tmp_path):
     learn=open_memory()
     base=dict(session="s",instance=zone,screen="field",source="score_policy",
               selection_mode="observed_choices",captured=100.,action="move_up",ack=True,reason="")
-    result=dict(base,event="result",travel_result="revisit",scores={"reward_net":-.58},deaths_delta=0)
+    base["duration"]=.58
+    result=dict(base,event="result",travel_result="revisit",scores={"reward_net":-.58},deaths_delta=0,
+                map_displacement=[4,16])
     learn.append(result,x,a)
     learn.save()
     assert not open_memory().recall(zone)
     journal.append(dict(base,event="decision"))
     journal.append(result)
     stored=open_memory().recall(zone)
+    from play_runtime.vision_spatial import TravelCritic
+    critic=TravelCritic()
+    open_memory().restore_motion(zone,critic)
+    assert critic.samples==1
+    open_memory().restore_motion("MapTrial:3",critic)
+    assert not critic.samples
     assert len(stored)==1 and stored[0][3]==pytest.approx(-.58)
     np.testing.assert_array_equal(stored[0][1],a)
     assert not open_memory("b"*64).recall(zone)
     assert not open_memory().recall("MapTrial:3")
     journal.append(dict(base,event="correction",scores={"reward_net":-12.}))
     assert not open_memory().recall(zone)
+    open_memory().restore_motion(zone,critic)
+    assert not critic.samples
     result=dict(base,captured=110.,event="result",travel_result="new_position",
                 scores={"reward_net":.1},deaths_delta=0)
     learn.append(result,x,a)
@@ -669,6 +679,68 @@ def test_current_target_is_rejudged_before_any_pointer_input(tmp_path,monkeypatc
         assert run.rejudge(new,a,controls,1.24,"MapTest:3",None) is None
     finally:
         run.close()
+
+
+def test_learned_displacement_and_actual_rewards_determine_the_relative_motion_values():
+    from play_runtime.vision_spatial import TravelCritic
+    from play_runtime.vision_score_scene import Option
+    from play_runtime.vision_survey import MapCoverage
+    import cv2
+    zone="Map:1"
+    wall=np.zeros((219,320),np.uint8)
+    rng=np.random.default_rng(38)
+    for i in range(25):
+        x,y=rng.integers(20,260),rng.integers(12,68)
+        cv2.line(wall,(x,y),(x+15,y+7),1)
+    options=[Option('wait'),Option('play',('move_left',)),Option('play',('move_right',)),
+             Option('play',('move_up',)),Option('play',('move_down',)),
+             Option('play',('move_up','skill_1'),point=(380,270))]
+    area=MapCoverage()
+    visits={(x,y)for x in range(-64,1,8) for y in range(-64,65,8)}
+    area.maps[zone]=([(wall,(0,0))],visits)
+    frame=(wall,np.zeros_like(wall))
+    mem=TravelCritic()
+    assert mem.evaluate(area,zone,frame,options) is None
+    def teach(reversed_controls=1,distinct=1.):
+        model=TravelCritic()
+        for i in range(12):
+            for action,step in zip(options[1:5],[(28,0),(-28,0),(0,28),(0,-28)]):
+                model.record(zone,action,tuple(n*reversed_controls for n in step),
+                             "new_position" if i%2 else "revisit",distinct if i%2 else -distinct)
+        return model
+    first=teach()
+    assert first.evaluate(area,"other",frame,options) is None
+    assert first.evaluate(area,zone,(np.zeros_like(wall),wall),options) is None
+    plan=first.evaluate(area,zone,frame,options)
+    assert list(plan.indices)==[1,2,3,4]
+    assert plan.values[0]>plan.values[1]
+    reflected=teach(-1).evaluate(area,zone,frame,options)
+    assert reflected.values[0]<reflected.values[1]
+    mirrored=teach(1,-1.).evaluate(area,zone,frame,options)
+    assert mirrored.values[0]<mirrored.values[1]
+    assert visits==area.maps[zone][1]
+    assert first.evaluate(area,zone,frame,list(reversed(options))).values[::-1].tolist()==pytest.approx(plan.values)
+
+
+def test_travel_critic_uses_heldout_calibration_and_preserves_other_choice_mass():
+    from play_runtime.vision_spatial import TravelCritic,TravelValues
+    from play_runtime.vision_score_scene import Option
+    learner=TravelCritic.calibrated()
+    assert learner.samples==174
+    score=np.array([1.,-.3,.1,.2,-1.])
+    prior=score.copy()
+    values=TravelValues((1,3),np.array([.3,-.7]),np.ones((2,2)),174)
+    values.condition(score,1/.24)
+    assert score[1]>score[3]
+    assert np.isfinite(score).all()
+    assert np.exp(prior).sum()==pytest.approx(np.exp(score).sum())
+    assert score[[0,2,4]].tolist()==prior[[0,2,4]].tolist()
+    learner.record("test",Option("play",("move_left",)),(28,0),"new_position",.3)
+    assert learner.samples==175
+    learner.record("test",Option("play",("move_left","dodge")),(32,0),"revisit",-1.)
+    assert learner.samples==175
+    learner.record("other",Option("play",("move_right",)),(10,0),"stationary",-.5)
+    assert learner.samples==175
 
 
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):

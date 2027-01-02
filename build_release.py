@@ -281,7 +281,7 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
         f"{DATA_DIR / 'passive_progression.json'}{sep}data",
     ])
     for name in ("__init__.py", "game_worker.ps1", "poe2_label_features.npz", "skill_features.npz", "field_access.npz",
-                 "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
+                 "field_dynamics.npz", "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
                  "panels.py", "poe2_quest_goal_matcher.py", "vision_io_core.py", "vision_policy.py",
                  "vision_bridge.py", "recording_sources.py", "full_retrain.py", "play_goal.py",
                  "vision_currency_counter.py", "vision_market_price_learner.py",
