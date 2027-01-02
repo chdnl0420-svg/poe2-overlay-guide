@@ -4254,6 +4254,16 @@ def _record_session_exception(root_dir, exc, tb_text):
     return detail
 
 
+def _score_capture(observe,frame,raw,cursor,stamp):
+    from functools import lru_cache
+    @lru_cache(maxsize=1)
+    def read(recheck=False):
+        if recheck:
+            return observe(frame,raw,cursor,stamp,recheck=True)
+        return observe(frame,raw,cursor,stamp)
+    return read
+
+
 def _score_decision(run,frame,**context):
     import cv2
     try:
@@ -5826,11 +5836,16 @@ def _play(
 
                     raw = demo.client_view(shot, image, rect, native=True)
                     planning = time.monotonic()
+                    observation=_score_capture(observe,frame,raw,cursor,after)
+                    selected=score_run.pending
+                    choice=selected.action if selected is not None else None
+                    renewing=bool(choice and choice.kind=="play" and selected.zone==zone_id and not _perf_deaths_delta
+                                  and 0.<after-score_run.ack_time<choice.duration and _actions_holding(actions))
                     decision = _score_decision(score_run,
                         frame, captured=after, zone=zone_id, kind=resolved_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
                         atlas_bound=bool(atlas_binding(config_text)), cursor=cursor,
-                        native_frame=raw, scene=lambda: observe(frame, raw, cursor, after),
+                        native_frame=raw, scene=lambda:observation(renewing),
                     )
                     stages = dict(capture=round((reading-after)*1000),observe=round((planning-reading)*1000),
                                   policy=round((time.monotonic()-planning)*1000),worker=0)
@@ -5866,7 +5881,7 @@ def _play(
                         return
                     if decision is None:
                         from .vision_score_scene import guided_action_present
-                        current_scene = observe(frame, raw, cursor, after, recheck=True)
+                        current_scene = observation(True)
                         controls=available_controls(choice.keys)
                         if (not guided_action_present(choice, selected.screen, current_scene, controls)
                                 or not score_run.same_selection(selected,current_scene)):

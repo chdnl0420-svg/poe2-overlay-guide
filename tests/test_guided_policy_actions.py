@@ -1727,6 +1727,75 @@ def test_read_only_motion_scope_requires_every_world_expert_and_excludes_other_c
     assert sc.world_scope(view(7))[0]=="keyboard_motion"
 
 
+def test_motion_evidence_accumulates_across_unique_frames_and_is_cleared_by_a_gap(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    obs=access.FieldObserver()
+    monkeypatch.setattr(obs,"score",lambda a:3.8)
+    monkeypatch.setattr(access,"context_score",lambda a:4.)
+    monkeypatch.setattr(access,"stability_score",lambda a:3.6)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(.8,1.,2.))
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(1.,1.,1.,2.3,3.,4.))
+    def view(i,t,zone="Map:A",opened=False):
+        f=np.full((576,960,3),62,np.uint8)
+        f[220:290,288:376]=i*20
+        scene=Scene("field",inventory_closed=not opened,life=1.,frame=f,surface=f,
+                    signals=("life_confirmed","tab_map_visible"),bars=((486,190,33),))
+        return obs.read(scene,zone,t,atlas=True)
+    scope=lambda v:sc.world_scope(v)[0]
+    assert scope(view(1,1.))=="none" and scope(view(2,1.7))=="none"
+    assert scope(view(1,2.1))=="none"
+    assert scope(view(3,2.7))=="keyboard_motion"
+    assert scope(view(4,2.9,opened=True))=="none"
+    assert scope(view(5,3.1))=="none"
+    assert scope(view(6,5.))=="none"
+    assert scope(view(7,5.3))=="none"
+    assert scope(view(8,5.5,"Map:B"))=="none"
+    assert scope(view(9,6.1,"Map:B"))=="none"
+    assert scope(view(10,6.6,"Map:B"))=="keyboard_motion"
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(1.,-1.,1.,4.,4.,4.))
+    assert scope(view(11,6.9,"Map:B"))=="none"
+
+
+def test_policy_and_hold_share_one_capture_but_dispatch_gets_a_new_observation():
+    from play_runtime.vision_session import _score_capture
+    events=[]
+    def observe(*args):
+        events.append(args)
+        return object()
+    first=_score_capture(observe,"frame","raw",(4,5),1.)
+    assert not events
+    assert first() is first()
+    assert len(events)==1
+    second=_score_capture(observe,"frame2","raw2",(4,5),1.03)
+    assert first() is not second()
+    assert len(events)==2 and events[-1][-1]==1.03
+    called=[]
+    def observe_mode(*args,recheck=False):
+        called.append(recheck)
+        return object()
+    lookup=_score_capture(observe_mode,"frame","raw",(4,5),2.)
+    initial=lookup(False)
+    checked=lookup(True)
+    assert initial is not checked and lookup(True) is checked and called==[False,True]
+
+
+def test_repeated_frames_do_not_extend_motion_observation_deadline(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    obs=access.FieldObserver()
+    monkeypatch.setattr(obs,"score",lambda x:4.)
+    monkeypatch.setattr(access,"context_score",lambda x:4.)
+    monkeypatch.setattr(access,"stability_score",lambda x:4.)
+    monkeypatch.setattr(access,"screen_scores",lambda x:(1.,.5,2.))
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:(1.,2.,4.,4.,4.,4.))
+    def at(t,n):
+        f=np.full((576,960,3),48,np.uint8)
+        f[61:98,153:191]=n
+        scene=Scene("field",inventory_closed=True,life=.9,frame=f,surface=f,signals=("life_confirmed","tab_map_visible"))
+        return sc.world_scope(obs.read(scene,"Map:1",t,atlas=True))[0]
+    assert at(1.,85)==at(2.2,85)==at(2.6,85)==at(3.4,92)=="none"
+    assert at(3.9,107)=="keyboard_motion"
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
