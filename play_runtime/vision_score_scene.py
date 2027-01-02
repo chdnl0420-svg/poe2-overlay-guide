@@ -795,9 +795,12 @@ def _cover_reason(frame,allow_terrain,details=None):
                         if not layered or np.any(content>100) or (first[0][0]==0 and first[1][1]==len(borders[0])):
                             return "panel_bounds"
                 ink=cv2.morphologyEx(content,cv2.MORPH_TOPHAT,np.ones((9,9),np.uint8))
+                row_floor=np.median(content,axis=1,keepdims=True)
                 strokes=(ink>max(12.,ink.mean()+3*ink.std())).astype(np.uint8)
-                glyphs=cv2.connectedComponentsWithStats(strokes)[2][1:]
-                letters=[(u+w//2,row+h,h) for u,row,w,h,n in glyphs if 1<=w<=36 and 6<=h<=32 and n>=6]
+                count,labels,glyphs,_=cv2.connectedComponentsWithStats(strokes)
+                contrast=np.bincount(labels[content>row_floor+12],minlength=count)
+                letters=[(u+w//2,row+h,h) for i,(u,row,w,h,n) in enumerate(glyphs[1:],1)
+                         if 1<=w<=36 and 6<=h<=32 and n>=6 and 2*contrast[i]>=n]
                 for u,v,size in letters:
                     aligned=[p-u for p,q,h in letters if abs(q-v)<=2 and abs(p-u)<=2*size and size/2<=h<=2*size]
                     if min(aligned)<0<max(aligned):

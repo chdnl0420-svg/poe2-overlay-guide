@@ -1389,6 +1389,26 @@ def test_registered_field_bands_need_consistent_interior_or_real_ui_evidence():
     assert detail["top"]<detail["bottom"] and 0<=detail["left"]<detail["right"]<960
 
 
+def test_continuous_stone_texture_is_separate_from_lateral_text_strokes():
+    from play_runtime import vision_score_scene as sc
+    image=np.full((576,960,3),8,np.uint8)
+    image[140:145,:]=18
+    image[268:273,:]=18
+    image[208:216,:]=19
+    for x in (300,309,318):
+        image[208:216,x:x+2]=25
+    field=Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",),frame=image)
+    assert not sc.world_input_block(field)
+    for x in (300,309,318):
+        image[208:216,x:x+2]=56
+    assert sc.world_input_block(field)
+    image[208:216]=8
+    image[211:213]=19
+    for x in (300,309,318):
+        image[208:216,x:x+2]=31
+    assert sc.world_input_block(field)
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
