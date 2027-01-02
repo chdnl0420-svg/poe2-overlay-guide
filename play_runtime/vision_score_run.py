@@ -1313,9 +1313,10 @@ class ScoreRun:
         if (scene.screen in ("field","hideout","town") and len(choices)==1
                 and choices[0].kind=="wait" and scene.frame is not None):
             from .vision_score_scene import world_input_block,_confirmation_visible
-            block="confirmation" if _confirmation_visible(scene.frame) else world_input_block(scene)
+            details={}
+            block="confirmation" if _confirmation_visible(scene.frame) else world_input_block(scene,details)
             if block:
-                panel_checks={"input_block":block}
+                panel_checks={"input_block":block,**details}
         if self._stock_checks or (scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals)):
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)
@@ -1374,6 +1375,7 @@ class ScoreRun:
                      not {"chat_open","unknown_panel","esc_pause","pause_dismiss"}.isdisjoint(previous.signals))
             if blocked and previous.offered==1 and previous.action.kind=="wait" and not terminal:
                 conflict="no_action_available"
+                self._revisiting=False
                 self._panel_idle=None
             if (resolving_late and not recovery and previous.action.kind=="click" and
                     (scene.screen!=PANELS.get(previous.action.label) or _in_forbidden_ui(scene.signals))):

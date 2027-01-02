@@ -627,7 +627,9 @@ def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
             return pick
         first=step(1.,False)
         assert first.offered==1
+        run._revisiting=True
         assert step(2.,True).offered>1
+        assert not run._revisiting
         assert run.policy.updates==0 and not any(run.totals.values())
         assert first.panel_checks["input_block"]=="inventory"
         step(3.,True)

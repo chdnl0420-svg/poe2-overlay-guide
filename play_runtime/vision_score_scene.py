@@ -748,7 +748,7 @@ def _edge_bounds(line,x,width):
     return limits(start),limits(end)
 
 
-def _cover_reason(frame,allow_terrain):
+def _cover_reason(frame,allow_terrain,details=None):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_atlas_top_chrome
     if _detect_atlas_top_chrome(frame, *frame.shape[:2]):
@@ -777,13 +777,23 @@ def _cover_reason(frame,allow_terrain):
                 content = gray[top+4:bottom-4, x:x+width]
                 if np.mean(content < 55) < .89:
                     continue
+                if details is not None:
+                    details.update(left=x,right=x+width,top=int(top)+54,bottom=int(bottom)+54,
+                                   spread=round(float(np.ptp(np.percentile(np.median(content,axis=1),(10,90)))),2),
+                                   peak=int(content.max()))
                 if not allow_terrain:
                     return "covered_panel"
                 borders=edges[[top,bottom]]
+                first,last=(_edge_bounds(line,x,width) for line in borders)
+                aligned_ends=bool(first and last and all(a<=d and c<=b for (a,b),(c,d) in zip(first,last)))
                 if np.median(np.abs(borders[:,x:x+width]))>=18 or np.percentile(content,95)>=55:
-                    first,last=(_edge_bounds(line,x,width) for line in borders)
-                    if not first or not last or all(a<=d and c<=b for (a,b),(c,d) in zip(first,last)):
+                    if not first or not last:
                         return "panel_bounds"
+                    if aligned_ends:
+                        interior=np.median(content,axis=1)
+                        layered=np.ptp(np.percentile(interior,(10,90)))>12
+                        if not layered or np.any(content>100) or (first[0][0]==0 and first[1][1]==len(borders[0])):
+                            return "panel_bounds"
                 ink=cv2.morphologyEx(content,cv2.MORPH_TOPHAT,np.ones((9,9),np.uint8))
                 strokes=(ink>max(12.,ink.mean()+3*ink.std())).astype(np.uint8)
                 glyphs=cv2.connectedComponentsWithStats(strokes)[2][1:]
@@ -799,25 +809,37 @@ def _cover_reason(frame,allow_terrain):
                 if rim(top) and rim(bottom):
                     return "panel_rims"
                 sides=np.diff(gray[top+4:bottom-4].astype(np.int16),axis=1)
-                vertical=np.maximum((sides>6).mean(axis=0),(sides< -6).mean(axis=0))
-                if (vertical[:x+12]>.7).any() and (vertical[x+width-12:]>.7).any():
+                if aligned_ends:
+                    support=np.maximum((sides>6).mean(axis=0),(sides< -6).mean(axis=0))
+                    if all((support[max(0,min(a,c)):max(b,d)+1]>.7).any()
+                           for (a,b),(c,d) in zip(first,last)):
+                        return "panel_sides"
+                def continuous(sign):
+                    support=sides*sign>6
+                    return (support.mean(axis=0)>.7)&np.logical_and.reduce([
+                        section.mean(axis=0)>.5 for section in np.array_split(support,3)])
+                vertical=continuous(1)|continuous(-1)
+                if vertical[:x+12].any() and vertical[x+width-12:].any():
                     return "panel_sides"
     return ""
 
 
-def world_input_block(scene):
+def world_input_block(scene,details=None):
     if not scene.inventory_closed or _is_inventory_panel_open(scene.frame):
         return "inventory"
     if scene.frame is None:
         return ""
     terrain=scene.screen=="field" and "life_confirmed" in scene.signals and 0.<scene.life<=1.
-    reason=_cover_reason(scene.frame,terrain)
+    reason=_cover_reason(scene.frame,terrain,details)
     if (not terrain or scene.surface is None or reason not in ("panel_bounds","panel_rims")
             or scene.surface.shape!=scene.frame.shape):
         return reason
     if _confirmation_visible(scene.surface) or _is_inventory_panel_open(scene.surface):
         return reason
-    return _cover_reason(scene.surface,True)
+    if details is not None:
+        details.clear()
+        details["resampled"]=True
+    return _cover_reason(scene.surface,True,details)
 
 
 def guided_options(scene, bound, *, atlas_bound=False):

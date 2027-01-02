@@ -1372,6 +1372,23 @@ def test_field_geometry_uses_area_sampling_without_ignoring_real_overlays():
     assert sc.world_input_block(scene())
 
 
+def test_registered_field_bands_need_consistent_interior_or_real_ui_evidence():
+    from play_runtime import vision_score_scene as sc
+    f=np.full((576,960,3),9,np.uint8)
+    f[115:160,306:575]=48
+    f[271:295,307:573]=39
+    f[180:213]=26
+    f[240:264]=23
+    view=Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed","tab_map_visible"),frame=f)
+    assert not sc.world_input_block(view)
+    assert sc._covered_world(f)
+    f[158:274,305:309]=102
+    f[158:274,573:577]=102
+    detail={}
+    assert sc.world_input_block(view,detail)
+    assert detail["top"]<detail["bottom"] and 0<=detail["left"]<detail["right"]<960
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
@@ -1379,6 +1396,17 @@ def test_unaligned_texture_cannot_be_a_modal_frame():
         frame[y:y+2, 211:482:2] = 35
         frame[y:y+2, 212:482:2] = 5
     assert not _covered_world(frame)
+
+
+def test_partial_sides_still_protect_a_layered_panel():
+    from play_runtime.vision_score_scene import world_input_block
+    f=np.full((576,960,3),9,np.uint8)
+    f[95:130,234:488]=np.linspace(9,46,35,dtype=np.uint8)[:,None,None]
+    f[303:338,234:488]=np.linspace(46,9,35,dtype=np.uint8)[:,None,None]
+    f[130:303,:,:]=np.r_[np.linspace(9,31,86),np.linspace(31,9,87)][:,None,None]
+    f[130:262,233]=f[130:262,488]=82
+    view=Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",),frame=f)
+    assert world_input_block(view)
 
 
 @pytest.mark.parametrize("intensity",[182,75,39])
