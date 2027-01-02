@@ -20,11 +20,7 @@ def wall_observation(raw,*,include_fog=False):
         raw=np.zeros((1351,2560,3),np.uint8)
         size=min(width//2,1280)
         raw[:,1280-size:1280+size]=middle[:,width//2-size:width//2+size]
-    hsv=cv2.cvtColor(raw,cv2.COLOR_BGR2HSV)
-    ink=cv2.inRange(hsv,(110,27,80),(134,105,214))
-    ink-=cv2.morphologyEx(ink,cv2.MORPH_OPEN,np.ones((5,5),np.uint8))
-    fog=cv2.inRange(hsv,(94,80,108),(106,216,245))
-    ink|=fog-cv2.morphologyEx(fog,cv2.MORPH_OPEN,np.ones((9,9),np.uint8))
+    ink,fog=_tab_ink(raw)
     ink=cv2.copyMakeBorder(ink,0,1,0,0,cv2.BORDER_CONSTANT)
     binary=(cv2.resize(ink,(640,338),interpolation=cv2.INTER_AREA)>=25).astype(np.uint8)
     binary[:87,:157]=0
@@ -39,6 +35,21 @@ def wall_observation(raw,*,include_fog=False):
         marks=cv2.resize(fog,(640,338),interpolation=cv2.INTER_AREA)
         return walls,(marks>=23).astype(np.uint8)
     return walls
+
+
+def _tab_ink(frame):
+    hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
+    ink=cv2.inRange(hsv,(110,27,80),(134,105,214))
+    ink-=cv2.morphologyEx(ink,cv2.MORPH_OPEN,np.ones((5,5),np.uint8))
+    fog=cv2.inRange(hsv,(94,80,108),(106,216,245))
+    ink|=fog-cv2.morphologyEx(fog,cv2.MORPH_OPEN,np.ones((9,9),np.uint8))
+    return ink,fog
+
+
+def map_signature(surface):
+    ink,_=_tab_ink(surface)
+    reduced=cv2.resize(ink,(640,338),interpolation=cv2.INTER_AREA)
+    return (reduced[60:279,160:480]>=25).astype(np.uint8)
 
 
 def registration(before,after,*,extended=False,partial_reference=False):
@@ -119,6 +130,8 @@ class MapCoverage:
         self.maps={}
         self.invalid=set()
         self._last=None
+        self._segment=None
+        self.partial=False
         self.oscillation=False
         self.displaced=False
         self.bypass=False
@@ -182,6 +195,8 @@ class MapCoverage:
 
     def measure(self,zone,before,after):
         last,self._last=self._last,None
+        segment,self._segment=self._segment,None
+        self.partial=False
         self.displacement=None
         self.oscillation=self.displaced=self.bypass=False
         self.frontier=0.
@@ -195,9 +210,26 @@ class MapCoverage:
         delta=registration(before,after)
         if delta is None or math.hypot(*delta)>min(before.shape):
             return None
+        step=delta
         if math.hypot(*delta)<16:
-            self.displacement=delta
-            return 0.
+            if delta==(0,0):
+                self.displacement=step
+                return 0.
+            offset=(0,0)
+            if (segment is not None and segment[0]==zone and segment[3].shape==before.shape
+                    and registration(segment[3],before)==(0,0)):
+                _,before,fog,_,offset=segment
+                delta=registration(before,after)
+                expected=(offset[0]+step[0],offset[1]+step[1])
+                if delta is None or math.dist(delta,expected)>6.:
+                    return None
+            if math.hypot(*delta)<16:
+                self.displacement=step
+                self.partial=math.hypot(*delta)>math.hypot(*offset)
+                self.displaced=self.oscillation=not self.partial
+                if delta!=(0,0):
+                    self._segment=zone,before,fog,after,delta
+                return 0.
         if self.folder is not None and zone not in self.maps and zone not in self.invalid:
             self._restore(zone)
         if zone in self.invalid:
@@ -222,7 +254,7 @@ class MapCoverage:
                 self.frontier=frontier_gain(before,fog,after,current,here,there,seen)
             seen.add(there)
             self.displaced=True
-            self.displacement=delta
+            self.displacement=step
             reversed_step=bool(last and last[0]==zone and last[1] is before
                                and math.dist(last[2],there)<16 and math.dist(last[3],here)<16)
             self.oscillation=reversed_step and last[4]

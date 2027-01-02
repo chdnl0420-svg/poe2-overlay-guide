@@ -1975,6 +1975,54 @@ def test_renewal_requires_current_post_ack_frame_and_exact_held_input():
         assert not matches("click",choice,keys,1.,1.02,1.02,1.2)
 
 
+def test_registered_layout_uses_fresh_matching_map_views_and_never_grants_pointer_input(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    observer=access.FieldObserver()
+    rng=np.random.default_rng(263)
+    first=(rng.random((219,320))>.97).astype(np.uint8)
+    other=(rng.random((219,320))>.97).astype(np.uint8)
+    chart=[first]
+    monkeypatch.setattr(access,"map_signature",lambda a:chart[0])
+    monkeypatch.setattr(observer,"score",lambda a:5.)
+    monkeypatch.setattr(access,"context_score",lambda a:5.)
+    monkeypatch.setattr(access,"stability_score",lambda a:4.)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(-3.,-.5,.2))
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(-2.,3.,-1.,5.,4.,6.))
+    score=[6.]
+    monkeypatch.setattr(access,"layout_score",lambda features:score[0])
+    def read(i,visible=None):
+        f=np.full((576,960,3),57,np.uint8)
+        f[80:118,105:161]=(visible or i)*10
+        scene=Scene("field",frame=f,surface=f,life=1.,inventory_closed=True,
+                    signals=("life_confirmed","tab_map_visible"),bars=((421,178,36),))
+        return observer.read(scene,"Map:1",i*.32,atlas=True)
+    assert all(sc.world_scope(read(i))[0]=="none" for i in range(1,7))
+    observer=access.FieldObserver()
+    for i in range(1,5):
+        chart[0]=np.roll(first,i,axis=1)
+        assert sc.world_scope(read(i))[0]=="none"
+    chart[0]=chart[0]|other
+    assert sc.world_scope(read(5,4))[0]=="none"
+    chart[0]=other
+    assert sc.world_scope(read(6))[0]=="none"
+    observer=access.FieldObserver()
+    for i in range(1,5):
+        chart[0]=np.roll(first,i,axis=1)
+        assert sc.world_scope(read(i))[0]=="none"
+    chart[0]=np.roll(first,5,axis=1)
+    confirmed=read(5)
+    assert sc.world_scope(confirmed)[0]=="keyboard_motion"
+    choices=guided_options(confirmed,{"move_up":"","move_left":"","mouse_right":"Ice_Shot","flask":""})
+    assert len(choices)>1 and all(not o.point and all(k.startswith("move_") for k in o.keys)for o in choices)
+    chart[0]=other
+    assert sc.world_scope(read(6))[0]=="none"
+    score[0]=0.
+    assert all(sc.world_scope(read(i))[0]=="none" for i in range(7,13))
+    score[0]=6.
+    monkeypatch.setattr(access,"context_score",lambda a:-.01)
+    assert all(sc.world_scope(read(i))[0]=="none" for i in range(13,19))
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

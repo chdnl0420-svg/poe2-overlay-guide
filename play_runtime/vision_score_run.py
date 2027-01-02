@@ -1182,6 +1182,9 @@ class ScoreRun:
                 self.book.note_result(previous.zone,{"explore":gain})
                 return gain
             if self._coverage_gain==0.:
+                if self._coverage.partial:
+                    self._travel_result="partial"
+                    return 0.
                 self._revisiting=self._coverage.displaced
                 if self._coverage.bypass:
                     self._travel_result="detour"
@@ -1818,10 +1821,10 @@ class ScoreRun:
         )
         if (self._travel_memory and event=="result" and ack and not reason
                 and offer.screen=="field" and not offer.action.point and not timing.get("deaths_delta")
-                and timing.get("travel_result")in ("new_position","frontier_progress","revisit","oscillation","stationary","detour")
+                and timing.get("travel_result")in ("new_position","frontier_progress","revisit","oscillation","stationary","detour","partial")
                 and offer.action.keys and all(k.startswith("move_") for k in offer.action.keys)):
             self._travel_memory.append(record,offer.state,offer.vector)
-            if timing.get("map_displacement") is not None:
+            if timing.get("map_displacement") is not None and not timing.get("delayed_observation"):
                 self._travel_critic.record(offer.zone,offer.action,timing["map_displacement"],
                                            timing["travel_result"],rewards["reward_net"],
                                            origin=(offer.travel_estimate or {}).get("origin"),

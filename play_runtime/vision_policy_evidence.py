@@ -150,7 +150,7 @@ class TravelMemory:
             self.samples[ident]=x,a
             self.confirmed[ident]=result["instance"],reward
             displacement=result.get("map_displacement")
-            if (isinstance(displacement,list) and len(displacement)==2
+            if (not result.get("delayed_observation") and isinstance(displacement,list) and len(displacement)==2
                     and all(type(v) is int and -219<=v<=219 for v in displacement)):
                 origin=(estimate or {}).get("origin")
                 self.motion[ident]=result["action"],result["duration"],displacement,result["travel_result"],origin,key

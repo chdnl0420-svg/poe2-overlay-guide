@@ -6,6 +6,7 @@ import io
 
 import cv2
 import numpy as np
+from .vision_survey import map_signature,registration
 
 
 MIN_FIELD_LOGIT=3.
@@ -149,13 +150,45 @@ def joint_evidence(frame,world):
     if bundle is None:
         return ()
     scores=[]
-    for features,(gain,models) in zip((oriented(frame),world),bundle):
+    geometry=frame if frame.shape==(96,160,11) else oriented(frame)
+    for features,(gain,models) in zip((geometry,world),bundle):
         for net in models:
             logit=_classify(features,net)
             if logit is None:
                 return ()
             scores.append(logit*gain)
     return tuple(scores)
+
+
+@lru_cache(maxsize=1)
+def _layout_model():
+    try:
+        data=Path(__file__).with_name("field_layout.npz").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest()!="b9c7ed6a6d1406bc93b9a29c7ba3a3ef70a44b335bd4324c986b3cef10401a10":
+        return None
+    with np.load(io.BytesIO(data),allow_pickle=False) as m:
+        return tuple((m[f"w{i}"],m[f"b{i}"]) for i in range(5)),m["calibration"]
+
+
+def layout_score(geometry):
+    model=_layout_model()
+    return _classify(geometry[:,:,3:],model[0]) if model is not None else None
+
+
+def registered_view(geometry,full,regional,joint,details):
+    model=_layout_model()
+    if model is None or min(*regional,*joint[3:])<=0.:
+        return False
+    layout=layout_score(geometry)
+    if layout is None or not np.isfinite(layout):
+        return False
+    screen=(sum(full)+sum(joint[:3]))/6.
+    area=(min(regional)+min(joint[3:]))/2.
+    confidence=float(model[1]@np.array((screen,area,layout,1.)))
+    details.update(layout_logit=round(layout,3),layout_confidence=round(confidence,3))
+    return min(layout,confidence)>=MIN_FIELD_LOGIT
 
 
 def consensus(scores):
@@ -254,13 +287,18 @@ class FieldObserver:
         confirmed=False
         strength=0.
         required=0
+        chart=None
+        matched=()
         if all(x is not None and np.isfinite(x) for x in (*scores,*full)):
-            votes=joint_evidence(normalized,world)
+            geometry=oriented(normalized)
+            votes=joint_evidence(geometry,world)
             if len(votes)==6 and np.isfinite(votes).all():
                 confirmed=not agreement and min(votes)>=MIN_FIELD_LOGIT
                 strength,required=movement_reading(full,scores,votes,details)
                 if required and strength<MIN_FIELD_LOGIT:
                     required+=1
+                if not reason and registered_view(geometry,full,scores,votes,details):
+                    chart=map_signature(scene.surface)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
                 score=max(score,min(votes))
         signature=_signature(scene)
@@ -269,12 +307,12 @@ class FieldObserver:
         motion=False
         support=()
         changed_at=stamp
-        eligible=score>=MIN_FIELD_LOGIT or strength>0.
+        eligible=score>=MIN_FIELD_LOGIT or strength>0. or chart is not None
         if eligible:
             interior=hashlib.sha256(scene.surface[:480,:876].tobytes()).digest()
             visual=hashlib.sha256(world.tobytes()).digest()
             if previous is not None:
-                area,when,prior,inputs,other,last=previous
+                area,when,prior,inputs,other,last,prior_chart,series=previous
                 if area==zone and (interior==prior or visual==inputs):
                     changed_at=last.changed_at
                 recent=area==zone and when<stamp and 0.<stamp-last.changed_at<=1.5
@@ -283,7 +321,17 @@ class FieldObserver:
                 paired=consistent and confirmed and other
                 if recent:
                     support=last.support
+                    if chart is not None and prior_chart is not None and registration(prior_chart,chart) is not None:
+                        matched=series
             support,motion=update_motion_history(support,stamp,interior,visual,strength,required,changed_at==stamp)
+            if chart is not None:
+                outline=hashlib.sha256(chart.tobytes()).digest()
+                matched,registered=update_motion_history(matched,stamp,outline,visual,MIN_FIELD_LOGIT,5,changed_at==stamp)
+                if not matched or matched[-1][0]!=stamp:
+                    chart=None
+                    matched=()
+                details.update(registered_views=len(matched),registered_motion=registered)
+                motion=motion or registered
         weight=sum(item[3] for item in support)
         details["required_observations"]=required
         details["motion_observations"]=len(support)
@@ -295,5 +343,5 @@ class FieldObserver:
         details["motion_confirmed"]=motion
         evidence=FieldEvidence(signature,score,consistent,reason,tuple(details.items()),motion,support,changed_at)
         if eligible and (previous is None or previous[0]!=zone or previous[1]<stamp):
-            self.previous=(zone,stamp,interior,visual,confirmed,evidence)
+            self.previous=(zone,stamp,interior,visual,confirmed,evidence,chart,matched)
         return replace(scene,field_evidence=evidence)

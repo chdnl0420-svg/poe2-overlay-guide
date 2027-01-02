@@ -867,6 +867,58 @@ def test_repeated_lease_receipt_is_telemetry_without_a_second_decision_or_score(
         run.close()
 
 
+def test_registration_accumulates_short_moves_without_paying_for_jitter_or_gaps():
+    from play_runtime.vision_survey import MapCoverage
+    view=(np.random.default_rng(72).random((219,320))>.97).astype(np.uint8)
+    pose=lambda x:np.roll(view,x,axis=1)
+    c=MapCoverage()
+    assert c.measure("A",pose(0),pose(2))==0 and c.partial
+    assert c.measure("A",pose(2),pose(4))>0 and not c.partial
+    assert c.displacement==(8,0)
+    assert c.measure("A",pose(4),pose(2))==0
+    assert c.measure("A",pose(2),pose(0))==0 and c.displaced
+    for j in range(8):
+        assert c.measure("B",pose(0),pose(2))==0
+        assert c.measure("B",pose(2),pose(0))==0 and c.oscillation
+    assert "B" not in c.maps
+    assert c.measure("C",pose(0),pose(2))==0
+    assert c.measure("C",pose(9),pose(11))==0
+    assert c.measure("D",pose(11),pose(13))==0 and "D" not in c.maps
+    assert c.measure("D",pose(13),pose(13))==0 and not c.partial
+
+
+def test_short_move_is_not_a_stationary_penalty_and_interrupted_duration_is_not_fit(tmp_path,monkeypatch):
+    from play_runtime import vision_score_run as sr
+    from play_runtime.vision_score_scene import Scene
+    from play_runtime.vision_spatial import TravelCritic
+    from types import SimpleNamespace
+    run=sr.ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(-1.,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda x,m:1
+    run._travel_memory=SimpleNamespace(append=lambda *args:None,save=lambda:None)
+    run._travel_critic=TravelCritic()
+    scene=Scene("field",life=1.,inventory_closed=True,signals=("life_confirmed","tab_map_visible"))
+    f=np.full((576,960,3),50,np.uint8)
+    view=(np.random.default_rng(133).random((219,320))>.97).astype(np.uint8)
+    def step(t,dx):
+        monkeypatch.setattr(sr,"coverage_view",lambda raw:np.roll(view,dx,axis=1))
+        pick=run.offer(f,captured=t,scene=scene,zone="MapT",kind="field",bound=("move_left",),atlas=True)
+        run.ack(pick,True,t+.01)
+    try:
+        step(1.,0)
+        run.hold_failed(1.18,"MapT","choice_no_longer_available")
+        step(1.32,2)
+        assert run._travel_result=="partial" and run.last_rewards["reward_net"]==0
+        assert not run._travel_critic.transitions
+        step(2.1,4)
+        assert run._travel_result=="new_position" and run.last_rewards["reward_net"]>0
+        assert len(run._travel_critic.transitions)==1
+    finally:
+        run.close()
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun
