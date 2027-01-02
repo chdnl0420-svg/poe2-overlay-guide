@@ -1428,6 +1428,62 @@ def test_world_layer_requires_matching_sloped_edges_and_no_panel_structure():
     assert guided_options(scene,{"move_left":"a"})==[Option("wait")]
 
 
+def test_input_scope_is_derived_from_visual_evidence_not_the_requested_action(monkeypatch):
+    from dataclasses import replace
+    from play_runtime.vision_field_access import FieldObserver
+    from play_runtime import vision_score_scene as sc
+    field=np.full((576,960,3),9,np.uint8)
+    field[148:163,252:495]=43
+    field[263:288,252:495]=42
+    scene=Scene("field",inventory_closed=True,life=1.,frame=field,surface=field.copy(),
+                signals=("life_confirmed","tab_map_visible"),bars=((510,140,34),))
+    controls={"move_left":"","move_up":"","mouse_right":"Ice_Shot","dodge":"Escape_Shot"}
+    observer=FieldObserver()
+    monkeypatch.setattr(observer,"score",lambda frame:5.)
+    def observe(view,when,zone="Map:1"):
+        return observer.read(view,zone,when,atlas=True)
+    def choices(view):
+        return guided_options(view,controls)
+    assert choices(observe(scene,1.))==[Option("wait")]
+    assert choices(observe(scene,1.))==[Option("wait")]
+    assert choices(observe(scene,1.3))==[Option("wait")]
+    hud_only=scene.frame.copy()
+    hud_only[505:,500:556]=204
+    assert choices(observe(replace(scene,frame=hud_only,surface=hud_only.copy()),1.6))==[Option("wait")]
+    current=scene.frame.copy()
+    current[230:233,525:527]=70
+    accepted=observe(replace(scene,frame=current,surface=current.copy()),1.8)
+    operations=choices(accepted)
+    assert len(operations)>1 and Option("wait") in operations
+    for op in operations[1:]:
+        assert op.kind=="play" and op.keys and not op.point and set(op.keys)<=set(("move_left","move_up"))
+    assert choices(observe(scene,2.1,"Map:2"))==[Option("wait")]
+    assert choices(observe(scene,5.1))==[Option("wait")]
+    assert choices(observe(replace(scene,signals=("life_confirmed","tab_map_visible","unknown_panel")),5.2))==[Option("wait")]
+    assert choices(observe(scene,5.3))==[Option("wait")]
+    assert choices(observe(replace(scene,inventory_closed=False),5.4))==[Option("wait")]
+    monkeypatch.setattr(observer,"score",lambda frame:-9.)
+    fresh=observe(scene,5.5)
+    assert not sc.guided_action_present(operations[1],"field",fresh,controls)
+    assert not sc.guided_action_present(operations[1],"field",replace(accepted,frame=field.copy()+5),controls)
+    monkeypatch.setattr(observer,"score",lambda frame:.4)
+    plain=np.full_like(field,50)
+    neutral=replace(scene,frame=plain,surface=plain.copy())
+    assert choices(observe(neutral,6.))==[Option("wait")]
+    monkeypatch.setattr(observer,"score",lambda frame:5.)
+    panel=field.copy()
+    panel[158:270,251:254]=panel[158:270,493:496]=158
+    titled=replace(scene,frame=panel,surface=panel.copy())
+    assert sc.world_input_block(titled)=="panel_sides"
+    assert choices(observe(titled,7.))==[Option("wait")]
+    assert choices(observe(scene,7.1))==[Option("wait")]
+    assert len(choices(observe(neutral,7.3)))>1
+    for index,(first,second) in enumerate(((panel,plain),(plain,panel))):
+        mixed=replace(scene,frame=first,surface=second)
+        assert choices(observe(mixed,9.+index))==[Option("wait")]
+        assert choices(observe(scene,9.4+index))==[Option("wait")]
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

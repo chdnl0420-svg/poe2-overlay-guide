@@ -335,6 +335,8 @@ class ScoreRun:
         self._walk_context=None
         self._walk_views=deque(maxlen=128)
         self._coverage=MapCoverage(folder)
+        from .vision_field_access import FieldObserver
+        self.field_observer=FieldObserver()
         self._prev_zone_tick_at = 0.0
         self._last_boss_seen = -100.0
         self._next_banner_check = 0.0
@@ -1333,13 +1335,15 @@ class ScoreRun:
                 and "tab_map_visible" in scene.signals and not _in_forbidden_ui(scene.signals)):
             walls=coverage_view(native_frame)
         panel_checks=None
-        if (scene.screen in ("field","hideout","town") and len(choices)==1
-                and choices[0].kind=="wait" and scene.frame is not None):
-            from .vision_score_scene import world_input_block,_confirmation_visible
+        if (scene.screen in ("field","hideout","town") and scene.frame is not None
+                and (scene.field_evidence is not None or len(choices)==1 and choices[0].kind=="wait")):
+            from .vision_score_scene import world_scope,_confirmation_visible
             details={}
-            block="confirmation" if _confirmation_visible(scene.frame) else world_input_block(scene,details)
-            if block:
-                panel_checks={"input_block":block,**details}
+            scope,reason=("none","confirmation") if _confirmation_visible(scene.frame) else world_scope(scene,details)
+            if scope!="normal" or scene.field_evidence is not None:
+                panel_checks={"scope":scope,"observation":reason,**details}
+                if scope=="none":
+                    panel_checks["input_block"]=reason
         if self._stock_checks or (scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals)):
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)

@@ -5817,8 +5817,8 @@ def _play(
                                                           header_only=header_only)
                         if scene is None:
                             return None
-                        return _score_map_scene(scene, frame_to_read, raw, tab_map_guard, bot, when, "",
-                                                fresh=recheck)
+                        scene=_score_map_scene(scene,frame_to_read,raw,tab_map_guard,bot,when,"",fresh=recheck)
+                        return score_run.field_observer.read(scene,zone_id,when,atlas=zone_tracker.is_atlas_map)
 
                     raw = demo.client_view(shot, image, rect, native=True)
                     planning = time.monotonic()

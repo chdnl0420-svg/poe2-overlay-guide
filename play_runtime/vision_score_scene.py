@@ -55,6 +55,7 @@ class Scene:
     tier_tabs: tuple = ()
     carried_tier: int | None = None
     surface: object = field(default=None,repr=False,compare=False)
+    field_evidence: object = field(default=None,repr=False,compare=False)
 
 
 @dataclass(frozen=True)
@@ -788,6 +789,7 @@ def _cover_reason(frame,allow_terrain,details=None):
     counts = np.maximum(edge_count(edges > 6), edge_count(edges < -6))
     rows = counts[:, width//2:-width//2:12] >= width * .80
     lines=None
+    uncertain=""
     for column in np.flatnonzero(rows.sum(axis=0) >= 2):
         ys = np.flatnonzero(rows[:, column])
         x = int(column) * 12
@@ -850,8 +852,8 @@ def _cover_reason(frame,allow_terrain,details=None):
                     if lines is None:
                         lines=cv2.createLineSegmentDetector(0).detect(gray)[0]
                     if not _opposing_edges(lines,first,last,top,bottom):
-                        return geometry
-    return ""
+                        uncertain=geometry
+    return uncertain
 
 
 def world_input_block(scene,details=None):
@@ -859,17 +861,41 @@ def world_input_block(scene,details=None):
         return "inventory"
     if scene.frame is None:
         return ""
+    if scene.surface is not None and (_confirmation_visible(scene.surface) or _is_inventory_panel_open(scene.surface)):
+        return "protected_panel"
     terrain=scene.screen=="field" and "life_confirmed" in scene.signals and 0.<scene.life<=1.
     reason=_cover_reason(scene.frame,terrain,details)
-    if (not terrain or scene.surface is None or reason not in ("panel_bounds","panel_rims")
+    if (not terrain or scene.surface is None or reason not in ("","panel_bounds","panel_rims")
             or scene.surface.shape!=scene.frame.shape):
-        return reason
-    if _confirmation_visible(scene.surface) or _is_inventory_panel_open(scene.surface):
         return reason
     if details is not None:
         details.clear()
         details["resampled"]=True
     return _cover_reason(scene.surface,True,details)
+
+
+def world_scope(scene,details=None):
+    from .vision_field_access import FieldEvidence,MIN_FIELD_LOGIT,WEAK_GEOMETRY
+    reason=world_input_block(scene,details)
+    evidence=scene.field_evidence
+    if evidence is not None:
+        if not isinstance(evidence,FieldEvidence) or not evidence.matches(scene):
+            return "none","stale_evidence"
+        if details is not None:
+            details.update(field_logit=round(evidence.confidence,3),confirmed=evidence.consistent)
+        if not evidence.confidence>=MIN_FIELD_LOGIT:
+            return "none",reason or "unconfirmed_field"
+    if not reason:
+        return "normal",""
+    if (reason in WEAK_GEOMETRY and evidence is not None
+            and evidence.consistent and scene.screen=="field"
+            and {"life_confirmed","tab_map_visible"}.issubset(scene.signals)
+            and _BLOCKED_SIGNALS.isdisjoint(scene.signals) and "covered" not in scene.signals
+            and 0.<scene.life<=1. and scene.inventory_closed
+            and not _confirmation_visible(scene.frame) and not _confirmation_visible(scene.surface)
+            and not _is_inventory_panel_open(scene.surface)):
+        return "keyboard_motion",reason
+    return "none",reason
 
 
 def guided_options(scene, bound, *, atlas_bound=False):
@@ -896,10 +922,14 @@ def guided_options(scene, bound, *, atlas_bound=False):
             or not personal_stash_visible(scene.frame)):
         return [wait] + [action for action in options(scene, (), click_durations=(.58,))
                          if action.kind=="click" and action.label=="close" and _guided_pointer(scene,action)]
-    if world and world_input_block(scene):
+    scope=world_scope(scene)[0] if world else "normal"
+    if scope=="none":
         return [wait]
     choices = [wait]
     for action in options(scene, bound, click_durations=(.58,), right_edge=scene.inventory_left):
+        if scope=="keyboard_motion" and (action.kind!="play" or action.point or action.label
+                or not action.keys or action.keys not in _DIRECTIONS):
+            continue
         if action.kind == "play":
             if not world or not action.keys or not set(action.keys).issubset(bound):
                 continue
