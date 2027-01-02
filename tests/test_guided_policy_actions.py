@@ -1831,6 +1831,10 @@ def test_hold_rejection_keeps_the_actual_cause_separate_from_release_latency():
     blocked=Scene("field",inventory_closed=False)
     details=_hold_rejection(action,"field",blocked,{"move_left":""},1.,1.29,1.53,False)
     assert details["reason"]=="inventory" and details["release_ms"]==240
+    details=_hold_rejection(action,"field",blocked,{"move_left":""},1.,1.41,1.46,False)
+    assert details["reason"]=="inventory" and details["age_ms"]==410
+    from play_runtime.vision_session import _input_check_evidence
+    assert _input_check_evidence(action,"field",blocked,{},1.,1.41,"vision_hold")["reason"]=="stale"
 
 
 def test_motion_state_requires_independent_consensus_in_both_full_and_both_regional_views(monkeypatch):
@@ -1904,6 +1908,24 @@ def test_learned_motion_evidence_needs_four_independent_readings_and_is_never_a_
     assert len(candidates)>1 and not any(c.point for c in candidates)
     monkeypatch.setattr(access,"screen_scores",lambda a:(-8.,-9.,-7.))
     assert sc.world_scope(read(5))[0]=="none"
+
+
+def test_movement_evidence_is_invariant_to_order_of_independent_views():
+    from play_runtime.vision_field_access import movement_reading
+    screens=((.6,3.8,3.5),(.7,-2.8,2.5))
+    areas=((6.5,4.9,7.3),(6.3,2.35,6.8))
+    for a,b in (screens,screens[::-1]):
+        for c,d in (areas,areas[::-1]):
+            assert movement_reading(a,c,b+d)==(2.35,3)
+            assert movement_reading(a,c,b+(-.1,6.,7.))==(0.,0)
+            assert movement_reading(a,c,(-8.,-9.,-7.)+d)==(0.,0)
+
+
+def test_movement_scores_reject_missing_or_invalid_weights(monkeypatch):
+    from play_runtime import vision_field_access as access
+    for value in (None,np.array((1.,np.nan,1.)),np.array((1.,float("inf"),0.))):
+        monkeypatch.setattr(access,"_motion_head",lambda:value)
+        assert access.movement_reading((2.,-1.,3.),(8.,5.,6.),(5.,1.,3.,6.,4.,5.))==(0.,0)
 
 
 def test_unaligned_texture_cannot_be_a_modal_frame():

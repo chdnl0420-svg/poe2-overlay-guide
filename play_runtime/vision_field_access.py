@@ -170,7 +170,7 @@ def _motion_head():
         data=Path(__file__).with_name("field_motion.npz").read_bytes()
     except OSError:
         return None
-    if hashlib.sha256(data).hexdigest()!="5947e05d208d558bc812b124062e441bd4a6da57d940455f1dafbd6a18f1463d":
+    if hashlib.sha256(data).hexdigest()!="745492f6221539346a482236979881cc62f12e0f4167dd41228fc9e76b6f3e6f":
         return None
     with np.load(io.BytesIO(data),allow_pickle=False) as model:
         return model["weights"]
@@ -186,9 +186,9 @@ def movement_reading(full,regional,joint,details=None):
     if min((*full,*joint[:3]))>0.:
         return support,2
     model=_motion_head()
-    if model is None:
+    if model is None or model.shape!=(3,) or not np.isfinite(model).all():
         return 0.,0
-    score=float(model@np.array((*weakest,*means,1.)))
+    score=float(model@np.array((sum(means)/len(means),sum(weakest)/len(weakest),1.)))
     if details is not None:
         details["movement_logit"]=round(score,3)
     if not score>=MIN_FIELD_LOGIT:

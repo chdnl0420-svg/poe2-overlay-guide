@@ -4411,10 +4411,10 @@ def _guided_recheck(choice, screen, scene, bound, captured, now):
     return 0 <= now - captured <= .35 and guided_action_present(choice, screen, scene, bound)
 
 
-def _input_check_evidence(choice,screen,scene,bound,captured,now,stage):
+def _input_check_evidence(choice,screen,scene,bound,captured,now,stage,*,check_age=True):
     from .vision_score_scene import guided_action_present,world_scope,_confirmation_visible
     age=now-captured
-    if not 0<=age<=.35:
+    if check_age and not 0<=age<=.35:
         reason="stale"
     elif scene is None or scene.screen!=screen:
         reason="scene"
@@ -4440,7 +4440,7 @@ def _input_check_evidence(choice,screen,scene,bound,captured,now,stage):
 
 
 def _hold_rejection(choice,screen,scene,controls,captured,checked,released,present):
-    evidence=_input_check_evidence(choice,screen,scene,controls,captured,checked,"hold")
+    evidence=_input_check_evidence(choice,screen,scene,controls,captured,checked,"hold",check_age=False)
     evidence["release_ms"]=round(1000*(released-checked))
     if present:
         evidence["reason"]="target_changed"
