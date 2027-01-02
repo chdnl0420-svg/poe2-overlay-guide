@@ -1365,6 +1365,9 @@ class ScoreRun:
                 panel_checks={"scope":scope,"observation":reason,**details}
                 if scope=="none":
                     panel_checks["input_block"]=reason
+                    if (details.get("glyphs") and "life_confirmed" in scene.signals
+                            and self.reader.frame is frame and self.reader.captured==captured):
+                        panel_checks["life_boxes"]=self.reader.life_boxes
         if self._stock_checks or (scene.screen=="stash" and (len(choices)==1 or "stock" in scene.signals)):
             from .vision_score_scene import storage_diagnosis
             panel_checks=storage_diagnosis(frame)

@@ -25,7 +25,7 @@ class TravelValues:
         def partition(a):
             peak=a.max()
             return peak+np.log(np.exp(a-peak).sum())
-        logits=self.values*scale
+        logits=old+self.values*scale
         scores[idx]=logits-partition(logits)+partition(old)
 
 

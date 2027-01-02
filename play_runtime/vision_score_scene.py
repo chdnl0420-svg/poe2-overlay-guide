@@ -828,6 +828,8 @@ def _cover_reason(frame,allow_terrain,details=None):
                 for u,v,size in letters:
                     aligned=[p-u for p,q,h in letters if abs(q-v)<=2 and abs(p-u)<=2*size and size/2<=h<=2*size]
                     if min(aligned)<0<max(aligned):
+                        if details is not None:
+                            details["glyphs"]=[(int(x+p),int(top+58+q-h/2)) for p,q,h in letters if abs(q-v)<=2]
                         return "panel_text"
                 def rim(y):
                     band=edges[max(0,y-6):y+7,x:x+width]
@@ -2719,6 +2721,7 @@ class Reader:
         self.frontier = None
         self.frontier_misses = 0
         self.last_life = None
+        self.life_boxes=()
         self.life_flask_hud = LifeFlaskHud()
         self.supply_sample=self.supply_baseline=None
         self.return_label = ""
@@ -2767,7 +2770,9 @@ class Reader:
                 return tuple(map(int,np.rint(projected.mean(axis=0))))
 
     def life_ratio(self, frame, estimate):
-        rows = self.region(frame,(15,425,110,452),4.)
+        self.life_boxes=()
+        box=(15,425,110,452)
+        rows = self.region(frame,box,4.)
         label = "".join("".join(row["text"].split()) for row in rows)
         match = re.search(r"생명력[^\d/]{0,3}(\d{1,3}(?:,\d{3})?|\d{4,6})/(\d{1,3}(?:,\d{3})?|\d{4,6})(?!\d)",label)
         now = time.monotonic()
@@ -2777,6 +2782,12 @@ class Reader:
                 .75 <= maximum / self.last_life[2] <= 1.25)
             if comparable and 0 < value <= maximum and abs(value/maximum - estimate) < .24:
                 self.last_life = (now, value/maximum, maximum)
+                measured=[]
+                for row in rows:
+                    if all(type(row.get(key)) is int for key in ("x","y","w","h")):
+                        x,y=box[0]+row["x"],box[1]+row["y"]
+                        measured.append((x,y,x+row["w"],y+row["h"]))
+                self.life_boxes=tuple(measured)
                 return value/maximum
         if self.last_life and now - self.last_life[0] < 1.25:
             return self.last_life[1]
@@ -2797,6 +2808,7 @@ class Reader:
         return self.frontier
 
     def bind(self, frame, original, captured=None):
+        self.life_boxes=()
         same_sample=(captured is not None and captured==self.captured
                      and frame is self.frame and original is self.original)
         continuous=captured is not None and self.captured is not None and 0<captured-self.captured<=.35

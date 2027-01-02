@@ -2023,6 +2023,35 @@ def test_registered_layout_uses_fresh_matching_map_views_and_never_grants_pointe
     assert all(sc.world_scope(read(i))[0]=="none" for i in range(13,19))
 
 
+def test_field_text_diagnostics_measure_strokes_but_cannot_authorize_movement():
+    from play_runtime import vision_score_scene as sc
+    f=np.full((576,960,3),9,np.uint8)
+    f[148:151,:]=20
+    f[254:257,:]=20
+    for x in (309,318,327):
+        f[205:213,x:x+2]=157
+    scene=Scene("field",life=1.,inventory_closed=True,frame=f,signals=("life_confirmed","tab_map_visible"))
+    details={}
+    assert sc.world_input_block(scene,details)=="panel_text"
+    assert len(details["glyphs"])==3
+    assert all(205<=v<214 and 309<=u<=329 for u,v in details["glyphs"])
+    assert guided_options(scene,{"move_left":"a"})==[Option("wait")]
+
+
+def test_life_measurement_boxes_do_not_survive_a_new_capture(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    r=Reader()
+    try:
+        f=np.full((576,960,3),30,np.uint8)
+        r.bind(f,f,1.)
+        monkeypatch.setattr(r,"region",lambda *args:[dict(text="생명력 900/900",x=3,y=2,w=70,h=9)])
+        assert r.life_ratio(f,1.)==1. and r.life_boxes
+        r.bind(f,f,1.1)
+        assert not r.life_boxes
+    finally:
+        r.close()
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

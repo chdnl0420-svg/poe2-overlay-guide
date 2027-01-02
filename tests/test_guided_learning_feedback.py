@@ -919,6 +919,23 @@ def test_short_move_is_not_a_stationary_penalty_and_interrupted_duration_is_not_
         run.close()
 
 
+def test_spatial_scores_update_the_posterior_without_erasing_learned_preferences():
+    from play_runtime.vision_spatial import TravelValues
+    def softmax(a):
+        p=np.exp(a-a.max())
+        return p/p.sum()
+    for reverse in (-1.,1.):
+        source=np.array([-2.,reverse*1.5,-reverse*1.5,1.])
+        scores=source.copy()
+        tied=TravelValues((1,2),np.full(2,.07),np.zeros((2,2)),201)
+        tied.condition(scores,1./.24)
+        np.testing.assert_allclose(scores,source)
+        update=TravelValues((1,2),np.array([-reverse,reverse]),np.zeros((2,2)),201)
+        update.condition(scores,1./.24)
+        assert reverse*(scores[1]-scores[2])<0
+        np.testing.assert_allclose(softmax(scores)[[0,3]],softmax(source)[[0,3]])
+
+
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
     from types import SimpleNamespace
     from play_runtime.vision_score_run import ScoreRun
