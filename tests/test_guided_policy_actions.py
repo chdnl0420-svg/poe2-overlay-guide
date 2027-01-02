@@ -1583,6 +1583,8 @@ def test_field_image_models_load_real_bundled_weights_and_fail_closed_on_damage(
     assert access._weights("field_context.npz","0"*64) is None
     assert np.isfinite(access.stability_score(features))
     assert np.isfinite(access.screen_scores(np.zeros((96,160,7),np.uint8))).all()
+    votes=access.joint_evidence(np.zeros((576,960,3),np.uint8),features)
+    assert len(votes)==6 and np.isfinite(votes).all()
 
 
 def test_full_field_ensemble_needs_collective_agreement_and_records_uncertainty():
@@ -1624,6 +1626,34 @@ def test_full_screen_evidence_can_veto_an_apparently_clear_field(monkeypatch):
     assert guided_options(obs.read(changed,"test",1.2,atlas=True),{"move_up":""})==[Option("wait")]
     monkeypatch.setattr(access,"screen_scores",lambda a:(None,None,None))
     assert guided_options(obs.read(field,"test",1.3,atlas=True),{"move_up":""})==[Option("wait")]
+
+
+def test_screen_ensemble_needs_independent_visual_confirmation_and_keeps_interlocks(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    from dataclasses import replace
+    detector=access.FieldObserver()
+    im=np.full((576,960,3),48,np.uint8)
+    scene=Scene("field",inventory_closed=True,life=1.,frame=im,surface=im,
+                signals=("life_confirmed","tab_map_visible"),bars=((406,161,23),))
+    controls={"move_up":"","mouse_right":"Ice_Shot"}
+    def check(n,v=scene):
+        f=im.copy()
+        f[128:165,499:583]=60+n
+        r=detector.read(replace(v,frame=f,surface=f), "area:1",1.+n*.065,atlas=True)
+        return guided_options(r,controls)
+    monkeypatch.setattr(access,"screen_scores",lambda f:(1.,2.,1.))
+    monkeypatch.setattr(detector,"score",lambda f:5.)
+    monkeypatch.setattr(access,"stability_score",lambda f:5.)
+    monkeypatch.setattr(access,"context_score",lambda f:5.)
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:(6.,)*6)
+    assert check(0)==[Option("wait")]
+    assert check(0)==[Option("wait")]
+    assert any(a.point for a in check(12))
+    assert check(13,replace(scene,inventory_closed=False))==[Option("wait")]
+    assert check(14,replace(scene,signals=scene.signals+("chat_open",)))==[Option("wait")]
+    assert check(15)==[Option("wait")]
+    monkeypatch.setattr(access,"joint_evidence",lambda f,x:(6.,6.,6.,2.,5.,4.))
+    assert check(16)==check(17)==[Option("wait")]
 
 
 def test_unaligned_texture_cannot_be_a_modal_frame():

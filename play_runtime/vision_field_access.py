@@ -109,6 +109,52 @@ def screen_scores(features):
     return tuple(None if score is None else score*gain for score in (_classify(features,m) for m in nets))
 
 
+def oriented(f):
+    gray=cv2.cvtColor(f,cv2.COLOR_BGR2GRAY)
+    w,h=160,96
+    color=cv2.resize(f,(w,h),interpolation=cv2.INTER_AREA)
+    features=[]
+    for ax in (1,0):
+        d=cv2.Sobel(gray,cv2.CV_32F,ax,1-ax,ksize=1)
+        for extent in (24,96):
+            size=(1,extent) if ax else (extent,1)
+            intensity=cv2.blur(d,size)
+            density=cv2.blur(np.abs(d),size)
+            signed=intensity/(5.+density)
+            top=cv2.dilate(signed,np.ones((6,6),np.uint8),anchor=(0,0))[::6,::6]
+            low=cv2.erode(signed,np.ones((6,6),np.uint8),anchor=(0,0))[::6,::6]
+            features.extend([np.maximum(top,0),np.maximum(-low,0)])
+    return np.concatenate((color,np.stack(features,axis=2)*238.),axis=2).astype(np.uint8)
+
+
+@lru_cache(maxsize=1)
+def _joint_weights():
+    try:
+        data=Path(__file__).with_name("scene_evidence.npz").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest()!="c4ef032bce17d661892d9a68f825f22b98ff711746a2492a888ea23763ba80f9":
+        return None
+    with np.load(io.BytesIO(data),allow_pickle=False) as m:
+        def net(group,k):
+            return tuple((m[f"{group}_{k}_w{i}"],m[f"{group}_{k}_b{i}"]) for i in range(5))
+        return tuple((float(gain),tuple(net(group,k) for k in range(3))) for group,gain in enumerate(m["gains"]))
+
+
+def joint_evidence(frame,world):
+    bundle=_joint_weights()
+    if bundle is None:
+        return ()
+    scores=[]
+    for features,(gain,models) in zip((oriented(frame),world),bundle):
+        for net in models:
+            logit=_classify(features,net)
+            if logit is None:
+                return ()
+            scores.append(logit*gain)
+    return tuple(scores)
+
+
 def consensus(scores):
     if len(scores)!=3 or any(v is None or not np.isfinite(v) for v in scores):
         return 0.,False
@@ -140,7 +186,8 @@ class FieldObserver:
             return scene
         from .vision_policy_evidence import _jpeg_bytes
         encoded=np.frombuffer(_jpeg_bytes(scene.surface),np.uint8)
-        features=observe_image(cv2.imdecode(encoded,cv2.IMREAD_COLOR))
+        normalized=cv2.imdecode(encoded,cv2.IMREAD_COLOR)
+        features=observe_image(normalized)
         world=features[:80,:146]
         scores=(self.score(world),context_score(world),stability_score(world))
         full=screen_scores(features)
@@ -149,15 +196,26 @@ class FieldObserver:
         score,unanimous=consensus(scores)
         risk,clear=consensus(full)
         score=min(score,risk)
-        if not (unanimous and clear) and score>=MIN_FIELD_LOGIT:
-            reason=reason or "context_uncertain"
+        agreement=unanimous and clear
+        confirmed=False
+        if not agreement and all(x is not None and np.isfinite(x) for x in (*scores,*full)):
+            votes=joint_evidence(normalized,world)
+            if len(votes)==6 and np.isfinite(votes).all():
+                confirmed=min(votes)>=MIN_FIELD_LOGIT
+                details["joint_votes"]=tuple(round(n,3) for n in votes)
+                score=max(score,min(votes))
         signature=_signature(scene)
         consistent=False
+        paired=False
         if score>=MIN_FIELD_LOGIT:
             interior=hashlib.sha256(scene.surface[:480,:876].tobytes()).digest()
             if previous is not None:
-                area,when,prior,inputs=previous
+                area,when,prior,inputs,other=previous
                 consistent=(area==zone and 0.<stamp-when<=1.5 and interior!=prior
                             and not np.array_equal(world,inputs))
-            self.previous=(zone,stamp,interior,world)
+                paired=consistent and confirmed and other
+            self.previous=(zone,stamp,interior,world,confirmed)
+        if not (agreement or paired) and score>=MIN_FIELD_LOGIT:
+            reason=reason or "context_uncertain"
+        details["paired"]=paired
         return replace(scene,field_evidence=FieldEvidence(signature,score,consistent,reason,tuple(details.items())))
