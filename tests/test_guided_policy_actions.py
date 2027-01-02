@@ -1882,6 +1882,30 @@ def test_hud_only_change_cannot_bridge_mismatched_motion_readings(monkeypatch):
     assert scope(4,180,20)=="keyboard_motion"
 
 
+def test_learned_motion_evidence_needs_four_independent_readings_and_is_never_a_click(monkeypatch):
+    from play_runtime import vision_field_access as access,vision_score_scene as sc
+    observer=access.FieldObserver()
+    monkeypatch.setattr(observer,"score",lambda a:7.)
+    monkeypatch.setattr(access,"context_score",lambda a:6.)
+    monkeypatch.setattr(access,"stability_score",lambda a:5.)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(-2.,-1.,2.))
+    monkeypatch.setattr(access,"joint_evidence",lambda f,a:(3.,2.,3.,5.,6.,4.))
+    def read(i):
+        f=np.full((576,960,3),73,np.uint8)
+        f[80:134,220:297]=i*10
+        scene=Scene("field",life=1.,signals=("life_confirmed","tab_map_visible"),inventory_closed=True,frame=f,surface=f,
+                    bars=((424,181,31),),targets=(Target("ring",(483,363)),))
+        return observer.read(scene,"map",i*.7,atlas=True)
+    for i in range(1,4):
+        assert sc.world_scope(read(i))[0]=="none"
+    current=read(4)
+    assert sc.world_scope(current)[0]=="keyboard_motion"
+    candidates=guided_options(current,{"move_left":"","move_right":"","mouse_right":"Ice_Shot","flask":""})
+    assert len(candidates)>1 and not any(c.point for c in candidates)
+    monkeypatch.setattr(access,"screen_scores",lambda a:(-8.,-9.,-7.))
+    assert sc.world_scope(read(5))[0]=="none"
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)

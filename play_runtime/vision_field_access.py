@@ -164,14 +164,36 @@ def consensus(scores):
     return min(sorted(scores)[1],sum(scores)/3.), min(scores)>=MIN_FIELD_LOGIT
 
 
-def movement_reading(full,regional,joint):
+@lru_cache(maxsize=1)
+def _motion_head():
+    try:
+        data=Path(__file__).with_name("field_motion.npz").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest()!="5947e05d208d558bc812b124062e441bd4a6da57d940455f1dafbd6a18f1463d":
+        return None
+    with np.load(io.BytesIO(data),allow_pickle=False) as model:
+        return model["weights"]
+
+
+def movement_reading(full,regional,joint,details=None):
     screens=(full,joint[:3])
-    if any(sorted(view)[1]<=0. for view in screens) or sum(map(sum,screens))<=0.:
+    weakest=(min(regional),min(joint[3:]))
+    means=tuple(sum(values)/len(values) for values in screens)
+    if min(weakest)<=0. or sum(means)<=0.:
         return 0.,0
-    support=min((*regional,*joint[3:],MIN_FIELD_LOGIT))
-    if support<=0.:
+    support=min(*weakest,MIN_FIELD_LOGIT)
+    if min((*full,*joint[:3]))>0.:
+        return support,2
+    model=_motion_head()
+    if model is None:
         return 0.,0
-    return support,2 if min((*full,*joint[:3]))>0. else 3
+    score=float(model@np.array((*weakest,*means,1.)))
+    if details is not None:
+        details["movement_logit"]=round(score,3)
+    if not score>=MIN_FIELD_LOGIT:
+        return 0.,0
+    return support,3 if all(sorted(values)[1]>0. for values in screens) else 4
 
 
 def update_motion_history(previous,stamp,interior,visual,strength,required,changed):
@@ -233,7 +255,7 @@ class FieldObserver:
             votes=joint_evidence(normalized,world)
             if len(votes)==6 and np.isfinite(votes).all():
                 confirmed=not agreement and min(votes)>=MIN_FIELD_LOGIT
-                strength,required=movement_reading(full,scores,votes)
+                strength,required=movement_reading(full,scores,votes,details)
                 details["joint_votes"]=tuple(round(n,3) for n in votes)
                 score=max(score,min(votes))
         signature=_signature(scene)
