@@ -748,6 +748,26 @@ def _edge_bounds(line,x,width):
     return limits(start),limits(end)
 
 
+def _opposing_edges(lines,first,last,top,bottom):
+    if lines is None or not first or not last:
+        return False
+    left,right=[sum((*a,*b))/4 for a,b in zip(first,last)]
+    if left<16 or right>858:
+        return False
+    candidates=[[],[]]
+    for x,y,u,v in lines.reshape(-1,4):
+        if not (top+3<min(y,v) and max(y,v)<bottom-3 and abs(u-x)>=7):
+            continue
+        slope=(v-y)/(u-x)
+        if not .5<=abs(slope)<=1.3:
+            continue
+        if slope<0 and abs(max(x,u)-left)<=10:
+            candidates[0].append((min(y,v),-slope))
+        if slope>0 and abs(min(x,u)-right)<=10:
+            candidates[1].append((min(y,v),slope))
+    return any(abs(a-b)<=6 and abs(s-t)<=.24 for a,s in candidates[0] for b,t in candidates[1])
+
+
 def _cover_reason(frame,allow_terrain,details=None):
     from ui_header_detector import detect_ui_headers
     from .vision_atlas_mapping import _detect_atlas_top_chrome
@@ -767,6 +787,7 @@ def _cover_reason(frame,allow_terrain,details=None):
                              normalize=False, borderType=cv2.BORDER_CONSTANT)
     counts = np.maximum(edge_count(edges > 6), edge_count(edges < -6))
     rows = counts[:, width//2:-width//2:12] >= width * .80
+    lines=None
     for column in np.flatnonzero(rows.sum(axis=0) >= 2):
         ys = np.flatnonzero(rows[:, column])
         x = int(column) * 12
@@ -786,6 +807,7 @@ def _cover_reason(frame,allow_terrain,details=None):
                 borders=edges[[top,bottom]]
                 first,last=(_edge_bounds(line,x,width) for line in borders)
                 aligned_ends=bool(first and last and all(a<=d and c<=b for (a,b),(c,d) in zip(first,last)))
+                geometry=""
                 if np.median(np.abs(borders[:,x:x+width]))>=18 or np.percentile(content,95)>=55:
                     if not first or not last:
                         return "panel_bounds"
@@ -793,7 +815,7 @@ def _cover_reason(frame,allow_terrain,details=None):
                         interior=np.median(content,axis=1)
                         layered=np.ptp(np.percentile(interior,(10,90)))>12
                         if not layered or np.any(content>100) or (first[0][0]==0 and first[1][1]==len(borders[0])):
-                            return "panel_bounds"
+                            geometry="panel_bounds"
                 ink=cv2.morphologyEx(content,cv2.MORPH_TOPHAT,np.ones((9,9),np.uint8))
                 row_floor=np.median(content,axis=1,keepdims=True)
                 strokes=(ink>max(12.,ink.mean()+3*ink.std())).astype(np.uint8)
@@ -810,7 +832,7 @@ def _cover_reason(frame,allow_terrain,details=None):
                     return ((band>12).sum(axis=1).max()>=width*.65
                             and (band< -12).sum(axis=1).max()>=width*.65)
                 if rim(top) and rim(bottom):
-                    return "panel_rims"
+                    geometry="panel_rims"
                 sides=np.diff(gray[top+4:bottom-4].astype(np.int16),axis=1)
                 if aligned_ends:
                     support=np.maximum((sides>6).mean(axis=0),(sides< -6).mean(axis=0))
@@ -824,6 +846,11 @@ def _cover_reason(frame,allow_terrain,details=None):
                 vertical=continuous(1)|continuous(-1)
                 if vertical[:x+12].any() and vertical[x+width-12:].any():
                     return "panel_sides"
+                if geometry:
+                    if lines is None:
+                        lines=cv2.createLineSegmentDetector(0).detect(gray)[0]
+                    if not _opposing_edges(lines,first,last,top,bottom):
+                        return geometry
     return ""
 
 

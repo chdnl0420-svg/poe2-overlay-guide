@@ -1409,6 +1409,25 @@ def test_continuous_stone_texture_is_separate_from_lateral_text_strokes():
     assert sc.world_input_block(field)
 
 
+def test_world_layer_requires_matching_sloped_edges_and_no_panel_structure():
+    from play_runtime import vision_score_scene as sc
+    import cv2
+    f=np.full((576,960,3),9,np.uint8)
+    f[148:163,252:495]=43
+    f[263:288,252:495]=42
+    scene=Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed","tab_map_visible"),frame=f)
+    assert sc.world_input_block(scene)
+    cv2.line(f,(229,195),(256,172),(47,47,47),3)
+    assert sc.world_input_block(scene)
+    cv2.line(f,(491,172),(518,195),(47,47,47),3)
+    assert not sc.world_input_block(scene)
+    assert sc._covered_world(f)
+    f[160:270,251:254]=158
+    f[160:270,493:496]=158
+    assert sc.world_input_block(scene)
+    assert guided_options(scene,{"move_left":"a"})==[Option("wait")]
+
+
 def test_unaligned_texture_cannot_be_a_modal_frame():
     from play_runtime.vision_score_scene import _covered_world
     frame = np.full((576, 960, 3), 18, np.uint8)
