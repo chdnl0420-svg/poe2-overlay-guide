@@ -131,9 +131,12 @@ def test_v11515_live_score_run_preserves_offline_aligned_policy_under_noisy_nega
     run.reward_net = NoisyTownRewardNet()
     offline_replay_before = len(run.policy.replay)
 
+    from play_runtime.vision_score_scene import Scene
+    observed=Scene("town",inventory_closed=True,life=1.,signals=("life_confirmed",))
     for step in range(60):
         t = 10.0 + step * 2.0
-        offer = run.offer(f_hub, captured=t, zone="G_Endgame_Town:1", kind="town", atlas=False, bound=bound)
+        offer = run.offer(f_hub, captured=t, zone="G_Endgame_Town:1", kind="town", atlas=False, scene=observed, bound=bound)
+        assert offer is not None and offer.offered>1
         assert offer is not None
         run.ack(offer, True, t + 0.02)
 

@@ -159,9 +159,12 @@ def test_run_binds_input_predecessor_across_rejection_and_interrupt(tmp_path, mo
     monkeypatch.setattr(run, "_poll_map_complete_banner", lambda *_: False)
     frames = [np.full((576, 960, 3), grey, dtype=np.uint8) for grey in (20, 45, 68, 90, 103, 116)]
 
+    from play_runtime.vision_score_scene import Scene
+    observed=Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",))
     def offer(i, approved):
         at = 1. + 4 * i
-        proposal = run.offer(frames[i], captured=at, zone="field", kind="combat", bound=("move_up",))
+        proposal = run.offer(frames[i], captured=at, zone="field", kind="combat", scene=observed, bound=("move_up",))
+        assert proposal is not None and proposal.offered>1
         assert proposal is not None
         run.ack(proposal, approved, at + .01)
         return proposal
@@ -205,7 +208,7 @@ def test_run_binds_input_predecessor_across_rejection_and_interrupt(tmp_path, mo
             raise ValueError("inconsistent sample")
         monkeypatch.setattr(vision_score_run, "store_policy_input", invalid_sidecar)
         run._audit_counter = 24
-        assert run.offer(frames[0], captured=31., zone="field", kind="combat", bound=("move_up",)) is not None
+        assert run.offer(frames[0], captured=31., zone="field", kind="combat", scene=observed, bound=("move_up",)) is not None
         run.wait_audits()
         failed = run.snapshot()
         assert failed["audit_input_save_errors"] == 1
@@ -241,10 +244,13 @@ def test_audit_io_never_blocks_offers_and_close_drains_bounded_queue(tmp_path, m
         return original(*args, **kwargs)
     monkeypatch.setattr(vision_score_run, "store_policy_input", paused_writer)
     frame = np.full((576, 960, 3), 42, np.uint8)
+    from play_runtime.vision_score_scene import Scene
+    observed=Scene("field",inventory_closed=True,life=1.,signals=("life_confirmed",))
     def propose(i):
         run._audit_counter = 24
         at = 1. + 4 * i
-        p = run.offer(frame, captured=at, zone="map", kind="combat", bound=("move_up",))
+        p = run.offer(frame, captured=at, zone="map", kind="combat", scene=observed, bound=("move_up",))
+        assert p is not None and p.offered>1
         run.ack(p, True, at + .01)
         return p
     try:

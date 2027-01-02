@@ -114,12 +114,16 @@ def test_v11504_audit_sample_includes_map_overtime_and_cleared_metadata_and_trig
 
     f1 = np.full((576, 960, 3), 25, dtype=np.uint8)
     f2 = np.full((576, 960, 3), 70, dtype=np.uint8)
+    from play_runtime.vision_score_scene import Scene
+    monkeypatch.setattr(run.policy,"choose",lambda *args,**kwargs:1)
 
     for i in range(6):
         t = 10.0 + i * 1.6
         img = f1 if i % 2 == 0 else f2
-        off = run.offer(img, captured=t, zone="MapLong:9", kind="combat", atlas=True, deaths=0, bound=("move_up",))
+        view=Scene("field",life=.9,frame=img,inventory_closed=True,signals=("life_confirmed",))
+        off = run.offer(img, captured=t, zone="MapLong:9", kind="combat", atlas=True, deaths=0, bound=("move_up",), scene=view)
         if off is not None:
+            assert off.offered>1 and off.action.keys==("move_up",)
             run.ack(off, True, t + 0.02)
 
     run.wait_audits()

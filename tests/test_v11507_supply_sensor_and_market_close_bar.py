@@ -86,13 +86,16 @@ def test_v11507_score_run_need_waystone_supply_and_compat(tmp_path, monkeypatch)
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
     bound = {"move_up": "w", "flask": "1"}
 
-    p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    from play_runtime.vision_score_scene import Scene
+    observed=Scene("hideout",inventory_closed=True,life=1.,signals=("life_confirmed",))
+    p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
+    assert p1 is not None and p1.offered>1
     assert p1.state[1437] == 0.0
     run.ack(p1, True, 10.1)
 
     run.mark_waystone_supply_needed(True)
     run._audit_counter = 24
-    p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
     assert p2.state[1437] == 1.0
     assert calls[-1][0][52] == 0.0
     run.wait_audits()
@@ -100,7 +103,7 @@ def test_v11507_score_run_need_waystone_supply_and_compat(tmp_path, monkeypatch)
     run.ack(p2, True, 12.1)
 
     run._audit_counter = 24
-    p3 = run.offer(frame, captured=14.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    p3 = run.offer(frame, captured=14.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
     assert calls[-1][0][52] == 1.0
     run.wait_audits()
     assert audits[-1]["need_waystone_supply"] is True
@@ -112,5 +115,5 @@ def test_v11507_score_run_need_waystone_supply_and_compat(tmp_path, monkeypatch)
     run.ack(p_field, True, 16.1)
 
     run.book.shortage_from = 2
-    p_short = run.offer(frame, captured=18.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    p_short = run.offer(frame, captured=18.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
     assert p_short.state[1437] == 1.0

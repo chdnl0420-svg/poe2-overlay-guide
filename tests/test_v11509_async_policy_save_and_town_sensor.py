@@ -29,11 +29,14 @@ def test_v11509_score_run_offer_saves_policy_nonblocking_and_close_flushes(tmp_p
     monkeypatch.setattr(ScorePolicy, "_write_snapshot", slow_write)
 
     run.policy.updates = 95
-    p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    from play_runtime.vision_score_scene import Scene
+    observed=Scene("hideout",inventory_closed=True,life=1.,signals=("life_confirmed",))
+    p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
+    assert p1 is not None and p1.offered>1
     run.ack(p1, True, 10.1)
 
     t0 = time.perf_counter()
-    p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
     elapsed = time.perf_counter() - t0
     assert p2 is not None
     assert run.policy.updates == 96

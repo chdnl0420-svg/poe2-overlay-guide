@@ -104,22 +104,26 @@ def test_v11503_score_run_guided_reward_net_only_and_migrates_legacy_npz(tmp_pat
     f2 = np.full((576, 960, 3), 65, dtype=np.uint8)
     bounds = ("move_up", "move_down", "mouse_right", "dodge", "flask")
 
-    off0 = run.offer(f1, captured=9.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    from play_runtime.vision_score_scene import Scene
+    observed=Scene("hideout",inventory_closed=True,life=1.,signals=("life_confirmed",))
+    run.policy.choose=lambda *args,**kwargs:0
+    off0 = run.offer(f1, captured=9.0, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, scene=observed, bound=bounds)
+    assert off0 is not None and off0.offered>1
     run.ack(off0, False, 9.02, reason="rejected")
     assert run._prev_frame is None and run._prev_action_vec is None
 
     base_updates = run.policy.updates
-    off_no_net = run.offer(f1, captured=9.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    off_no_net = run.offer(f1, captured=9.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, scene=observed, bound=bounds)
     run.ack(off_no_net, True, 9.52)
-    run.offer(f2, captured=11.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    run.offer(f2, captured=11.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, scene=observed, bound=bounds)
     assert run.policy.updates == base_updates
 
     run.reward_net = FixedRewardNet()
-    off1 = run.offer(f1, captured=13.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    off1 = run.offer(f1, captured=13.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, scene=observed, bound=bounds)
     assert off1 is not None and off1.state.shape == (STATE_DIM,)
     run.ack(off1, True, 13.53)
 
-    off2 = run.offer(f2, captured=15.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, bound=bounds)
+    off2 = run.offer(f2, captured=15.5, zone="HideoutShrine:1", kind="hideout", atlas=False, deaths=0, scene=observed, bound=bounds)
     assert off2 is not None
     assert set(run.last_rewards.keys()) == {"reward_net"}
     assert run.last_rewards["reward_net"] == pytest.approx(1.25)

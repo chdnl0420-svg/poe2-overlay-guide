@@ -211,6 +211,10 @@ def _fallback_encode_96(frame):
     return np.clip(small, -1.0, 1.0).tolist()
 
 
+def _observation_only(item):
+    return item is not None and item.offered==1 and item.action.kind=="wait"
+
+
 def _in_forbidden_ui(signals):
     return "pause_dismiss" in signals or "unknown_panel" in signals or ("chat_open" in signals and "covered" not in signals)
 
@@ -1266,10 +1270,11 @@ class ScoreRun:
             self.unverified(captured,zone,deaths_n)
             self.interrupt()
         previous = self.pending or self._awaiting_result
+        no_choice=_observation_only(previous)
         if deaths_n or (zone and self.zone!=zone):
             self._vitality=Vitality()
             self._revisiting=False
-            if deaths_n and previous is None:
+            if deaths_n and (previous is None or no_choice):
                 self._settle_field_death(zone,captured)
             self._recent_field=None
         supply_received = self._observed_stash_withdrawal(native_frame, frame, cursor, captured, zone, kind, deaths_n)
@@ -1437,10 +1442,7 @@ class ScoreRun:
                 rn_vec = build_vec_in(rn_act_vec, prev_zk)
             conflict = verified_panel_score(previous.action, before_frame, frame, rn_score,
                                             supply_verified=supply_received and not terminal)
-            blocked=(previous.screen in PANEL_SCREENS or previous.screen=="death" or
-                     bool(previous.panel_checks and previous.panel_checks.get("input_block")) or
-                     not {"chat_open","unknown_panel","esc_pause","pause_dismiss"}.isdisjoint(previous.signals))
-            if blocked and previous.offered==1 and previous.action.kind=="wait" and not terminal:
+            if no_choice:
                 conflict="no_action_available"
                 self._revisiting=False
                 self._panel_idle=None
@@ -1781,7 +1783,8 @@ class ScoreRun:
                 and proposal.observed_target==("revive",*proposal.action.point)):
             if self._revive_zone is None:
                 self._revive_zone=proposal.zone
-        self._recent_field=None
+        if not _observation_only(proposal):
+            self._recent_field=None
         self.ack_time = at
         self.pending = proposal
         name = self._name(proposal.action)

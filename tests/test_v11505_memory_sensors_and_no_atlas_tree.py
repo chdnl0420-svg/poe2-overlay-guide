@@ -235,9 +235,12 @@ def test_v11505_bundled_checkpoint_migrates_to_current_layout(tmp_path):
     run.book.returned.add("Map_A:1")
     frame = np.full((576, 960, 3), 24, dtype=np.uint8)
     bound = {"move_up": "w", "flask": "1"}
-    p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    from play_runtime.vision_score_scene import Scene
+    observed=Scene("hideout",inventory_closed=True,life=1.,signals=("life_confirmed",))
+    p1 = run.offer(frame, captured=10.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
+    assert p1 is not None and p1.offered>1
     assert np.isfinite(p1.state).all() and p1.state[1426] == 1.0
     run.ack(p1, True, 10.1)
-    p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, bound=bound)
+    p2 = run.offer(frame, captured=12.0, zone="HideoutShrine:1", kind="hideout", atlas=False, scene=observed, bound=bound)
     assert run.policy.updates == before_updates + 1
     assert p2 is not None

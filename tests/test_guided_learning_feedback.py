@@ -39,11 +39,13 @@ def test_confirmed_death_corrects_only_the_last_recent_executed_input(tmp_path,p
     run.reward_net=SimpleNamespace(predict=lambda *args:(2.,.1,np.zeros(64,np.float32)))
     run._maybe_hot_reload_reward_net=lambda:None
     run._queue_audit=lambda *args:None
-    run.policy.choose=lambda s,m:0
+    run.policy.choose=lambda s,m:int(len(m)>1)
     f=np.full((576,960,3),60,np.uint8)
     def step(t,life,ack):
         scene=Scene("field" if life else "death",life=life,inventory_closed=True,signals=("life_confirmed",))
-        proposal=run.offer(f,captured=t,zone="MapTrial:1",kind="field",deaths=int(life==0),scene=scene)
+        proposal=run.offer(f,captured=t,zone="MapTrial:1",kind="field",deaths=int(life==0),scene=scene,bound=("move_up",))
+        if life:
+            assert proposal.offered>1 and proposal.action.keys==("move_up",)
         run.ack(proposal,ack,t+.01)
     try:
         step(1.,1.,True)
@@ -934,6 +936,55 @@ def test_spatial_scores_update_the_posterior_without_erasing_learned_preferences
         update.condition(scores,1./.24)
         assert reverse*(scores[1]-scores[2])<0
         np.testing.assert_allclose(softmax(scores)[[0,3]],softmax(source)[[0,3]])
+
+
+@pytest.mark.parametrize("label",["field","stash","unknown","hideout","death"])
+def test_no_choice_is_never_a_learning_sample(tmp_path,label):
+    from play_runtime import vision_score_run as sr
+    from play_runtime.vision_score_scene import Scene
+    from types import SimpleNamespace
+    run=sr.ScoreRun(tmp_path)
+    audit=[]
+    run.reward_net=SimpleNamespace(predict=lambda *args:(-1.65,.99,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:audit.append(1)
+    run.policy.choose=lambda x,m:0
+    f=np.full((576,960,3),50,np.uint8)
+    try:
+        for i in (1.,2.,3.):
+            scene=Scene(label,inventory_closed=True,life=.99,signals=())
+            pick=run.offer(f,captured=i,zone="Map:1",kind="field",scene=scene,bound=())
+            assert pick.offered==1
+            run.ack(pick,True,i+.01)
+        assert not any(run.totals.values()) and not run.policy.replay
+        assert run.policy.updates==0 and not audit
+    finally:
+        run.close()
+
+
+def test_death_after_no_available_controls_belongs_to_last_executed_input(tmp_path):
+    from types import SimpleNamespace
+    from play_runtime.vision_score_scene import Scene
+    from play_runtime.vision_score_run import ScoreRun
+    from play_runtime.vision_expedition import DEATH_PENALTY
+    run=ScoreRun(tmp_path)
+    run.reward_net=SimpleNamespace(predict=lambda *args:(.5,.1,np.zeros(64,np.float32)))
+    run._maybe_hot_reload_reward_net=lambda:None
+    run._queue_audit=lambda *args:None
+    run.policy.choose=lambda x,m:int(len(m)>1)
+    f=np.full((576,960,3),42,np.uint8)
+    field=Scene("field",life=.95,signals=("life_confirmed",),inventory_closed=True)
+    try:
+        start=run.offer(f,captured=1.,zone="MapA",kind="field",bound=("move_left",),scene=field)
+        run.ack(start,True,1.01)
+        blocked=run.offer(f,captured=2.,zone="MapA",kind="field",scene=field)
+        assert blocked.offered==1 and blocked.action.kind=="wait"
+        run.ack(blocked,True,2.01)
+        run.offer(f,captured=2.9,zone="MapA",kind="field",scene=Scene("death"),deaths=1)
+        assert len(run.policy.replay)==1
+        assert run.policy.replay[-1][2]<=DEATH_PENALTY
+    finally:
+        run.close()
 
 
 def test_world_guard_waits_are_not_learned_as_lost_opportunities(tmp_path):
